@@ -11,6 +11,8 @@ import {
   Layers,
   Zap,
   Scale,
+  Target,
+  ShieldAlert,
 } from "lucide-react";
 import type {
   BriefBottleneck,
@@ -18,6 +20,7 @@ import type {
   BriefExposureItem,
   BriefResponse,
 } from "@/lib/types";
+import { VerdictBadge } from "./VerdictBadge";
 
 interface Props {
   data: BriefResponse;
@@ -75,6 +78,14 @@ export function MasterBrief({ data, onSelectCompany, initiallyExpanded = true }:
           </div>
         </div>
         <div className="flex items-center gap-3 shrink-0">
+          {data.primary.verdict ? (
+            <VerdictBadge
+              verdict={data.primary.verdict}
+              conviction={data.primary.verdict_conviction}
+              size="md"
+              onDark
+            />
+          ) : null}
           <span
             className={dirStyle.chipClass}
             style={{ background: "rgba(255,255,255,0.20)", color: "#fff" }}
@@ -93,36 +104,114 @@ export function MasterBrief({ data, onSelectCompany, initiallyExpanded = true }:
       </div>
 
       {expanded && (
-        <div
-          className="px-6 pb-6 pt-2 grid gap-6"
-          style={{
-            background: "rgba(0,0,0,0.10)",
-            gridTemplateColumns: "1.4fr 1fr 1fr 1.2fr",
-          }}
-        >
-          <BriefBottlenecksColumn bottlenecks={data.bottlenecks} />
-          <BriefExposureColumn
-            title="Beneficiaries"
-            icon={<TrendingUp size={14} />}
-            color="var(--color-bullish-bg)"
-            items={data.beneficiaries}
-            onSelect={onSelectCompany}
-          />
-          <BriefExposureColumn
-            title="At risk"
-            icon={<TrendingDown size={14} />}
-            color="var(--color-bearish-bg)"
-            items={data.at_risk}
-            onSelect={onSelectCompany}
-          />
-          <BriefRiskOppColumn
-            risks={data.key_risks}
-            opps={data.key_opportunities}
-            contradictions={data.contradictions}
-          />
+        <div style={{ background: "rgba(0,0,0,0.10)" }}>
+          {data.primary.verdict_thesis ? (
+            <BriefVerdictRow primary={data.primary} />
+          ) : null}
+          <div
+            className="px-6 pb-6 pt-2 grid gap-6"
+            style={{ gridTemplateColumns: "1.4fr 1fr 1fr 1.2fr" }}
+          >
+            <BriefBottlenecksColumn bottlenecks={data.bottlenecks} />
+            <BriefExposureColumn
+              title="Beneficiaries"
+              icon={<TrendingUp size={14} />}
+              color="var(--color-bullish-bg)"
+              items={data.beneficiaries}
+              onSelect={onSelectCompany}
+            />
+            <BriefExposureColumn
+              title="At risk"
+              icon={<TrendingDown size={14} />}
+              color="var(--color-bearish-bg)"
+              items={data.at_risk}
+              onSelect={onSelectCompany}
+            />
+            <BriefRiskOppColumn
+              risks={data.key_risks}
+              opps={data.key_opportunities}
+              contradictions={data.contradictions}
+            />
+          </div>
         </div>
       )}
     </section>
+  );
+}
+
+function BriefVerdictRow({ primary }: { primary: BriefResponse["primary"] }) {
+  const drivers = primary.verdict_drivers ?? [];
+  const risks = primary.verdict_risks ?? [];
+  return (
+    <div
+      className="px-6 py-4 border-b"
+      style={{ borderColor: "rgba(255,255,255,0.10)" }}
+    >
+      <div className="grid grid-cols-12 gap-6 items-start">
+        <div className="col-span-7">
+          <div className="flex items-center gap-2 mb-2 text-[10px] uppercase tracking-widest opacity-80">
+            <Target size={13} /> Verdict thesis
+            {primary.verdict_horizon ? (
+              <span className="opacity-70">· {primary.verdict_horizon}</span>
+            ) : null}
+          </div>
+          <p className="text-[13px] leading-relaxed">
+            {primary.verdict_thesis}
+          </p>
+          {(primary.verdict_target_price != null ||
+            primary.verdict_stop_price != null) && (
+            <div className="mt-2 text-[11px] flex gap-4 opacity-90">
+              {primary.verdict_target_price != null && (
+                <span>
+                  Target ${primary.verdict_target_price}
+                </span>
+              )}
+              {primary.verdict_stop_price != null && (
+                <span>
+                  Stop ${primary.verdict_stop_price}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="col-span-5 grid grid-cols-2 gap-4">
+          <BriefMiniList icon={<Zap size={12} />} label="Drivers" items={drivers} />
+          <BriefMiniList
+            icon={<ShieldAlert size={12} />}
+            label="Risks"
+            items={risks}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BriefMiniList({
+  icon,
+  label,
+  items,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  items: string[];
+}) {
+  if (items.length === 0) return <div />;
+  return (
+    <div>
+      <div className="flex items-center gap-1.5 mb-1.5 text-[10px] uppercase tracking-widest opacity-80">
+        {icon}
+        {label}
+      </div>
+      <ul className="flex flex-col gap-1 text-[11px] leading-snug">
+        {items.slice(0, 3).map((it, i) => (
+          <li key={i} className="flex gap-1.5">
+            <span className="opacity-60">·</span>
+            <span>{it}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

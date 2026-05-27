@@ -3,6 +3,7 @@
 import { Sparkles, Building2, Users, Truck, Network } from "lucide-react";
 import type { CompanyMeta, RelationType } from "@/lib/types";
 import { Brand } from "./Brand";
+import { VerdictBadge } from "./VerdictBadge";
 
 interface SidebarGroup {
   type: RelationType;
@@ -39,7 +40,14 @@ export function Sidebar({ primary, groups, activeCompany, onSelect }: Props) {
           className={`nav-item ${activeCompany === primary.name ? "nav-item-active" : ""}`}
         >
           <Sparkles size={15} />
-          <span className="truncate">{primary.name}</span>
+          <span className="truncate flex-1 text-left">{primary.name}</span>
+          {primary.verdict ? (
+            <VerdictBadge
+              verdict={primary.verdict}
+              conviction={primary.verdict_conviction}
+              size="sm"
+            />
+          ) : null}
         </button>
 
         {groups.map((g) => (
@@ -63,7 +71,13 @@ export function Sidebar({ primary, groups, activeCompany, onSelect }: Props) {
                 >
                   {g.icon}
                   <span className="truncate flex-1 text-left">{c.name}</span>
-                  {c.readacross_direction ? (
+                  {c.verdict ? (
+                    <VerdictBadge
+                      verdict={c.verdict}
+                      conviction={c.verdict_conviction}
+                      size="sm"
+                    />
+                  ) : c.readacross_direction ? (
                     <span
                       className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
                       style={{

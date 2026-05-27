@@ -4,6 +4,7 @@ import type {
   EcosystemResponse,
   NewsResponse,
   ReadacrossResponse,
+  RecommendationResponse,
   SentimentResponse,
   SourceClass,
   SummaryResponse,
@@ -47,4 +48,10 @@ export const api = {
     ),
   brief: (primary: string) =>
     getJSON<BriefResponse>(`/api/brief/${encodeURIComponent(primary)}`),
+  recommendation: (company: string, primary?: string) => {
+    const qs = primary ? `?primary=${encodeURIComponent(primary)}` : "";
+    return getJSON<RecommendationResponse>(
+      `/api/recommendation/${encodeURIComponent(company)}${qs}`
+    );
+  },
 };
