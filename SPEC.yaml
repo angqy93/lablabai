@@ -12,13 +12,14 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.3.0-in-progress
+  version: 0.3.0
   last_updated: 2026-05-28
-  shipped_version: 0.2.0
+  shipped_version: 0.3.0
   note: |
-    Sections through `testing:` describe what shipped in v0.2.0.
-    `v03_plan:` is the iteration plan. `v03_shipped:` lists items
-    completed during the current v0.3 execution.
+    Sections through `testing:` describe the v0.2.0 baseline.
+    `v03_shipped:` lists everything completed in the v0.3 iteration
+    (all 8 P0+P1 items). `v03_plan:` is the original brief; v03_shipped
+    captures the actual deliverables.
 
 # ---------------------------------------------------------------------------
 # Stack
