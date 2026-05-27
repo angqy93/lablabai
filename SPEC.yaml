@@ -1,0 +1,500 @@
+# ConstraintAlpha — SPEC.yaml
+# Single source of truth for the ConstraintAlpha product.
+# Every decision is recorded here. If reality drifts from this file, update the file.
+# Reading order for any new task: GUARDRAIL.md first, then this file.
+
+meta:
+  product_name: ConstraintAlpha
+  display_name: MarketLens AI
+  tagline: Precision Intelligence
+  description: >
+    Enterprise supply-chain intelligence dashboard. User picks a primary company,
+    selects related ecosystem companies (competitors / customers / suppliers /
+    adjacent), then sees a per-company dashboard with ranked news, summary cards,
+    and cross-company navigation.
+  version: 0.2.0
+  last_updated: 2026-05-27
+
+# ---------------------------------------------------------------------------
+# Stack
+# ---------------------------------------------------------------------------
+stack:
+  frontend:
+    framework: Next.js 15 (App Router)
+    language: TypeScript (strict)
+    styling: Tailwind CSS v4
+    state: React state + localStorage (no Redux / Zustand for v0)
+    data_fetching: native fetch with a thin lib/api.ts wrapper
+    icons: lucide-react
+    location: ./frontend
+    package_manager: npm
+    dev_port: 3000
+  backend:
+    framework: FastAPI
+    language: Python 3.12
+    runner: uv
+    location: ./backend
+    base_url_dev: http://127.0.0.1:8000
+  persistence:
+    mode: postgres
+    host: Neon (serverless Postgres, free tier)
+    driver: asyncpg via SQLAlchemy 2.0 async
+    orm: SQLModel (Pydantic-friendly thin layer over SQLAlchemy)
+    migrations: Alembic
+    note: |
+      Old file-based JSON cache (backend/data/cache/*.json) is RETIRED.
+      Existing cache files will be archived to backend/data/cache_archive/
+      and the live cache directory deleted. DB starts EMPTY — populated by
+      future /api/scan runs. No automatic import of old data.
+
+# ---------------------------------------------------------------------------
+# Environment variables (see backend/.env.example)
+# ---------------------------------------------------------------------------
+env_vars_required:
+  - BRIGHT_DATA_API_KEY
+  - BRIGHT_DATA_SERP_ZONE          # default serp_api1
+  - BRIGHT_DATA_BROWSER_WSS
+  - AZURE_API_KEY
+  - AZURE_API_BASE
+  - AZURE_API_VERSION              # default 2024-12-01-preview
+  - AZURE_DEPLOYMENT_NAME          # default DeepSeek-V4-Pro
+  - DATABASE_URL                   # postgresql+asyncpg://... (Neon)
+  - CORS_ORIGINS                   # default http://localhost:3000
+
+# ---------------------------------------------------------------------------
+# Database schema (Postgres / Neon)
+# Hybrid: normalized for company + ecosystem; JSONB for scan analytics.
+# ---------------------------------------------------------------------------
+db_schema:
+  tables:
+    companies:
+      columns:
+        - id            serial primary key
+        - name          text unique not null    # canonical/legal name
+        - search_name   text                    # short name for queries
+        - ticker        text unique
+        - sector        text
+        - aliases       text[] default '{}'     # ["AMD","Advanced Micro Devices"]
+        - created_at    timestamptz default now()
+      notes: |
+        ON CONFLICT (lower(name)) handled via service layer using a name-norm helper.
+        Aliases prevent the AMD vs "Advanced Micro Devices" duplicate-cache bug (B1).
+
+    ecosystem_edges:
+      columns:
+        - id             serial primary key
+        - primary_id     int references companies(id) on delete cascade
+        - related_id     int references companies(id) on delete cascade
+        - relation_type  text not null   # 'competitor'|'customer'|'supplier'|'adjacent'
+        - source         text not null default 'seed'  # 'seed'|'llm'|'user'
+      constraints:
+        - unique(primary_id, related_id, relation_type)
+        - check relation_type in ('competitor','customer','supplier','adjacent')
+
+    scans:
+      columns:
+        - id              serial primary key
+        - primary_id      int references companies(id)
+        - intensity       text not null
+        - status          text not null   # pending|running|completed|failed
+        - started_at      timestamptz default now()
+        - completed_at    timestamptz
+        - summary         jsonb           # final ScanSummary
+        - contradictions  jsonb default '[]'
+        - corroborations  jsonb default '[]'
+
+    company_scans:
+      purpose: >
+        Per-company snapshot from a scan run. Replaces the old per-file JSON cache.
+        Read by /api/news/{company} and /api/summary/{company}.
+      columns:
+        - id                serial primary key
+        - scan_id           int references scans(id) on delete cascade
+        - company_id        int references companies(id)
+        - raw_results       jsonb not null default '[]'  # list of ScrapeResult dicts
+        - extracted_signals jsonb not null default '[]'  # list of Signal dicts
+        - result_count      int default 0
+        - query_count       int default 0
+        - cached_at         timestamptz default now()
+      constraints:
+        - unique(scan_id, company_id)
+      indexes:
+        - (company_id, cached_at desc)    # latest snapshot per company
+
+    bottlenecks:
+      columns:
+        - id                 serial primary key
+        - scan_id            int references scans(id) on delete cascade
+        - layer              text
+        - description        text
+        - severity           double precision
+        - trend              text             # worsening|stable|improving
+        - supporting_signals text[]
+        - confidence         double precision
+
+    company_exposures:
+      columns:
+        - id            serial primary key
+        - scan_id       int references scans(id) on delete cascade
+        - company_id    int references companies(id)
+        - exposure_type text            # beneficiary|at_risk|neutral
+        - severity      double precision
+        - reasoning     text
+
+# ---------------------------------------------------------------------------
+# Ecosystem seed (Python module, applied via seed script)
+# ---------------------------------------------------------------------------
+ecosystem_seed:
+  source_file: backend/app/data/ecosystem_seed.py
+  script: backend/scripts/seed_ecosystem.py
+  invocation: uv run python -m scripts.seed_ecosystem
+  scope: |
+    Authored by assistant from the ~21 cached companies. Populates the
+    companies + ecosystem_edges tables with NVIDIA, AMD, Intel, TSMC, ASML,
+    Samsung, SK Hynix, Micron, Broadcom, Qualcomm, Marvell, Supermicro,
+    Palantir, Microsoft, Alphabet, Meta, Amazon, Tesla, Arista — including
+    aliases (e.g. "AMD" + "Advanced Micro Devices" mapped to the same row).
+  idempotent: true   # safe to re-run, uses ON CONFLICT DO NOTHING / DO UPDATE
+
+# ---------------------------------------------------------------------------
+# Visual design tokens (Tailwind config + globals)
+# ---------------------------------------------------------------------------
+design:
+  palette:
+    bg_app: "#F5F4EF"          # warm off-white app background
+    bg_card: "#FFFFFF"
+    bg_card_alt: "#E8EFE9"     # tinted card (Investment Opportunity)
+    bg_card_risk: "#FBECEC"    # tinted card (Identified Risk)
+    text_primary: "#0F1F1C"
+    text_muted: "#6B7672"
+    border: "#E3E1DA"
+    primary: "#0F4D43"         # deep teal — buttons, accents, sidebar selected
+    primary_soft: "#0F4D4314"  # 8% alpha teal — selected nav bg
+    bullish: "#0F8F73"         # green chip
+    bullish_bg: "#E3F1EC"
+    bearish: "#C0392B"         # red chip
+    bearish_bg: "#FBE6E4"
+    neutral: "#6B7672"
+  typography:
+    family_sans: "Inter, ui-sans-serif, system-ui"
+    family_display: "Inter, ui-sans-serif, system-ui"
+    weights: [400, 500, 600, 700]
+  radius:
+    card: "1rem"
+    chip: "9999px"
+    button: "0.75rem"
+  shadow:
+    card: "0 1px 2px rgba(15,31,28,0.04), 0 1px 1px rgba(15,31,28,0.03)"
+
+# ---------------------------------------------------------------------------
+# Screen flow — 3 screens
+# ---------------------------------------------------------------------------
+screens:
+  s1_company_picker:
+    path: /
+    purpose: Pick the primary company to investigate.
+    elements:
+      - search input (debounced) with company name + ticker
+      - grid of known companies as cards (name, ticker, has_data badge, last_scan_at)
+      - "Use a custom company" affordance — accepts arbitrary text + optional ticker
+      - cached/known list comes from GET /api/companies
+    behaviour:
+      - clicking a card or pressing Enter routes to /ecosystem?company=<name>
+      - custom (uncached) company still proceeds; downstream screens show "no data yet"
+      - if DB has zero scans, show empty-state hero with "Run a scan to begin" CTA
+        pointing to the existing /api/scan endpoint (not wired in v0 UI)
+    accept:
+      - lists every company in DB (from companies table joined to latest company_scans)
+      - shows last_scan_at + data freshness
+
+  s2_ecosystem_picker:
+    path: /ecosystem
+    query_params: [company]
+    purpose: Confirm/curate which related companies the user wants on the dashboard sidebar.
+    data_source: GET /api/ecosystem/{company}
+    elements:
+      - header with primary company name + ticker
+      - 4 columns: Competitors / Customers / Suppliers / Adjacent
+      - each item is a checkbox row (name, ticker, sector, has_data badge)
+      - selected count + Continue button
+      - "Add custom related company" inline form (name, ticker, relation_type)
+    behaviour:
+      - all ecosystem members default to checked
+      - user can uncheck items they don't want in sidebar
+      - selection persisted to localStorage keyed by primary company
+      - custom-added related companies persisted to localStorage ONLY (not DB)
+      - Continue routes to /dashboard?company=<primary>
+    accept:
+      - if primary has no ecosystem mapping, shows empty state + "Add custom" CTA
+      - user-added companies persist across reloads via localStorage
+
+  s3_dashboard:
+    path: /dashboard
+    query_params: [company]
+    purpose: Final analytics view for the active company within its ecosystem.
+    layout:
+      sidebar:
+        width: 240px
+        sections:
+          - Brand block (MarketLens AI / Precision Intelligence)
+          - Primary company (selected by default, click to focus)
+          - "Competitors" group — list of selected competitors
+          - "Customers" group
+          - "Suppliers" group
+          - "Adjacent" group
+          - Footer: "AI Scrape Toggle" decorative pill (cache_only mode for now)
+      header:
+        - h1: "<active_company> Intelligence Hub"
+        - subtitle: "Real-time news processing & portfolio risk assessment."
+        - top-right: Daily AI Scrape toggle (disabled / decorative), bell, settings, avatar
+      content:
+        top_row:
+          - News Summary card (3 bullet points, takes 2 columns)
+          - Investment Opportunity card (1 column, tinted bg_card_alt)
+          - Identified Risk card (1 column, tinted bg_card_risk)
+        news_table:
+          - Title: "Top 10 News: <company> (<ticker>)"
+          - Right-side controls: Export PDF (decorative), Filters (direction/lens dropdown)
+          - Rows: source name + age, headline, direction chip (Bullish/Bearish/Neutral)
+          - Footer link: "View All Intelligence Reports"
+    data_sources:
+      - GET /api/summary/{company} for the 3 top-row cards
+      - GET /api/news/{company}?limit=10 for the news table
+      - sidebar derived from localStorage (selected_ecosystem[company]) + GET /api/ecosystem/{company}
+    behaviour:
+      - clicking a sidebar entry switches active_company (URL ?company= updates) and refetches
+      - browser back/forward works (URL is source of truth for active company)
+      - if data missing for a company → empty state with "No scan data yet for <company>"
+      - direction chip colours: positive=bullish (green), negative=bearish (red), neutral=neutral
+    accept:
+      - all sidebar switches under 200ms when data is cached client-side
+      - empty states never crash
+      - works for every company that has at least one scan in DB
+
+# ---------------------------------------------------------------------------
+# Backend changes required
+# ---------------------------------------------------------------------------
+backend_changes:
+  removed:
+    - backend/data/cache/*.json   # moved to backend/data/cache_archive/, then live dir cleared
+    - backend/app/services/cache.py  # superseded by DB-backed service
+  new_files:
+    - backend/app/db/__init__.py
+    - backend/app/db/engine.py            # async engine + session factory
+    - backend/app/db/models.py            # SQLModel tables
+    - backend/app/db/repositories.py      # CRUD helpers per table
+    - backend/app/data/ecosystem_seed.py  # Python dict of seed mappings
+    - backend/app/services/news_ranker.py # parses raw_content JSON → ranked news
+    - backend/app/services/summary_builder.py # derives summary cards
+    - backend/app/api/companies.py        # GET /api/companies
+    - backend/app/api/ecosystem.py        # GET /api/ecosystem/{company}
+    - backend/app/api/dashboard.py        # GET /api/summary/{c}, /api/news/{c}
+    - backend/scripts/seed_ecosystem.py   # one-shot seed populator
+    - backend/alembic.ini                 # alembic config
+    - backend/migrations/...              # alembic env + versions
+  modified_files:
+    - backend/main.py                     # add CORS, db lifespan, mount new routers
+    - backend/app/core/config.py          # add DATABASE_URL + CORS_ORIGINS settings
+    - backend/app/services/pipeline.py    # replace cache.py imports with db repositories
+    - backend/app/services/query_gen.py   # fix B4 (ticker fallback)
+    - backend/pyproject.toml              # add sqlalchemy, sqlmodel, asyncpg, alembic
+  new_endpoints:
+    - method: GET
+      path: /api/companies
+      returns: |
+        {
+          "companies": [
+            {"name": str, "ticker": str|null, "sector": str|null,
+             "last_scan_at": iso8601|null, "signal_count": int, "has_data": bool}
+          ]
+        }
+      derivation: select companies + latest company_scans aggregate.
+
+    - method: GET
+      path: /api/ecosystem/{company}
+      returns: |
+        {
+          "primary": {"name": str, "ticker": str|null, "sector": str|null, "has_data": bool},
+          "competitors": [Company...],
+          "customers":   [Company...],
+          "suppliers":   [Company...],
+          "adjacent":    [Company...]
+        }
+      derivation: |
+        Resolve primary by canonical name or alias (case-insensitive).
+        Join ecosystem_edges where primary_id = primary.id, group by relation_type.
+        404 if company not found.
+
+    - method: GET
+      path: /api/summary/{company}
+      returns: |
+        {
+          "company_name": str,
+          "ticker": str|null,
+          "news_summary": [str, str, str],
+          "opportunity": {"title": str, "headline": str, "detail": str, "upside_label": str} | null,
+          "risk":        {"title": str, "headline": str, "detail": str, "severity_label": str} | null
+        }
+      derivation: |
+        Load latest company_scans row for company → extracted_signals.
+        news_summary = top 3 signals sorted by (confidence * (source_credibility default 0.5)).
+        opportunity  = highest-confidence signal where direction == 'positive'.
+        risk         = highest-confidence signal where direction == 'negative'.
+        Returns nulls for opportunity/risk if none match.
+
+    - method: GET
+      path: /api/news/{company}
+      query_params: [limit, direction, lens]
+      returns: |
+        {
+          "company_name": str,
+          "ticker": str|null,
+          "items": [
+            {
+              "id": str,                    # sha1(url+headline)[:12]
+              "source": str,                # "Reuters", "Bloomberg", or domain
+              "source_credibility": float,
+              "url": str,
+              "headline": str,
+              "snippet": str,
+              "published_at": iso8601|null,
+              "age_label": str,             # "12m ago"/"2h ago"/"3d ago"
+              "direction": "positive"|"negative"|"neutral",
+              "lens_id": str,
+              "importance_score": float
+            }
+          ]
+        }
+      derivation: |
+        Load latest company_scans → raw_results (jsonb).
+        For each scrape_result where source_type in ('serp_news','serp_web'):
+          parse raw_content as JSON → {"organic":[...],"news":[...]}.
+          For each item in organic+news with a link:
+            extract {link, title, description, source, date}.
+        Score = source_credibility * recency_weight(date) * signal_link_bonus.
+        recency_weight: <24h=1.0, <7d=0.7, <30d=0.4, older=0.2, unknown=0.5.
+        signal_link_bonus: 1.15 if headline keyword-overlaps an extracted_signal headline, else 1.0.
+        Direction inferred from matching signal's direction; else "neutral".
+        Dedupe by URL host+path. Sort desc by score, return top `limit` (default 10).
+  existing_endpoints_kept:
+    - GET /health
+    - POST /api/scan
+  existing_endpoints_removed:
+    - GET /api/cache             # superseded by /api/companies
+    - GET /api/cache/{company}   # superseded by /api/summary + /api/news
+
+# ---------------------------------------------------------------------------
+# Bugs to fix (recorded in BUGFIXES.md with Problem / Root Cause / Solution)
+# ---------------------------------------------------------------------------
+bugs:
+  B1:
+    title: Duplicate cache for the same company under different names
+    files: [backend/app/services/cache.py, backend/data/cache/*.json]
+    fix_approach: |
+      During DB migration, dedupe via companies.aliases. Service layer resolves
+      "AMD" → companies row with aliases=["AMD","Advanced Micro Devices"].
+      Seed script enforces canonical names.
+  B2:
+    title: Cache-hit branch drops scrape counters
+    files: [backend/app/services/pipeline.py]
+    fix_approach: |
+      In scrape_company cache-hit branch, include query_count and result_count
+      from the stored row.
+  B3:
+    title: is_fresh always called with tier="early" (6h)
+    files: [backend/app/services/pipeline.py]
+    fix_approach: |
+      Compute the cache TTL per query's tier (use the longest tier the
+      caller will actually consume) instead of a blanket 6h.
+  B4:
+    title: Ticker fallback corrupts international queries
+    files: [backend/app/services/query_gen.py]
+    fix_approach: |
+      Drop the company_name.split()[0].upper() fallback. If ticker is None,
+      omit ticker-specific templates rather than emitting garbage tickers.
+  B5_note:
+    title: source_urls empty on most extracted signals (LLM compliance)
+    files: [backend/app/agents/agent.py]
+    fix_approach: |
+      Out of scope for v0 — recorded only. The news ranker compensates by
+      using headline keyword overlap to link signals to news items.
+
+# ---------------------------------------------------------------------------
+# Frontend structure
+# ---------------------------------------------------------------------------
+frontend_structure:
+  root: ./frontend
+  files:
+    - app/layout.tsx
+    - app/page.tsx                  # Screen 1
+    - app/ecosystem/page.tsx        # Screen 2
+    - app/dashboard/page.tsx        # Screen 3
+    - app/globals.css
+    - components/Sidebar.tsx
+    - components/CompanyCard.tsx
+    - components/SummaryCards.tsx
+    - components/NewsTable.tsx
+    - components/DirectionChip.tsx
+    - components/EmptyState.tsx
+    - components/Brand.tsx
+    - lib/api.ts
+    - lib/types.ts
+    - lib/storage.ts
+    - lib/format.ts
+    - tailwind.config.ts
+    - postcss.config.mjs
+    - next.config.ts
+    - tsconfig.json
+    - package.json
+    - .env.local.example            # NEXT_PUBLIC_API_BASE=http://localhost:8000
+  state:
+    selected_ecosystem:
+      storage: localStorage
+      key_format: "ce.selected_ecosystem.<primary_company_slug>"
+      value_shape: |
+        {
+          "competitors": string[],
+          "customers": string[],
+          "suppliers": string[],
+          "adjacent": string[],
+          "custom": [{"name": str, "ticker": str|null, "relation_type": str}]
+        }
+    last_active_company:
+      storage: localStorage
+      key: "ce.last_active_company"
+  routing:
+    - "/"
+    - "/ecosystem?company=NVIDIA"
+    - "/dashboard?company=NVIDIA"
+
+# ---------------------------------------------------------------------------
+# Out of scope for v0
+# ---------------------------------------------------------------------------
+out_of_scope_v0:
+  - Live SSE-driven /api/scan UI (endpoint exists, no UI wired)
+  - PDF export
+  - Daily AI Scrape scheduler
+  - Notifications bell
+  - User accounts / auth
+  - Dark mode
+  - Mobile responsive layout (target desktop ≥1024px)
+  - Backfilling signals' missing source_urls (B5)
+
+# ---------------------------------------------------------------------------
+# Testing strategy
+# ---------------------------------------------------------------------------
+testing:
+  philosophy: |
+    Rapid development. No automated unit/integration tests in v0.
+    All validation happens via Playwright-driven manual click-through.
+  smoke_checklist_per_change:
+    - backend imports and starts without errors
+    - GET /api/companies returns 200 (empty array OK)
+    - frontend npm run dev starts without errors
+    - / loads and displays empty-state OR a company list
+    - selecting a company routes to /ecosystem with the right query param
+    - /ecosystem shows 4 columns when ecosystem mapping exists
+    - Continue routes to /dashboard
+    - /dashboard renders without console errors for at least one seeded company
+      (after a scan has been run or after seed script populates a demo company)
+    - clicking another sidebar company swaps the dashboard data

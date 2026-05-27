@@ -14,6 +14,7 @@ wheels/
 
 # Runtime data & cache
 data/cache/
+data/cache_archive/
 logs/
 *.log
 
