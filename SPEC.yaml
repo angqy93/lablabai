@@ -390,6 +390,26 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P1_1_ecosystem_n_plus_one:
+    shipped_on: 2026-05-28
+    summary: |
+      Replaced the per-peer get_latest_company_scan() loop in /api/ecosystem
+      with a single batched query (get_latest_company_scans_batch) using a
+      window-style subquery joining CompanyScan to a max(cached_at)
+      group-by. 1+18 queries → ~6 queries total per ecosystem call.
+    backend_changes:
+      - repositories.py: new get_latest_company_scans_batch(company_ids)
+        returns {company_id: CompanyScan} in one query.
+      - api/ecosystem.py: drops the async _with_data loop in favour of
+        synchronous _project that just looks up the batch map. Same
+        return shape.
+    validation: |
+      Smoke passes unchanged. Endpoint still returns 18 peers with
+      has_data + verdict + readacross_direction. Absolute latency is
+      bounded by Neon round-trip from Asia (~150ms each), so wall-clock
+      improvement is modest; query-count reduction (1+18 → ~6) is the
+      meaningful win.
+
   P0_4_recommendation_agent:
     shipped_on: 2026-05-28
     summary: |

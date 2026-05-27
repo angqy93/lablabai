@@ -166,6 +166,38 @@ async def upsert_ecosystem_edge(
     await session.execute(stmt)
 
 
+async def get_latest_company_scans_batch(
+    session: AsyncSession, company_ids: list[int]
+) -> dict[int, CompanyScan]:
+    """Return {company_id: latest CompanyScan} for many companies in ONE query.
+
+    Replaces the N+1 loop in /api/ecosystem (P1.1).
+    """
+    if not company_ids:
+        return {}
+    latest_subq = (
+        select(
+            CompanyScan.company_id,
+            func.max(CompanyScan.cached_at).label("latest"),
+        )
+        .where(CompanyScan.company_id.in_(company_ids))
+        .group_by(CompanyScan.company_id)
+        .subquery()
+    )
+    stmt = (
+        select(CompanyScan)
+        .join(
+            latest_subq,
+            and_(
+                CompanyScan.company_id == latest_subq.c.company_id,
+                CompanyScan.cached_at == latest_subq.c.latest,
+            ),
+        )
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return {r.company_id: r for r in rows}
+
+
 async def get_ecosystem(
     session: AsyncSession, primary_id: int
 ) -> dict[str, list[Company]]:
