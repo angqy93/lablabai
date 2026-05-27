@@ -390,6 +390,32 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P0_2_master_brief:
+    shipped_on: 2026-05-28
+    summary: |
+      Persistent Master Brief band at the top of the primary dashboard.
+      Renders the synthesis the coordinator was already producing
+      (scans.summary + bottlenecks + company_exposures + contradictions).
+      Expanded by default in primary view; collapses automatically when
+      the user pivots to a peer (still visible as a headline strip).
+    backend_changes:
+      - new file backend/app/api/brief.py with GET /api/brief/{primary}
+      - main.py mounts brief_router
+    frontend_changes:
+      - lib/types.ts: BriefBottleneck, BriefExposureItem, BriefContradiction,
+        BriefResponse
+      - lib/api.ts: brief()
+      - new components/MasterBrief.tsx — dark teal band with collapsible
+        4-column layout (Bottlenecks, Beneficiaries, At-risk, Risks/Opps/
+        Contradictions). Each beneficiary / at-risk chip is clickable to
+        pivot the sidebar via onSelectCompany.
+      - app/dashboard/page.tsx — loads brief per primary, renders above
+        SummaryCards in both primary and peer view; collapsed in peer.
+    validation: |
+      Playwright 03_dashboard_primary.png shows expanded brief with all
+      four columns. 04_dashboard_amd_readacross.png shows collapsed brief
+      header strip + Read-across panel below. No new console errors.
+
   P0_1_sidebar_as_lens:
     shipped_on: 2026-05-28
     summary: |

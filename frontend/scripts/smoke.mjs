@@ -63,10 +63,17 @@ async function main() {
 
     console.log("→ Screen 3: /dashboard");
     await page.waitForURL(/\/dashboard/, { timeout: 15000 });
-    // Wait until the loading skeleton or content appears.
     await page.waitForSelector('h1:has-text("Intelligence Hub")', { timeout: 20000 });
-    // Settle.
-    await page.waitForTimeout(1500);
+    // Wait for the Master Brief band to land.
+    const sawBrief = await page
+      .waitForFunction(
+        () => /master brief/i.test(document.body.innerText || ""),
+        { timeout: 15000 }
+      )
+      .then(() => true)
+      .catch(() => false);
+    if (!sawBrief) console.log("  WARN: Master Brief never appeared");
+    await page.waitForTimeout(1000);
     await shot(page, "03_dashboard_primary");
 
     const sidebarItem = page.locator("aside button", { hasText: "AMD" }).first();

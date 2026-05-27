@@ -10,6 +10,7 @@ import {
   setLastActiveCompany,
 } from "@/lib/storage";
 import type {
+  BriefResponse,
   CompanyMeta,
   EcosystemResponse,
   NewsResponse,
@@ -21,6 +22,7 @@ import { Sidebar, SIDEBAR_ICONS } from "@/components/Sidebar";
 import { SummaryCards } from "@/components/SummaryCards";
 import { NewsTable } from "@/components/NewsTable";
 import { ReadacrossPanel } from "@/components/ReadacrossPanel";
+import { MasterBrief } from "@/components/MasterBrief";
 import { EmptyState } from "@/components/EmptyState";
 
 function DashboardContent() {
@@ -33,6 +35,7 @@ function DashboardContent() {
   const [summary, setSummary] = useState<SummaryResponse | null>(null);
   const [news, setNews] = useState<NewsResponse | null>(null);
   const [readacross, setReadacross] = useState<ReadacrossResponse | null>(null);
+  const [brief, setBrief] = useState<BriefResponse | null>(null);
   const [loadingActive, setLoadingActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -67,6 +70,19 @@ function DashboardContent() {
       cancelled = true;
     };
   }, [primaryName, router]);
+
+  // Load the ecosystem-wide Master Brief once per primary.
+  useEffect(() => {
+    if (!primaryName) return;
+    let cancelled = false;
+    api
+      .brief(primaryName)
+      .then((b) => !cancelled && setBrief(b))
+      .catch(() => !cancelled && setBrief(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [primaryName]);
 
   // Load read-across whenever the user pivots to a peer.
   useEffect(() => {
@@ -262,6 +278,13 @@ function DashboardContent() {
           />
         ) : (
           <>
+            {brief?.has_brief ? (
+              <MasterBrief
+                data={brief}
+                onSelectCompany={switchTo}
+                initiallyExpanded={!isPeerView}
+              />
+            ) : null}
             {isPeerView && readacross ? (
               <div className="mb-6">
                 <ReadacrossPanel data={readacross} />
