@@ -1,0 +1,172 @@
+"""SQLModel tables for ConstraintAlpha.
+
+Hybrid schema: normalized for company + ecosystem; JSONB for scan analytics.
+See SPEC.yaml > db_schema.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlmodel import Field, SQLModel
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Company(SQLModel, table=True):
+    __tablename__ = "companies"
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = Field(index=True, unique=True)
+    search_name: str | None = None
+    ticker: str | None = Field(default=None, unique=True, index=True)
+    sector: str | None = None
+    aliases: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(ARRAY(String), nullable=False, server_default="{}"),
+    )
+    created_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
+
+
+class EcosystemEdge(SQLModel, table=True):
+    __tablename__ = "ecosystem_edges"
+    __table_args__ = (
+        UniqueConstraint("primary_id", "related_id", "relation_type", name="uq_eco_triple"),
+        CheckConstraint(
+            "relation_type in ('competitor','customer','supplier','adjacent')",
+            name="ck_eco_relation_type",
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    primary_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+        )
+    )
+    related_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+        )
+    )
+    relation_type: str
+    source: str = Field(default="seed")
+
+
+class Scan(SQLModel, table=True):
+    __tablename__ = "scans"
+
+    id: int | None = Field(default=None, primary_key=True)
+    primary_id: int | None = Field(
+        default=None,
+        sa_column=Column(Integer, ForeignKey("companies.id"), nullable=True, index=True),
+    )
+    intensity: str = Field(default="high")
+    status: str = Field(default="pending")
+    started_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
+    completed_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+    summary: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSONB, nullable=True)
+    )
+    contradictions: list[Any] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
+    )
+    corroborations: list[Any] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
+    )
+
+
+class CompanyScan(SQLModel, table=True):
+    """Per-company snapshot from a scan. Replaces the old per-file JSON cache."""
+
+    __tablename__ = "company_scans"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "company_id", name="uq_scan_company"),
+        Index("ix_company_scans_company_latest", "company_id", "cached_at"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    scan_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            Integer, ForeignKey("scans.id", ondelete="CASCADE"), nullable=True, index=True
+        ),
+    )
+    company_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("companies.id"), nullable=False, index=True
+        )
+    )
+    raw_results: list[Any] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
+    )
+    extracted_signals: list[Any] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
+    )
+    result_count: int = Field(default=0)
+    query_count: int = Field(default=0)
+    cached_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
+
+
+class Bottleneck(SQLModel, table=True):
+    __tablename__ = "bottlenecks"
+
+    id: int | None = Field(default=None, primary_key=True)
+    scan_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True
+        )
+    )
+    layer: str | None = None
+    description: str | None = None
+    severity: float | None = None
+    trend: str | None = None
+    supporting_signals: list[str] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
+    )
+    confidence: float | None = None
+
+
+class CompanyExposure(SQLModel, table=True):
+    __tablename__ = "company_exposures"
+
+    id: int | None = Field(default=None, primary_key=True)
+    scan_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True
+        )
+    )
+    company_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("companies.id"), nullable=False, index=True
+        )
+    )
+    exposure_type: str | None = None
+    severity: float | None = None
+    reasoning: str | None = None
