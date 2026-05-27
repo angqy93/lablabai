@@ -104,3 +104,46 @@ export interface ReadacrossResponse {
   supporting_signals: ReadacrossSignal[];
   has_exposure: boolean;
 }
+
+export interface BriefBottleneck {
+  layer: string | null;
+  description: string | null;
+  severity: number | null;
+  trend: "worsening" | "stable" | "improving" | null;
+  supporting_signals: string[];
+  confidence: number | null;
+}
+
+export interface BriefExposureItem {
+  company: string;
+  ticker: string | null;
+  severity: number | null;
+  reasoning: string | null;
+}
+
+export interface BriefContradiction {
+  signal_a_id?: string;
+  signal_b_id?: string;
+  company_a?: string;
+  company_b?: string;
+  lens_a?: string;
+  lens_b?: string;
+  description?: string;
+}
+
+export interface BriefResponse {
+  scan_id: number | null;
+  primary: { name: string; ticker: string | null; sector: string | null };
+  headline: string;
+  overall_direction: "positive" | "negative" | "neutral" | "mixed";
+  key_risks: string[];
+  key_opportunities: string[];
+  bottlenecks: BriefBottleneck[];
+  beneficiaries: BriefExposureItem[];
+  at_risk: BriefExposureItem[];
+  neutral_exposures: BriefExposureItem[];
+  contradictions: BriefContradiction[];
+  corroborations: Array<{ a: string; b: string; boost: number }>;
+  scan_completed_at: string | null;
+  has_brief: boolean;
+}

@@ -16,6 +16,7 @@ override_feature_enabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, False)
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.brief import router as brief_router
 from app.api.companies import router as companies_router
 from app.api.dashboard import router as dashboard_router
 from app.api.ecosystem import router as ecosystem_router
@@ -50,6 +51,7 @@ app.include_router(companies_router)
 app.include_router(ecosystem_router)
 app.include_router(dashboard_router)
 app.include_router(readacross_router)
+app.include_router(brief_router)
 
 
 @app.get("/health")

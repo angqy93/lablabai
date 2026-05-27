@@ -1,4 +1,5 @@
 import type {
+  BriefResponse,
   CompanyListResponse,
   EcosystemResponse,
   NewsResponse,
@@ -31,4 +32,6 @@ export const api = {
     getJSON<ReadacrossResponse>(
       `/api/readacross/${encodeURIComponent(primary)}/${encodeURIComponent(peer)}`
     ),
+  brief: (primary: string) =>
+    getJSON<BriefResponse>(`/api/brief/${encodeURIComponent(primary)}`),
 };
