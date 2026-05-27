@@ -51,9 +51,31 @@ export function Sidebar({ primary, groups, activeCompany, onSelect }: Props) {
                   key={c.name}
                   onClick={() => onSelect(c.name)}
                   className={`nav-item ${activeCompany === c.name ? "nav-item-active" : ""}`}
+                  title={
+                    c.readacross_direction === "positive"
+                      ? `Bullish read-across for ${primary.name}`
+                      : c.readacross_direction === "negative"
+                      ? `Bearish read-across for ${primary.name}`
+                      : c.readacross_direction === "neutral"
+                      ? `Neutral read-across for ${primary.name}`
+                      : undefined
+                  }
                 >
                   {g.icon}
-                  <span className="truncate">{c.name}</span>
+                  <span className="truncate flex-1 text-left">{c.name}</span>
+                  {c.readacross_direction ? (
+                    <span
+                      className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{
+                        background:
+                          c.readacross_direction === "positive"
+                            ? "var(--color-bullish)"
+                            : c.readacross_direction === "negative"
+                            ? "var(--color-bearish)"
+                            : "var(--color-neutral)",
+                      }}
+                    />
+                  ) : null}
                 </button>
               ))}
             </div>

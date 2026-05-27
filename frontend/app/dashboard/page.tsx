@@ -13,12 +13,14 @@ import type {
   CompanyMeta,
   EcosystemResponse,
   NewsResponse,
+  ReadacrossResponse,
   RelationType,
   SummaryResponse,
 } from "@/lib/types";
 import { Sidebar, SIDEBAR_ICONS } from "@/components/Sidebar";
 import { SummaryCards } from "@/components/SummaryCards";
 import { NewsTable } from "@/components/NewsTable";
+import { ReadacrossPanel } from "@/components/ReadacrossPanel";
 import { EmptyState } from "@/components/EmptyState";
 
 function DashboardContent() {
@@ -30,8 +32,11 @@ function DashboardContent() {
   const [ecosystem, setEcosystem] = useState<EcosystemResponse | null>(null);
   const [summary, setSummary] = useState<SummaryResponse | null>(null);
   const [news, setNews] = useState<NewsResponse | null>(null);
+  const [readacross, setReadacross] = useState<ReadacrossResponse | null>(null);
   const [loadingActive, setLoadingActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const isPeerView = !!primaryName && activeName !== primaryName;
 
   // Load ecosystem once per primary.
   useEffect(() => {
@@ -62,6 +67,22 @@ function DashboardContent() {
       cancelled = true;
     };
   }, [primaryName, router]);
+
+  // Load read-across whenever the user pivots to a peer.
+  useEffect(() => {
+    if (!isPeerView) {
+      setReadacross(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .readacross(primaryName, activeName)
+      .then((r) => !cancelled && setReadacross(r))
+      .catch(() => !cancelled && setReadacross(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [primaryName, activeName, isPeerView]);
 
   // Reload summary + news whenever active company changes.
   useEffect(() => {
@@ -241,6 +262,11 @@ function DashboardContent() {
           />
         ) : (
           <>
+            {isPeerView && readacross ? (
+              <div className="mb-6">
+                <ReadacrossPanel data={readacross} />
+              </div>
+            ) : null}
             <SummaryCards data={summary} />
             <div className="mt-6">
               <NewsTable
