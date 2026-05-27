@@ -390,6 +390,37 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P1_4_richer_cards:
+    shipped_on: 2026-05-28
+    summary: |
+      Opportunity / Risk cards now produced by a dedicated narrative_agent
+      with strict structured prompt (hook + 3-sentence narrative with at
+      least one concrete number + why_it_matters + source URLs). Persisted
+      to company_scans.summary_cards. Frontend renders the rich shape
+      with source pills; falls back to the legacy shape for any company
+      not yet narrated.
+    backend_changes:
+      - agents/agent.py: new narrative_agent. Enforces JSON {news_summary:
+        [{text, source_urls}], opportunity: {hook, narrative,
+        why_it_matters, source_urls, supporting_signal_ids}, risk: ...}.
+      - new scripts/narrate.py — runs the agent over each company's
+        fact signals + top news_items, overwrites summary_cards.
+        Idempotent. Ran for NVIDIA initially (hook: "Pricing power
+        intensifying"); full batch run in progress.
+    frontend_changes:
+      - lib/types.ts: SummaryCardLegacy + SummaryCardNarrative union,
+        SummaryNewsBullet, isNarrativeCard() guard.
+      - components/SummaryCards.tsx: rebuilt into a NarrativeCard sub
+        component that renders either the new shape (hook → narrative →
+        why-it-matters → source pills) or the legacy shape (title →
+        headline → label). News bullets accept {text, source_urls} and
+        attach inline source link icons.
+    validation: |
+      Smoke 03_dashboard_primary.png shows NVIDIA cards with
+      "Pricing power intensifying" / "Supply chain bottleneck looms"
+      hooks, narrative paragraphs, why-it-matters italics, and source
+      pills (Investing.com etc.).
+
   P1_3_prices:
     shipped_on: 2026-05-28
     summary: |

@@ -53,7 +53,8 @@ export interface EcosystemResponse {
 
 export type Direction = "positive" | "negative" | "neutral";
 
-export interface SummaryCard {
+/** Legacy deterministic shape from build_summary. */
+export interface SummaryCardLegacy {
   title: string;
   headline: string;
   detail: string;
@@ -61,13 +62,34 @@ export interface SummaryCard {
   severity_label?: string;
 }
 
+/** Richer shape produced by the narrative_agent. */
+export interface SummaryCardNarrative {
+  hook: string;
+  narrative: string;
+  why_it_matters: string;
+  source_urls: string[];
+  supporting_signal_ids: string[];
+}
+
+export type SummaryCard = SummaryCardLegacy | SummaryCardNarrative;
+
+export interface SummaryNewsBullet {
+  text: string;
+  source_urls: string[];
+}
+
 export interface SummaryResponse {
   company_name: string;
   ticker: string | null;
-  news_summary: string[];
+  // News summary can be either old flat strings or new {text, source_urls}.
+  news_summary: (string | SummaryNewsBullet)[];
   opportunity: SummaryCard | null;
   risk: SummaryCard | null;
   has_data: boolean;
+}
+
+export function isNarrativeCard(c: SummaryCard | null | undefined): c is SummaryCardNarrative {
+  return !!c && "narrative" in c;
 }
 
 export type SourceClass =
