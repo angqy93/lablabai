@@ -12,4 +12,9 @@ dependencies = [
     "pydantic>=2.12.5,<2.13",
     "pydantic-settings>=2.14.1",
     "uvicorn>=0.48.0",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "sqlmodel>=0.0.22",
+    "asyncpg>=0.30.0",
+    "alembic>=1.14.0",
+    "greenlet>=3.1.0",
 ]

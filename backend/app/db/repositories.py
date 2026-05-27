@@ -1,0 +1,302 @@
+"""Repository / query helpers for DB tables.
+
+Use these from API handlers and services instead of raw SQL.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import and_, desc, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import (
+    Bottleneck,
+    Company,
+    CompanyExposure,
+    CompanyScan,
+    EcosystemEdge,
+    Scan,
+)
+
+
+# ---------------------------------------------------------------------------
+# Companies
+# ---------------------------------------------------------------------------
+
+
+def _norm(name: str) -> str:
+    return name.strip().lower()
+
+
+async def upsert_company(
+    session: AsyncSession,
+    *,
+    name: str,
+    ticker: str | None = None,
+    sector: str | None = None,
+    search_name: str | None = None,
+    aliases: list[str] | None = None,
+) -> Company:
+    """Insert or fetch by name (case-insensitive). Merges aliases."""
+    existing = await find_company_by_name_or_alias(session, name)
+    if existing:
+        changed = False
+        if ticker and not existing.ticker:
+            existing.ticker = ticker
+            changed = True
+        if sector and not existing.sector:
+            existing.sector = sector
+            changed = True
+        if search_name and not existing.search_name:
+            existing.search_name = search_name
+            changed = True
+        if aliases:
+            merged = set(existing.aliases or []) | set(aliases) | {name}
+            if existing.search_name:
+                merged.add(existing.search_name)
+            new_aliases = sorted(merged)
+            if new_aliases != list(existing.aliases or []):
+                existing.aliases = new_aliases
+                changed = True
+        if changed:
+            session.add(existing)
+            await session.flush()
+        return existing
+
+    aliases_set = set(aliases or []) | {name}
+    if search_name:
+        aliases_set.add(search_name)
+    company = Company(
+        name=name,
+        ticker=ticker,
+        sector=sector,
+        search_name=search_name,
+        aliases=sorted(aliases_set),
+    )
+    session.add(company)
+    await session.flush()
+    return company
+
+
+async def find_company_by_name_or_alias(
+    session: AsyncSession, name: str
+) -> Company | None:
+    """Case-insensitive lookup by name, search_name, ticker, or alias."""
+    norm = _norm(name)
+    stmt = select(Company).where(
+        or_(
+            func.lower(Company.name) == norm,
+            func.lower(Company.search_name) == norm,
+            func.lower(Company.ticker) == norm,
+            Company.aliases.any(name),  # exact alias match
+        )
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
+async def list_companies_with_latest_scan(
+    session: AsyncSession,
+) -> list[dict[str, Any]]:
+    """Return every company with its latest CompanyScan summary (if any)."""
+    latest_subq = (
+        select(
+            CompanyScan.company_id,
+            func.max(CompanyScan.cached_at).label("latest"),
+        )
+        .group_by(CompanyScan.company_id)
+        .subquery()
+    )
+    stmt = (
+        select(Company, CompanyScan)
+        .outerjoin(latest_subq, latest_subq.c.company_id == Company.id)
+        .outerjoin(
+            CompanyScan,
+            and_(
+                CompanyScan.company_id == Company.id,
+                CompanyScan.cached_at == latest_subq.c.latest,
+            ),
+        )
+        .order_by(Company.name.asc())
+    )
+    result = await session.execute(stmt)
+    out: list[dict[str, Any]] = []
+    for company, scan in result.all():
+        signal_count = len(scan.extracted_signals) if scan else 0
+        out.append(
+            {
+                "name": company.name,
+                "ticker": company.ticker,
+                "sector": company.sector,
+                "search_name": company.search_name,
+                "has_data": scan is not None,
+                "signal_count": signal_count,
+                "last_scan_at": scan.cached_at.isoformat() if scan else None,
+            }
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Ecosystem
+# ---------------------------------------------------------------------------
+
+
+async def upsert_ecosystem_edge(
+    session: AsyncSession,
+    *,
+    primary_id: int,
+    related_id: int,
+    relation_type: str,
+    source: str = "seed",
+) -> None:
+    """Insert (primary_id, related_id, relation_type) if not present."""
+    stmt = pg_insert(EcosystemEdge.__table__).values(
+        primary_id=primary_id,
+        related_id=related_id,
+        relation_type=relation_type,
+        source=source,
+    )
+    stmt = stmt.on_conflict_do_nothing(
+        index_elements=["primary_id", "related_id", "relation_type"]
+    )
+    await session.execute(stmt)
+
+
+async def get_ecosystem(
+    session: AsyncSession, primary_id: int
+) -> dict[str, list[Company]]:
+    """Return ecosystem grouped by relation_type."""
+    stmt = (
+        select(EcosystemEdge, Company)
+        .join(Company, Company.id == EcosystemEdge.related_id)
+        .where(EcosystemEdge.primary_id == primary_id)
+        .order_by(Company.name.asc())
+    )
+    result = await session.execute(stmt)
+    groups: dict[str, list[Company]] = {
+        "competitor": [],
+        "customer": [],
+        "supplier": [],
+        "adjacent": [],
+    }
+    for edge, company in result.all():
+        groups.setdefault(edge.relation_type, []).append(company)
+    return groups
+
+
+# ---------------------------------------------------------------------------
+# Company scans (the new "cache")
+# ---------------------------------------------------------------------------
+
+
+async def get_latest_company_scan(
+    session: AsyncSession, company_id: int
+) -> CompanyScan | None:
+    stmt = (
+        select(CompanyScan)
+        .where(CompanyScan.company_id == company_id)
+        .order_by(desc(CompanyScan.cached_at))
+        .limit(1)
+    )
+    result = await session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
+async def save_company_scan(
+    session: AsyncSession,
+    *,
+    company_id: int,
+    scan_id: int | None,
+    raw_results: list[dict[str, Any]],
+    query_count: int,
+    result_count: int,
+) -> CompanyScan:
+    """Insert a new CompanyScan row. Old rows are kept for history."""
+    row = CompanyScan(
+        company_id=company_id,
+        scan_id=scan_id,
+        raw_results=raw_results,
+        extracted_signals=[],
+        query_count=query_count,
+        result_count=result_count,
+    )
+    session.add(row)
+    await session.flush()
+    return row
+
+
+async def update_extracted_signals(
+    session: AsyncSession, company_scan_id: int, signals: list[dict[str, Any]]
+) -> None:
+    stmt = (
+        select(CompanyScan).where(CompanyScan.id == company_scan_id).limit(1)
+    )
+    res = await session.execute(stmt)
+    row = res.scalar_one_or_none()
+    if row is None:
+        return
+    row.extracted_signals = signals
+    session.add(row)
+    await session.flush()
+
+
+async def previous_extracted_signals(
+    session: AsyncSession, company_id: int, exclude_scan_id: int | None = None
+) -> list[dict[str, Any]]:
+    """Return extracted signals from the most recent OTHER scan for change detection."""
+    stmt = (
+        select(CompanyScan)
+        .where(CompanyScan.company_id == company_id)
+        .order_by(desc(CompanyScan.cached_at))
+    )
+    if exclude_scan_id is not None:
+        stmt = stmt.where(CompanyScan.id != exclude_scan_id)
+    stmt = stmt.limit(1)
+    res = await session.execute(stmt)
+    row = res.scalar_one_or_none()
+    return row.extracted_signals if row else []
+
+
+# ---------------------------------------------------------------------------
+# Scans
+# ---------------------------------------------------------------------------
+
+
+async def create_scan(
+    session: AsyncSession, *, primary_id: int | None, intensity: str
+) -> Scan:
+    scan = Scan(primary_id=primary_id, intensity=intensity, status="running")
+    session.add(scan)
+    await session.flush()
+    return scan
+
+
+async def finalize_scan(
+    session: AsyncSession,
+    scan_id: int,
+    *,
+    status: str,
+    summary: dict[str, Any] | None = None,
+    contradictions: list[Any] | None = None,
+    corroborations: list[Any] | None = None,
+    completed_at: datetime | None = None,
+) -> None:
+    res = await session.execute(select(Scan).where(Scan.id == scan_id))
+    scan = res.scalar_one_or_none()
+    if not scan:
+        return
+    scan.status = status
+    if summary is not None:
+        scan.summary = summary
+    if contradictions is not None:
+        scan.contradictions = contradictions
+    if corroborations is not None:
+        scan.corroborations = corroborations
+    if completed_at is not None:
+        scan.completed_at = completed_at
+    session.add(scan)
+    await session.flush()
