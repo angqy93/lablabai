@@ -14,16 +14,14 @@ wheels/
 
 # Runtime data & cache
 data/cache/
+logs/
+*.log
 
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
+# Database files
+*.db
+*.sqlite
+*.sqlite3
 
-# OS
-.DS_Store
-Thumbs.db
 
 # Testing
 .pytest_cache/
