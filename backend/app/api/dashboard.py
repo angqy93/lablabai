@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.engine import get_session
+from app.db.models import NewsItem
 from app.db.repositories import (
     find_company_by_name_or_alias,
     get_latest_company_scan,
@@ -54,8 +56,11 @@ async def get_summary(
             "risk": None,
             "has_data": False,
         }
-    # P0.3: summary cards should be driven by fact-class signals only.
-    # The "social" lens reflects crowd chatter, not factual evidence — exclude.
+    # P1.2: prefer the persisted summary_cards if materialized.
+    if latest.summary_cards:
+        return {**latest.summary_cards, "has_data": True}
+    # Fallback: live computation (also used for companies whose materializer
+    # hasn't been run yet). P0.3: facts-only inputs.
     fact_signals = [
         s for s in (latest.extracted_signals or [])
         if (s.get("lens_id") or "").lower() != "social"
@@ -90,14 +95,53 @@ async def get_news(
         }
 
     class_filter = _parse_classes(classes) or FACT_CLASSES
-    items = rank_news(
-        raw_results=latest.raw_results or [],
-        extracted_signals=latest.extracted_signals or [],
-        limit=limit,
-        direction_filter=direction,
-        lens_filter=lens,
-        class_filter=class_filter,
+
+    # P1.2: read persisted news_items table when available, fall back to
+    # live raw_results parsing for companies not yet materialized.
+    stmt = (
+        select(NewsItem)
+        .where(
+            NewsItem.company_id == primary.id,
+            NewsItem.source_class.in_(class_filter),
+        )
+        .order_by(desc(NewsItem.importance_score))
+        .limit(limit)
     )
+    if direction is not None:
+        stmt = stmt.where(NewsItem.direction == direction)
+    if lens is not None:
+        stmt = stmt.where(NewsItem.lens_id == lens)
+
+    rows = (await session.execute(stmt)).scalars().all()
+
+    if rows:
+        items = [
+            {
+                "id": str(r.id),
+                "source": r.source or "",
+                "source_class": r.source_class,
+                "source_credibility": r.source_credibility,
+                "url": r.url,
+                "headline": r.headline,
+                "snippet": r.snippet or "",
+                "published_at": r.published_at.isoformat() if r.published_at else None,
+                "age_label": _age_from_published(r.published_at),
+                "direction": r.direction or "neutral",
+                "lens_id": r.lens_id or "unknown",
+                "importance_score": r.importance_score or 0.0,
+            }
+            for r in rows
+        ]
+    else:
+        items = rank_news(
+            raw_results=latest.raw_results or [],
+            extracted_signals=latest.extracted_signals or [],
+            limit=limit,
+            direction_filter=direction,
+            lens_filter=lens,
+            class_filter=class_filter,
+        )
+
     return {
         "company_name": primary.name,
         "ticker": primary.ticker,
@@ -105,6 +149,32 @@ async def get_news(
         "has_data": True,
         "applied_class_filter": list(class_filter),
     }
+
+
+def _age_from_published(published_at):
+    """Lightweight age formatter — duplicated tiny helper to avoid circular imports."""
+    from datetime import datetime, timezone
+
+    if published_at is None:
+        return "—"
+    now = datetime.now(timezone.utc)
+    delta = now - published_at
+    minutes = int(delta.total_seconds() // 60)
+    if minutes < 60:
+        return f"{max(minutes, 1)}m ago"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours}h ago"
+    days = hours // 24
+    if days < 7:
+        return f"{days}d ago"
+    weeks = days // 7
+    if weeks < 5:
+        return f"{weeks}w ago"
+    months = days // 30
+    if months < 12:
+        return f"{months}mo ago"
+    return f"{days // 365}y ago"
 
 
 @router.get("/sentiment/{company}")

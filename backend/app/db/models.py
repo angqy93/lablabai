@@ -126,6 +126,9 @@ class CompanyScan(SQLModel, table=True):
     extracted_signals: list[Any] = Field(
         default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
     )
+    summary_cards: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSONB, nullable=True)
+    )
     result_count: int = Field(default=0)
     query_count: int = Field(default=0)
     cached_at: datetime = Field(
@@ -170,6 +173,43 @@ class CompanyExposure(SQLModel, table=True):
     exposure_type: str | None = None
     severity: float | None = None
     reasoning: str | None = None
+
+
+class NewsItem(SQLModel, table=True):
+    __tablename__ = "news_items"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "company_id", "dedupe_key", name="uq_news_dedupe"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    scan_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            Integer, ForeignKey("scans.id", ondelete="CASCADE"), nullable=True, index=True
+        ),
+    )
+    company_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("companies.id"), nullable=False, index=True
+        )
+    )
+    source_class: str = Field(default="other")
+    source: str | None = None
+    source_credibility: float | None = None
+    url: str
+    headline: str
+    snippet: str | None = None
+    published_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    direction: str | None = None
+    lens_id: str | None = None
+    importance_score: float | None = None
+    dedupe_key: str
+    created_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
 
 
 class Recommendation(SQLModel, table=True):
