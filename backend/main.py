@@ -20,6 +20,7 @@ from app.api.brief import router as brief_router
 from app.api.companies import router as companies_router
 from app.api.dashboard import router as dashboard_router
 from app.api.ecosystem import router as ecosystem_router
+from app.api.quotes import router as quotes_router
 from app.api.readacross import router as readacross_router
 from app.api.recommendation import router as recommendation_router
 from app.api.scan import router as scan_router
@@ -54,6 +55,7 @@ app.include_router(dashboard_router)
 app.include_router(readacross_router)
 app.include_router(brief_router)
 app.include_router(recommendation_router)
+app.include_router(quotes_router)
 
 
 @app.get("/health")
