@@ -72,9 +72,24 @@ def _recency_weight(published_at: datetime | None) -> float:
     return 0.2
 
 
+def _fix_mojibake(s: str) -> str:
+    """Repair Bright Data payloads that were UTF-8 mis-decoded as Latin-1."""
+    if not s or all(ord(c) < 128 for c in s):
+        return s
+    try:
+        repaired = s.encode("latin1").decode("utf-8")
+        # Only accept the repair if it removed obvious mojibake (Â, â followed by control bytes).
+        if any(seq in s for seq in ("Â", "â", "™", "€", "Ã")):
+            return repaired
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        pass
+    return s
+
+
 def _age_label(published_at: datetime | None, raw: str | None = None) -> str:
     if not published_at:
-        return (raw or "").strip() or "—"
+        cleaned = "".join(ch for ch in (raw or "") if ch.isascii() and ch.isprintable()).strip()
+        return cleaned or "—"
     age = datetime.now(timezone.utc) - published_at
     minutes = int(age.total_seconds() // 60)
     if minutes < 60:
@@ -253,11 +268,11 @@ def rank_news(
         scored.append(
             {
                 "id": _id(url, it["title"]),
-                "source": _source_label(it["source_raw"], url),
+                "source": _fix_mojibake(_source_label(it["source_raw"], url)),
                 "source_credibility": round(cred, 3),
                 "url": url,
-                "headline": it["title"],
-                "snippet": it["description"][:500],
+                "headline": _fix_mojibake(it["title"]),
+                "snippet": _fix_mojibake(it["description"][:500]),
                 "published_at": it["published_at"].isoformat() if it["published_at"] else None,
                 "age_label": _age_label(it["published_at"], it.get("date_raw")),
                 "direction": direction,
