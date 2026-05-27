@@ -1,9 +1,10 @@
 "use client";
 
 import { Sparkles, Building2, Users, Truck, Network } from "lucide-react";
-import type { CompanyMeta, RelationType } from "@/lib/types";
+import type { CompanyMeta, Quote, RelationType } from "@/lib/types";
 import { Brand } from "./Brand";
 import { VerdictBadge } from "./VerdictBadge";
+import { PriceChip } from "./PriceChip";
 
 interface SidebarGroup {
   type: RelationType;
@@ -17,9 +18,10 @@ interface Props {
   groups: SidebarGroup[];
   activeCompany: string;
   onSelect: (name: string) => void;
+  quotes?: Record<string, Quote>;
 }
 
-export function Sidebar({ primary, groups, activeCompany, onSelect }: Props) {
+export function Sidebar({ primary, groups, activeCompany, onSelect, quotes = {} }: Props) {
   return (
     <aside
       className="flex flex-col gap-1 h-screen sticky top-0 px-3 py-5 border-r"
@@ -40,7 +42,12 @@ export function Sidebar({ primary, groups, activeCompany, onSelect }: Props) {
           className={`nav-item ${activeCompany === primary.name ? "nav-item-active" : ""}`}
         >
           <Sparkles size={15} />
-          <span className="truncate flex-1 text-left">{primary.name}</span>
+          <span className="flex-1 min-w-0 text-left">
+            <span className="block truncate">{primary.name}</span>
+            {primary.ticker && quotes[primary.ticker] ? (
+              <PriceChip quote={quotes[primary.ticker]} size="sm" />
+            ) : null}
+          </span>
           {primary.verdict ? (
             <VerdictBadge
               verdict={primary.verdict}
@@ -70,7 +77,12 @@ export function Sidebar({ primary, groups, activeCompany, onSelect }: Props) {
                   }
                 >
                   {g.icon}
-                  <span className="truncate flex-1 text-left">{c.name}</span>
+                  <span className="flex-1 min-w-0 text-left">
+                    <span className="block truncate">{c.name}</span>
+                    {c.ticker && quotes[c.ticker] ? (
+                      <PriceChip quote={quotes[c.ticker]} size="sm" />
+                    ) : null}
+                  </span>
                   {c.verdict ? (
                     <VerdictBadge
                       verdict={c.verdict}

@@ -2,6 +2,30 @@ export type RelationType = "competitor" | "customer" | "supplier" | "adjacent";
 
 export type Verdict = "BUY" | "ACCUMULATE" | "HOLD" | "REDUCE" | "AVOID";
 
+export interface OHLCBar {
+  date: string;
+  close: number | null;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  volume: number | null;
+}
+
+export interface Quote {
+  ticker: string;
+  current: number | null;
+  day_change_pct: number | null;
+  week_change_pct: number | null;
+  month_change_pct: number | null;
+  ohlc_30d: OHLCBar[];
+  fetched_at?: number;
+}
+
+export interface QuotesResponse {
+  quotes: Record<string, Quote>;
+  count: number;
+}
+
 export interface CompanyMeta {
   name: string;
   ticker: string | null;

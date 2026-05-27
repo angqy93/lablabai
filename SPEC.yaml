@@ -390,6 +390,33 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P1_3_prices:
+    shipped_on: 2026-05-28
+    summary: |
+      Yahoo Finance prices via yfinance. Batched GET /api/quotes with
+      in-memory 5-min cache. Sidebar shows current price + day change
+      per company. Dashboard header shows the active company's price.
+    backend_changes:
+      - pyproject.toml: yfinance>=0.2.66
+      - new services/quotes.py — fetch_quotes(tickers) with batched
+        yf.download + in-memory _CACHE (5min TTL per ticker). Day/week/
+        month change pct + 30d OHLC.
+      - new api/quotes.py — GET /api/quotes?tickers=NVDA,AMD,...
+      - main.py mounts quotes_router.
+    frontend_changes:
+      - lib/types.ts: Quote, OHLCBar, QuotesResponse.
+      - lib/api.ts: quotes(tickers[]).
+      - new components/PriceChip.tsx — sm/md sizes, day/week/month
+        variants, colour-coded by sign.
+      - dashboard/page.tsx: batch-fetches quotes once per ecosystem,
+        passes map to Sidebar + renders PriceChip beside the active
+        company's h1.
+      - Sidebar.tsx: PriceChip beneath each company name.
+    validation: |
+      Smoke 03_dashboard_primary.png shows NVDA $212.60 -1.05% beside
+      the h1, with every sidebar entry showing live prices (AMD $495.54,
+      Broadcom, Intel etc.).
+
   P1_2_persisted_views:
     shipped_on: 2026-05-28
     summary: |

@@ -3,6 +3,7 @@ import type {
   CompanyListResponse,
   EcosystemResponse,
   NewsResponse,
+  QuotesResponse,
   ReadacrossResponse,
   RecommendationResponse,
   SentimentResponse,
@@ -52,6 +53,12 @@ export const api = {
     const qs = primary ? `?primary=${encodeURIComponent(primary)}` : "";
     return getJSON<RecommendationResponse>(
       `/api/recommendation/${encodeURIComponent(company)}${qs}`
+    );
+  },
+  quotes: (tickers: string[]) => {
+    const list = tickers.filter(Boolean).join(",");
+    return getJSON<QuotesResponse>(
+      `/api/quotes?tickers=${encodeURIComponent(list)}`
     );
   },
 };

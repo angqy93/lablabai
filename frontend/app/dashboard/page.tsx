@@ -14,6 +14,7 @@ import type {
   CompanyMeta,
   EcosystemResponse,
   NewsResponse,
+  Quote,
   ReadacrossResponse,
   RelationType,
   SummaryResponse,
@@ -23,6 +24,7 @@ import { SummaryCards } from "@/components/SummaryCards";
 import { NewsTable } from "@/components/NewsTable";
 import { ReadacrossPanel } from "@/components/ReadacrossPanel";
 import { MasterBrief } from "@/components/MasterBrief";
+import { PriceChip } from "@/components/PriceChip";
 import { EmptyState } from "@/components/EmptyState";
 
 function DashboardContent() {
@@ -36,6 +38,7 @@ function DashboardContent() {
   const [news, setNews] = useState<NewsResponse | null>(null);
   const [readacross, setReadacross] = useState<ReadacrossResponse | null>(null);
   const [brief, setBrief] = useState<BriefResponse | null>(null);
+  const [quotes, setQuotes] = useState<Record<string, Quote>>({});
   const [loadingActive, setLoadingActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -70,6 +73,27 @@ function DashboardContent() {
       cancelled = true;
     };
   }, [primaryName, router]);
+
+  // Load batched quotes for every sidebar ticker once the ecosystem lands.
+  useEffect(() => {
+    if (!ecosystem) return;
+    const tickers = [
+      ecosystem.primary.ticker,
+      ...ecosystem.competitors.map((c) => c.ticker),
+      ...ecosystem.customers.map((c) => c.ticker),
+      ...ecosystem.suppliers.map((c) => c.ticker),
+      ...ecosystem.adjacent.map((c) => c.ticker),
+    ].filter((t): t is string => !!t);
+    if (tickers.length === 0) return;
+    let cancelled = false;
+    api
+      .quotes(tickers)
+      .then((r) => !cancelled && setQuotes(r.quotes))
+      .catch(() => !cancelled && setQuotes({}));
+    return () => {
+      cancelled = true;
+    };
+  }, [ecosystem]);
 
   // Load the ecosystem-wide Master Brief once per primary.
   useEffect(() => {
@@ -230,13 +254,29 @@ function DashboardContent() {
         groups={filteredGroups}
         activeCompany={activeName}
         onSelect={switchTo}
+        quotes={quotes}
       />
 
       <main className="flex-1 px-10 py-8">
         <header className="flex items-center justify-between mb-8">
           <div>
-            <h1 className="text-3xl font-semibold" style={{ color: "var(--color-ink)" }}>
+            <h1 className="text-3xl font-semibold flex items-baseline gap-3" style={{ color: "var(--color-ink)" }}>
               {activeName} Intelligence Hub
+              {(() => {
+                const peer =
+                  activeName === ecosystem.primary.name
+                    ? ecosystem.primary
+                    : [
+                        ...ecosystem.competitors,
+                        ...ecosystem.customers,
+                        ...ecosystem.suppliers,
+                        ...ecosystem.adjacent,
+                      ].find((c) => c.name === activeName);
+                const ticker = peer?.ticker;
+                if (!ticker) return null;
+                const q = quotes[ticker];
+                return q ? <PriceChip quote={q} size="md" /> : null;
+              })()}
             </h1>
             <p className="text-sm mt-1" style={{ color: "var(--color-ink-muted)" }}>
               Real-time news processing &amp; portfolio risk assessment.
