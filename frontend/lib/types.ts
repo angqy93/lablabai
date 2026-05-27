@@ -1,5 +1,7 @@
 export type RelationType = "competitor" | "customer" | "supplier" | "adjacent";
 
+export type Verdict = "BUY" | "ACCUMULATE" | "HOLD" | "REDUCE" | "AVOID";
+
 export interface CompanyMeta {
   name: string;
   ticker: string | null;
@@ -9,6 +11,8 @@ export interface CompanyMeta {
   signal_count?: number;
   last_scan_at?: string | null;
   readacross_direction?: "positive" | "negative" | "neutral" | null;
+  verdict?: Verdict | null;
+  verdict_conviction?: number | null;
 }
 
 export interface CompanyListResponse {
@@ -170,9 +174,38 @@ export interface BriefContradiction {
   description?: string;
 }
 
+export interface RecommendationResponse {
+  company: { name: string; ticker: string | null; sector: string | null };
+  scan_id?: number;
+  verdict?: Verdict;
+  conviction?: number;
+  time_horizon?: string;
+  target_price?: number | null;
+  stop_price?: number | null;
+  thesis?: string;
+  key_drivers?: string[];
+  key_risks?: string[];
+  created_at?: string;
+  has_recommendation: boolean;
+}
+
+export interface BriefPrimary {
+  name: string;
+  ticker: string | null;
+  sector: string | null;
+  verdict?: Verdict;
+  verdict_conviction?: number;
+  verdict_horizon?: string;
+  verdict_thesis?: string;
+  verdict_target_price?: number | null;
+  verdict_stop_price?: number | null;
+  verdict_drivers?: string[];
+  verdict_risks?: string[];
+}
+
 export interface BriefResponse {
   scan_id: number | null;
-  primary: { name: string; ticker: string | null; sector: string | null };
+  primary: BriefPrimary;
   headline: string;
   overall_direction: "positive" | "negative" | "neutral" | "mixed";
   key_risks: string[];

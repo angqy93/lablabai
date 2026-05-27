@@ -9,7 +9,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.engine import get_session
-from app.db.models import Bottleneck, Company, CompanyExposure, Scan
+from app.db.models import Bottleneck, Company, CompanyExposure, Recommendation, Scan
 from app.db.repositories import find_company_by_name_or_alias
 
 router = APIRouter(prefix="/api", tags=["brief"])
@@ -79,13 +79,35 @@ async def get_brief(
         else:
             neutral.append(item)
 
+    # Primary's recommendation, if available.
+    rec_stmt = (
+        select(Recommendation)
+        .where(
+            Recommendation.scan_id == scan.id,
+            Recommendation.company_id == primary_co.id,
+        )
+        .limit(1)
+    )
+    primary_rec = (await session.execute(rec_stmt)).scalar_one_or_none()
+
+    primary_payload = {
+        "name": primary_co.name,
+        "ticker": primary_co.ticker,
+        "sector": primary_co.sector,
+    }
+    if primary_rec is not None:
+        primary_payload["verdict"] = primary_rec.verdict
+        primary_payload["verdict_conviction"] = primary_rec.conviction
+        primary_payload["verdict_horizon"] = primary_rec.time_horizon
+        primary_payload["verdict_thesis"] = primary_rec.thesis
+        primary_payload["verdict_target_price"] = primary_rec.target_price
+        primary_payload["verdict_stop_price"] = primary_rec.stop_price
+        primary_payload["verdict_drivers"] = primary_rec.key_drivers or []
+        primary_payload["verdict_risks"] = primary_rec.key_risks or []
+
     return {
         "scan_id": scan.id,
-        "primary": {
-            "name": primary_co.name,
-            "ticker": primary_co.ticker,
-            "sector": primary_co.sector,
-        },
+        "primary": primary_payload,
         "headline": summary.get("headline") or "",
         "overall_direction": summary.get("overall_direction") or "neutral",
         "key_risks": summary.get("key_risks") or [],

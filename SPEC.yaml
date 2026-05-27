@@ -390,6 +390,59 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P0_4_recommendation_agent:
+    shipped_on: 2026-05-28
+    summary: |
+      Per-company actionable verdict (BUY/ACCUMULATE/HOLD/REDUCE/AVOID)
+      with conviction, time horizon, target/stop, thesis, drivers, risks.
+      Generated for the primary + every ecosystem peer. Rendered as
+      VerdictBadge throughout the dashboard (Master Brief header, sidebar
+      per peer, Master Brief thesis row).
+    backend_changes:
+      - new SQLModel table Recommendations (scan_id, company_id, verdict,
+        conviction, time_horizon, target_price, stop_price, thesis,
+        key_drivers jsonb, key_risks jsonb)
+      - alembic migration 6e13b95c514a_add_recommendations.py
+      - agents/agent.py: new recommendation_agent with structured JSON
+        prompt enforcing verdict enum + concrete numbers in thesis + voice
+      - new backend/scripts/recommend.py — runs the agent over the
+        primary + ecosystem and persists rows. Idempotent (clears existing
+        rows for scan_id before insert).
+      - new app/api/recommendation.py — GET /api/recommendation/{company}
+        with optional ?primary= and ?scan_id=. Also exposes
+        fetch_verdicts_for_scan helper.
+      - api/ecosystem.py: each peer (and primary) now carries
+        verdict + verdict_conviction.
+      - api/brief.py: primary's payload includes verdict + verdict_thesis
+        + verdict_drivers + verdict_risks + target/stop.
+      - main.py mounts recommendation_router.
+    frontend_changes:
+      - lib/types.ts: Verdict union, RecommendationResponse, BriefPrimary
+        extended, CompanyMeta.verdict + verdict_conviction.
+      - lib/api.ts: recommendation()
+      - new components/VerdictBadge.tsx — coloured chip + conviction
+        progress bar. sm/md/lg sizes; onDark variant for the brief band.
+      - components/MasterBrief.tsx: VerdictBadge in the header strip
+        (right of headline), plus a verdict-thesis row above the
+        4-column grid showing thesis + drivers/risks + target/stop.
+      - components/Sidebar.tsx: VerdictBadge replaces the dot for every
+        sidebar entry. Falls back to the read-across dot if no verdict.
+    initial_data: |
+      Ran scripts.recommend on scan_id=1 (NVIDIA primary).
+      19 recommendations persisted:
+        BUY: Broadcom, Qualcomm, Micron
+        ACCUMULATE: NVIDIA, AMD, Microsoft, Alphabet, Meta, Tesla,
+                    Palantir, TSMC, SK Hynix, ASML, Marvell
+        HOLD: Amazon, Supermicro, Samsung
+        REDUCE: Intel, Arista Networks
+        AVOID: none
+    validation: |
+      03_dashboard_primary.png shows ACCUMULATE chip beside NVIDIA's
+      "Bullish" direction chip in the Master Brief, the verdict thesis
+      row with target $300 + drivers/risks, and every sidebar entry
+      painted with its own verdict badge. 04_dashboard_amd_readacross.png
+      shows the same in collapsed brief mode on AMD's peer view.
+
   P0_3_source_stratification:
     shipped_on: 2026-05-28
     summary: |

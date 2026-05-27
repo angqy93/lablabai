@@ -170,3 +170,38 @@ class CompanyExposure(SQLModel, table=True):
     exposure_type: str | None = None
     severity: float | None = None
     reasoning: str | None = None
+
+
+class Recommendation(SQLModel, table=True):
+    __tablename__ = "recommendations"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "company_id", name="uq_recommendation_scan_company"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    scan_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True
+        )
+    )
+    company_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("companies.id"), nullable=False, index=True
+        )
+    )
+    verdict: str  # BUY | ACCUMULATE | HOLD | REDUCE | AVOID
+    conviction: float | None = None  # 0..1
+    time_horizon: str | None = None  # <30d | 30-90d | 90d-1y | >1y
+    target_price: float | None = None
+    stop_price: float | None = None
+    thesis: str | None = None
+    key_drivers: list[str] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
+    )
+    key_risks: list[str] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
+    )
+    created_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
