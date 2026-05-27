@@ -42,9 +42,18 @@ export interface SummaryResponse {
   has_data: boolean;
 }
 
+export type SourceClass =
+  | "news"
+  | "analyst"
+  | "filing"
+  | "social"
+  | "jobs"
+  | "other";
+
 export interface NewsItem {
   id: string;
   source: string;
+  source_class?: SourceClass;
   source_credibility: number;
   url: string;
   headline: string;
@@ -60,6 +69,36 @@ export interface NewsResponse {
   company_name: string;
   ticker: string | null;
   items: NewsItem[];
+  has_data: boolean;
+  applied_class_filter?: SourceClass[];
+}
+
+export interface SentimentTone {
+  bullish: number;
+  bearish: number;
+  neutral: number;
+}
+
+export interface SentimentVolumeBucket {
+  date: string;
+  count: number;
+}
+
+export interface SentimentViralThread {
+  source: string;
+  url: string;
+  title: string;
+  score: number;
+  age_label: string;
+}
+
+export interface SentimentResponse {
+  company_name: string;
+  ticker: string | null;
+  volume_30d: SentimentVolumeBucket[];
+  tone: SentimentTone;
+  viral_threads: SentimentViralThread[];
+  total_social_items: number;
   has_data: boolean;
 }
 
