@@ -5,6 +5,79 @@ Each entry: **Problem** / **Root Cause** / **Solution** / **Files**.
 
 ---
 
+## B7 — News headlines and source labels rendered with mojibake (e.g. "Japanâs")
+
+### Problem
+News items pulled from Bright Data's SERP payloads frequently contained
+sequences like `â`, `â`, `Ã©` where the original characters were a curly
+apostrophe, em-dash, or accented letter. The frontend rendered the bytes
+verbatim, polluting the news table.
+
+### Root Cause
+The SERP `description` strings come back as UTF-8 bytes but were decoded as
+Latin-1 somewhere upstream of the cache, so the bytes for `'` (0xE2 0x80 0x99)
+ended up as the three Latin-1 characters `â` `` ` `` `™`. When the dashboard
+re-encoded those as UTF-8 they stayed broken.
+
+### Solution
+`_fix_mojibake()` in `app/services/news_ranker.py` detects the giveaway
+characters and round-trips the string through `encode("latin1").decode("utf-8")`
+to recover the original. Applied to `headline`, `source`, and `snippet` before
+they leave the ranker.
+
+### Files
+- `backend/app/services/news_ranker.py`
+
+---
+
+## B6 — Empty `age_label` rendered as garbage characters
+
+### Problem
+SERP entries without a date (Reddit subreddit landing pages, X profile pages)
+caused the news table to display strange single-character labels like `â`.
+
+### Root Cause
+`_age_label()` returned the raw `date` field stripped of whitespace when no
+relative-age regex matched. The Bright Data payload often contained a single
+non-printable / mojibake'd character there.
+
+### Solution
+The fallback now keeps only ASCII printable characters; if nothing survives,
+returns the em-dash placeholder `—`.
+
+### Files
+- `backend/app/services/news_ranker.py`
+
+---
+
+## B0 — Alias resolution missed case variants and ignored known ticker
+
+### Problem
+A live `/api/scan` run crashed with
+`UniqueViolationError: duplicate key value violates unique constraint
+"ix_companies_ticker"` when the ecosystem agent emitted `"SK hynix Inc."`
+(lowercase `h`). The repository's name/alias check failed and the upsert
+fell through to INSERT, hitting the unique ticker constraint on the
+already-seeded `"SK Hynix"` row.
+
+### Root Cause
+`find_company_by_name_or_alias()` only matched aliases by exact case
+(`Company.aliases.any(name)`) and did not consult the supplied ticker.
+`upsert_company()` never offered the ticker to the lookup.
+
+### Solution
+`find_company_by_name_or_alias()` now accepts an optional `ticker` arg and adds
+`lower(ticker) == lower(ticker)` to the OR clause. `upsert_company()` passes
+the ticker through. The pre-existing `"SK hynix Inc."` row that had been
+created before the fix was merged into `"SK Hynix"` via
+`backend/scripts/dedupe_companies.py`.
+
+### Files
+- `backend/app/db/repositories.py`
+- `backend/scripts/dedupe_companies.py` (one-off merge utility)
+
+---
+
 ## B1 — Duplicate cache for the same company under different names
 
 ### Problem
