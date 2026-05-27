@@ -49,11 +49,12 @@ async function main() {
     await shot(page, "01_picker");
     const nvidiaCard = page.locator("button", { hasText: "NVIDIA" }).first();
     await nvidiaCard.waitFor({ state: "visible", timeout: 15000 });
-    console.log("  found NVIDIA card");
-    await nvidiaCard.click();
-
-    console.log("→ Screen 2: /ecosystem");
-    await page.waitForURL(/\/ecosystem/, { timeout: 15000 });
+    console.log("  found NVIDIA card; pre-click URL:", page.url());
+    await Promise.all([
+      page.waitForURL(/\/ecosystem/, { timeout: 20000 }),
+      nvidiaCard.click(),
+    ]);
+    console.log("→ Screen 2: /ecosystem (URL:", page.url(), ")");
     const continueBtn = page.locator("button", { hasText: "Continue to dashboard" });
     await continueBtn.waitFor({ state: "visible", timeout: 20000 });
     await shot(page, "02_ecosystem");
