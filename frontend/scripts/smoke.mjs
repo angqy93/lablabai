@@ -1,0 +1,122 @@
+// Manual smoke test for ConstraintAlpha frontend.
+// Reads screens 1 → 2 → 3, takes screenshots at each step.
+
+import { chromium } from "playwright";
+import { mkdir } from "fs/promises";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SHOTS = path.join(__dirname, "_screenshots");
+const BASE = process.env.SMOKE_BASE || "http://127.0.0.1:3001";
+
+async function shot(page, name) {
+  await page.screenshot({ path: path.join(SHOTS, `${name}.png`), fullPage: true });
+  console.log("  📸", name);
+}
+
+async function warmRoute(ctx, urlPath) {
+  const p = await ctx.newPage();
+  try {
+    await p.goto(`${BASE}${urlPath}`, { waitUntil: "domcontentloaded", timeout: 30000 });
+    // Give the dev server time to compile.
+    await p.waitForTimeout(1500);
+  } catch {}
+  await p.close();
+}
+
+async function main() {
+  await mkdir(SHOTS, { recursive: true });
+
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+
+  console.log("Warming routes (Next.js dev cold compile)…");
+  await warmRoute(ctx, "/");
+  await warmRoute(ctx, "/ecosystem?company=NVIDIA");
+  await warmRoute(ctx, "/dashboard?company=NVIDIA");
+
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+  });
+
+  try {
+    console.log("→ Screen 1: /");
+    await page.goto(BASE, { waitUntil: "networkidle" });
+    await shot(page, "01_picker");
+    const nvidiaCard = page.locator("button", { hasText: "NVIDIA" }).first();
+    await nvidiaCard.waitFor({ state: "visible", timeout: 15000 });
+    console.log("  found NVIDIA card");
+    await nvidiaCard.click();
+
+    console.log("→ Screen 2: /ecosystem");
+    await page.waitForURL(/\/ecosystem/, { timeout: 15000 });
+    const continueBtn = page.locator("button", { hasText: "Continue to dashboard" });
+    await continueBtn.waitFor({ state: "visible", timeout: 20000 });
+    await shot(page, "02_ecosystem");
+    console.log("  ecosystem loaded");
+    await continueBtn.click();
+
+    console.log("→ Screen 3: /dashboard");
+    await page.waitForURL(/\/dashboard/, { timeout: 15000 });
+    // Wait until the loading skeleton or content appears.
+    await page.waitForSelector('h1:has-text("Intelligence Hub")', { timeout: 20000 });
+    // Settle.
+    await page.waitForTimeout(1500);
+    await shot(page, "03_dashboard_primary");
+
+    const sidebarItem = page.locator("aside button", { hasText: "AMD" }).first();
+    if (await sidebarItem.count()) {
+      await sidebarItem.click();
+      await page.waitForFunction(
+        () => /AMD Intelligence Hub/.test(document.body.innerText || ""),
+        { timeout: 10000 }
+      );
+      await page.waitForFunction(
+        () => {
+          const t = document.body.innerText || "";
+          return /No scan data for AMD yet|Top \d+ News: AMD/.test(t);
+        },
+        { timeout: 10000 }
+      );
+      await shot(page, "04_dashboard_amd");
+      console.log("  switched to AMD via sidebar");
+    } else {
+      console.log("  WARN: AMD not in sidebar");
+    }
+
+    console.log("→ Empty state for an uncached company");
+    await page.goto(`${BASE}/dashboard?company=Apple`, { waitUntil: "domcontentloaded" });
+    // Wait for either the empty-state heading or an error card.
+    await page.waitForFunction(
+      () => {
+        const txt = document.body.innerText || "";
+        return /No scan data for Apple yet|Could not load dashboard/i.test(txt);
+      },
+      { timeout: 15000 }
+    );
+    await page.waitForTimeout(500);
+    await shot(page, "05_dashboard_unknown");
+
+    console.log("\nResult: success");
+    if (errors.length) {
+      console.log("Console / page errors collected:");
+      errors.forEach((e) => console.log("  -", e));
+    } else {
+      console.log("No console or page errors.");
+    }
+  } catch (err) {
+    console.error("FAILED:", err.message);
+    await shot(page, "99_failure");
+    console.log("Captured errors during run:");
+    errors.forEach((e) => console.log("  -", e));
+    process.exitCode = 1;
+  } finally {
+    await browser.close();
+  }
+}
+
+main();
