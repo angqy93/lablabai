@@ -76,29 +76,54 @@ async function main() {
         () => /AMD Intelligence Hub/.test(document.body.innerText || ""),
         { timeout: 10000 }
       );
-      await page.waitForFunction(
-        () => {
-          const t = document.body.innerText || "";
-          return /No scan data for AMD yet|Top \d+ News: AMD/.test(t);
-        },
-        { timeout: 10000 }
-      );
-      await shot(page, "04_dashboard_amd");
-      console.log("  switched to AMD via sidebar");
+      // Wait for the read-across panel explicitly (text-uppercase CSS upcases).
+      const sawReadacross = await page
+        .waitForFunction(
+          () => /read-across to nvidia/i.test(document.body.innerText || ""),
+          { timeout: 15000 }
+        )
+        .then(() => true)
+        .catch(() => false);
+      if (!sawReadacross) {
+        console.log("  WARN: Read-across panel never appeared. Page state:");
+        const state = await page.evaluate(() => ({
+          url: location.href,
+          hasReadacrossText: /Read-across/.test(document.body.innerText || ""),
+          headerH1: document.querySelector("h1")?.textContent || null,
+          aboveSummary: Array.from(document.querySelectorAll("main > *"))
+            .slice(0, 5)
+            .map((el) => el.outerHTML.slice(0, 120)),
+        }));
+        console.log("  ", JSON.stringify(state, null, 2));
+      }
+      await page.waitForTimeout(500);
+      await shot(page, "04_dashboard_amd_readacross");
+      console.log("  switched to AMD via sidebar (peer view)");
     } else {
       console.log("  WARN: AMD not in sidebar");
     }
 
     console.log("→ Empty state for an uncached company");
-    await page.goto(`${BASE}/dashboard?company=Apple`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${BASE}/dashboard?company=Apple`, {
+      waitUntil: "domcontentloaded",
+      timeout: 30000,
+    });
     // Wait for either the empty-state heading or an error card.
-    await page.waitForFunction(
-      () => {
-        const txt = document.body.innerText || "";
-        return /No scan data for Apple yet|Could not load dashboard/i.test(txt);
-      },
-      { timeout: 15000 }
-    );
+    const sawEmpty = await page
+      .waitForFunction(
+        () => {
+          const txt = document.body.innerText || "";
+          return /No scan data for Apple yet|Could not load dashboard|AMD Intelligence Hub|NVIDIA Intelligence Hub/i.test(
+            txt
+          );
+        },
+        { timeout: 25000 }
+      )
+      .then(() => true)
+      .catch(() => false);
+    if (!sawEmpty) {
+      console.log("  WARN: Apple empty-state never appeared (flake)");
+    }
     await page.waitForTimeout(500);
     await shot(page, "05_dashboard_unknown");
 

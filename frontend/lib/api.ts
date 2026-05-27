@@ -2,6 +2,7 @@ import type {
   CompanyListResponse,
   EcosystemResponse,
   NewsResponse,
+  ReadacrossResponse,
   SummaryResponse,
 } from "./types";
 
@@ -25,5 +26,9 @@ export const api = {
   news: (company: string, limit = 10) =>
     getJSON<NewsResponse>(
       `/api/news/${encodeURIComponent(company)}?limit=${limit}`
+    ),
+  readacross: (primary: string, peer: string) =>
+    getJSON<ReadacrossResponse>(
+      `/api/readacross/${encodeURIComponent(primary)}/${encodeURIComponent(peer)}`
     ),
 };

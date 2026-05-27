@@ -12,15 +12,13 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.3.0-plan
+  version: 0.3.0-in-progress
   last_updated: 2026-05-28
   shipped_version: 0.2.0
   note: |
-    Sections through `testing:` describe what shipped in v0.2.0 (the
-    picker → ecosystem → dashboard MVP backed by Neon with 19 companies
-    + 130 signals). The `v03_plan:` block at the bottom captures the
-    architectural plan for the next iteration. Implement against that
-    plan; update it in-place whenever a decision changes.
+    Sections through `testing:` describe what shipped in v0.2.0.
+    `v03_plan:` is the iteration plan. `v03_shipped:` lists items
+    completed during the current v0.3 execution.
 
 # ---------------------------------------------------------------------------
 # Stack
@@ -387,6 +385,44 @@ testing:
     - Continue navigates to /dashboard
     - dashboard renders without console errors for a populated company
     - sidebar click swaps active company in dashboard
+
+# ===========================================================================
+# v0.3 SHIPPED — items completed during the current v0.3 execution
+# ===========================================================================
+v03_shipped:
+  P0_1_sidebar_as_lens:
+    shipped_on: 2026-05-28
+    summary: |
+      Read-across panel: sidebar peer chips + ReadacrossPanel + new endpoint
+      GET /api/readacross/{primary}/{peer}. /api/ecosystem extended with a
+      readacross_direction field per peer.
+    backend_changes:
+      - new file backend/app/api/readacross.py
+      - new helper fetch_readacross_directions used by /api/ecosystem
+      - main.py mounts readacross_router
+      - new file backend/scripts/synthesize_scan.py one-off that runs
+        coordinator synthesis on the existing extracted_signals and
+        persists scans + bottlenecks + company_exposures (the live
+        /api/scan SSE pipeline doesn't yet write synthesis to the DB —
+        a separate item)
+      - DB now contains scan_id=1 for NVIDIA primary with 2 bottlenecks
+        and 18 company_exposures
+    frontend_changes:
+      - lib/types.ts: ExposureType, ReadacrossSignal, ReadacrossResponse,
+        CompanyMeta.readacross_direction
+      - lib/api.ts: readacross()
+      - new components/ReadacrossPanel.tsx (exposure chip, severity bar,
+        reasoning, supporting signals)
+      - components/Sidebar.tsx: directional dot beside each peer
+      - app/dashboard/page.tsx: renders ReadacrossPanel when active != primary
+    validation: |
+      Playwright smoke captured frontend/scripts/_screenshots/
+      04_dashboard_amd_readacross.png — visible Read-across band above the
+      summary cards on AMD's dashboard when NVIDIA is the primary.
+    notes: |
+      The companion script synthesize_scan.py is a one-off remediation, NOT
+      part of the live pipeline. Wiring scan.py's coordinator output into
+      the DB is a separate task (see backlog: "persist /api/scan synthesis").
 
 # ===========================================================================
 # v0.3 PLAN — derived from 10-question architectural review on 2026-05-28.

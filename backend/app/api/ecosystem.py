@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.readacross import fetch_readacross_directions
 from app.db.engine import get_session
 from app.db.repositories import (
     find_company_by_name_or_alias,
@@ -37,11 +38,22 @@ async def get_ecosystem_for(
 
     groups = await get_ecosystem(session, primary.id)
 
+    all_peer_ids = []
+    for arr in groups.values():
+        all_peer_ids.extend([c.id for c in arr])
+    direction_by_id = await fetch_readacross_directions(
+        session, primary.id, all_peer_ids
+    )
+
     async def _with_data(items):
         out = []
         for c in items:
             ls = await get_latest_company_scan(session, c.id)
-            out.append({**_company_dict(c), "has_data": ls is not None})
+            out.append({
+                **_company_dict(c),
+                "has_data": ls is not None,
+                "readacross_direction": direction_by_id.get(c.id),
+            })
         return out
 
     return {

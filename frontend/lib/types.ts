@@ -8,6 +8,7 @@ export interface CompanyMeta {
   has_data?: boolean;
   signal_count?: number;
   last_scan_at?: string | null;
+  readacross_direction?: "positive" | "negative" | "neutral" | null;
 }
 
 export interface CompanyListResponse {
@@ -74,4 +75,32 @@ export interface StoredEcosystemSelection {
   suppliers: string[];
   adjacent: string[];
   custom: CustomCompany[];
+}
+
+export type ExposureType = "beneficiary" | "at_risk" | "neutral";
+
+export interface ReadacrossSignal {
+  signal_id: string | null;
+  company: string;
+  lens_id: string | null;
+  headline: string | null;
+  direction: Direction | null;
+  confidence: number | null;
+  cited_by_bottleneck: boolean;
+}
+
+export interface ReadacrossResponse {
+  scan_id: number | null;
+  primary: { name: string; ticker: string | null; sector: string | null };
+  peer: {
+    name: string;
+    ticker: string | null;
+    sector: string | null;
+    relation_type: RelationType | null;
+  };
+  exposure_type: ExposureType | null;
+  severity: number | null;
+  reasoning: string | null;
+  supporting_signals: ReadacrossSignal[];
+  has_exposure: boolean;
 }
