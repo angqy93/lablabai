@@ -1,6 +1,8 @@
 """ConstraintAlpha API — FastAPI entry point."""
 
 import os
+from contextlib import asynccontextmanager
+
 from app.core.config import settings
 
 os.environ.setdefault("AZURE_API_KEY", settings.azure_api_key)
@@ -12,19 +14,42 @@ from google.adk.features import FeatureName, override_feature_enabled
 override_feature_enabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, False)
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.companies import router as companies_router
+from app.api.dashboard import router as dashboard_router
+from app.api.ecosystem import router as ecosystem_router
 from app.api.scan import router as scan_router
+from app.db.engine import engine
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    await engine.dispose()
+
 
 app = FastAPI(
     title="ConstraintAlpha",
     description="Enterprise Supply Chain Intelligence — Agentic Workflow",
-    version="0.1.0",
+    version="0.2.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 app.include_router(scan_router)
+app.include_router(companies_router)
+app.include_router(ecosystem_router)
+app.include_router(dashboard_router)
 
 
 @app.get("/health")
 async def health():
     return {"status": "ok"}
-
