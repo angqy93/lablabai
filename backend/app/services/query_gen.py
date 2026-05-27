@@ -194,7 +194,11 @@ def generate_queries(
     today = _today()
     year = today.year
     quarter = _quarter(today)
-    ticker = company_ticker or company_name.split()[0].upper()
+    # B4 fix: NO fallback ticker derived from the company name. If ticker is
+    # missing we skip templates that require it, instead of emitting garbage
+    # tickers like "SK" for "SK Hynix" or "TAIWAN" for "Taiwan Semiconductor".
+    ticker = company_ticker
+    has_ticker = bool(ticker)
     dateb = today.strftime("%Y-%m-%d")
     limit = INTENSITY_LIMITS[intensity]
     # Resolve search-friendly name
@@ -207,18 +211,28 @@ def generate_queries(
 
     for lens_id, templates in QUERY_TEMPLATES.items():
         for tmpl in templates[:limit]:
+            q_template = tmpl["q"] or ""
+            url_template = tmpl.get("url", "")
+            requires_ticker = "{ticker}" in q_template or "{ticker}" in url_template
+            if requires_ticker and not has_ticker:
+                continue
+
             # Use search_name for SERP queries, full name for browser URLs
             company_for_q = sname
-            raw_q = tmpl["q"].format(
-                company=company_for_q, ticker=ticker,
-                quarter=quarter, year=year,
+            raw_q = q_template.format(
+                company=company_for_q,
+                ticker=ticker or "",
+                quarter=quarter,
+                year=year,
                 ecosystem_ctx=eco_ctx,
-            ) if tmpl["q"] else ""
+            ) if q_template else ""
             q_enc = quote_plus(raw_q) if raw_q else ""
 
-            if "url" in tmpl:
-                text = tmpl["url"].format(
-                    q_enc=q_enc, ticker=ticker, company=company_for_q,
+            if url_template:
+                text = url_template.format(
+                    q_enc=q_enc,
+                    ticker=ticker or "",
+                    company=company_for_q,
                     dateb=dateb,
                 )
             else:
