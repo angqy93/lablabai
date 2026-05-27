@@ -14,7 +14,7 @@ from app.db.models import Scan
 from app.db.repositories import (
     find_company_by_name_or_alias,
     get_ecosystem,
-    get_latest_company_scan,
+    get_latest_company_scans_batch,
 )
 
 router = APIRouter(prefix="/api", tags=["ecosystem"])
@@ -37,18 +37,17 @@ async def get_ecosystem_for(
     if primary is None:
         raise HTTPException(status_code=404, detail=f"Company not found: {company}")
 
-    latest = await get_latest_company_scan(session, primary.id)
-    primary_out = {**_company_dict(primary), "has_data": latest is not None}
-
     groups = await get_ecosystem(session, primary.id)
-
     all_peer_ids = [c.id for arr in groups.values() for c in arr]
+    all_ids = all_peer_ids + [primary.id]
+
+    # P1.1: single-query has_data lookup for the primary + every peer.
+    scans_by_id = await get_latest_company_scans_batch(session, all_ids)
     direction_by_id = await fetch_readacross_directions(
         session, primary.id, all_peer_ids
     )
 
-    # Pull verdicts from the latest completed scan for the primary, so the
-    # sidebar can paint a per-peer recommendation chip.
+    # Verdicts from the primary's latest completed scan.
     latest_scan = (
         await session.execute(
             select(Scan)
@@ -60,23 +59,23 @@ async def get_ecosystem_for(
     verdicts_by_id: dict[int, dict] = {}
     if latest_scan is not None:
         verdicts_by_id = await fetch_verdicts_for_scan(
-            session, latest_scan.id, all_peer_ids + [primary.id]
+            session, latest_scan.id, all_ids
         )
 
     primary_out = {
-        **primary_out,
+        **_company_dict(primary),
+        "has_data": primary.id in scans_by_id,
         "verdict": verdicts_by_id.get(primary.id, {}).get("verdict"),
         "verdict_conviction": verdicts_by_id.get(primary.id, {}).get("conviction"),
     }
 
-    async def _with_data(items):
+    def _project(items):
         out = []
         for c in items:
-            ls = await get_latest_company_scan(session, c.id)
             v = verdicts_by_id.get(c.id, {})
             out.append({
                 **_company_dict(c),
-                "has_data": ls is not None,
+                "has_data": c.id in scans_by_id,
                 "readacross_direction": direction_by_id.get(c.id),
                 "verdict": v.get("verdict"),
                 "verdict_conviction": v.get("conviction"),
@@ -85,8 +84,8 @@ async def get_ecosystem_for(
 
     return {
         "primary": primary_out,
-        "competitors": await _with_data(groups.get("competitor", [])),
-        "customers":   await _with_data(groups.get("customer", [])),
-        "suppliers":   await _with_data(groups.get("supplier", [])),
-        "adjacent":    await _with_data(groups.get("adjacent", [])),
+        "competitors": _project(groups.get("competitor", [])),
+        "customers":   _project(groups.get("customer", [])),
+        "suppliers":   _project(groups.get("supplier", [])),
+        "adjacent":    _project(groups.get("adjacent", [])),
     }
