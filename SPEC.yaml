@@ -390,6 +390,33 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P1_2_persisted_views:
+    shipped_on: 2026-05-28
+    summary: |
+      Normalised news_items table + company_scans.summary_cards JSONB
+      column. raw_results stays as the audit trail; the dashboard reads
+      from the materialised tables.
+    backend_changes:
+      - new SQLModel NewsItem table (scan_id, company_id, source_class,
+        source, url, headline, snippet, published_at, direction, lens_id,
+        importance_score, dedupe_key) with unique(scan_id, company_id,
+        dedupe_key) and index on company_id + importance_score.
+      - new column company_scans.summary_cards jsonb.
+      - alembic migration e1a8603eeb4a.
+      - new backend/scripts/materialize_views.py — idempotent
+        materialiser. Runs rank_news + build_summary on each company's
+        latest CompanyScan and writes news_items rows + the
+        summary_cards blob. Ran for all 19 companies.
+      - api/dashboard.py /api/news now reads from news_items (single
+        indexed query); falls back to raw_results parsing when no rows
+        exist for that company.
+      - api/dashboard.py /api/summary prefers persisted summary_cards;
+        falls back to live build_summary.
+    validation: |
+      /api/news returns persisted rows with full class distribution
+      available (news/analyst/filing/social all selectable). Smoke
+      passes. /api/summary still works (returns persisted blob).
+
   P1_1_ecosystem_n_plus_one:
     shipped_on: 2026-05-28
     summary: |
