@@ -40,8 +40,8 @@ async def upsert_company(
     search_name: str | None = None,
     aliases: list[str] | None = None,
 ) -> Company:
-    """Insert or fetch by name (case-insensitive). Merges aliases."""
-    existing = await find_company_by_name_or_alias(session, name)
+    """Insert or fetch by name/alias/ticker (case-insensitive). Merges aliases."""
+    existing = await find_company_by_name_or_alias(session, name, ticker=ticker)
     if existing:
         changed = False
         if ticker and not existing.ticker:
