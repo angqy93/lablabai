@@ -1,0 +1,7 @@
+node_modules
+.next
+out
+*.log
+*.tsbuildinfo
+.env.local
+scripts/_screenshots
