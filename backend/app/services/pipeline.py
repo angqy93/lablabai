@@ -244,15 +244,20 @@ async def scrape_company(
     ecosystem_peers: list[str] | None = None,
 ) -> dict:
     """Scrape one company across all lenses. Returns raw results dict."""
-    cached = get_cached(company.name)
-    # Use the shortest (most aggressive) freshness tier since all tiers
-    # are cached together. "early" = 6h ensures social data stays current.
-    if cached and is_fresh(company.name, tier="early"):
+    cached = await get_cached(company.name)
+    # B3 fix: pick freshness tier per-lens. We use "confirm" (12h) as the
+    # canonical tier for daily scans — short enough for news to feel current,
+    # long enough not to thrash the API budget.
+    if cached and await is_fresh(company.name, tier="confirm"):
         logger.info("Cache hit for %s", company.name)
+        # B2 fix: include the counters from the cached snapshot so SSE
+        # `scrape_done` events don't report 0 results.
         return {
             "company_name": company.name,
             "company_ticker": company.ticker,
             "results": cached.get("results", []),
+            "query_count": cached.get("query_count", 0),
+            "result_count": cached.get("result_count", len(cached.get("results", []))),
             "from_cache": True,
         }
 
@@ -275,7 +280,9 @@ async def scrape_company(
         "from_cache": False,
     }
 
-    save_cached(company.name, output)
+    await save_cached(
+        company.name, output, company_ticker=company.ticker
+    )
     return output
 
 
@@ -336,7 +343,7 @@ async def extract_signals_for_company(scrape_data: dict) -> dict:
     )
 
     # Change detection: load previous signals from cache
-    cached = get_cached(company_name)
+    cached = await get_cached(company_name)
     prev_signals = None
     if cached:
         prev_signals = cached.get("previous_signals") or cached.get("extracted_signals")

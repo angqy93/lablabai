@@ -1,143 +1,138 @@
-"""Simple file-based result cache for scan data.
+"""DB-backed cache for company scan snapshots.
 
-Stores per-company results as JSON files under data/cache/.
-Supports freshness checks so daily scans skip companies with recent data.
+Replaces the prior file-based cache under data/cache/*.json.
+Functions remain async; callers must await.
+
+Freshness:
+    is_fresh(company_name, tier="early"|"confirm"|"structural"|"baseline")
+    Uses per-tier TTL in hours.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from typing import Any
+
+from app.db.engine import session_scope
+from app.db.repositories import (
+    find_company_by_name_or_alias,
+    get_latest_company_scan,
+    list_companies_with_latest_scan,
+    previous_extracted_signals,
+    save_company_scan,
+    update_extracted_signals,
+    upsert_company,
+)
 
 logger = logging.getLogger(__name__)
 
-CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-# How long data is considered "fresh" before re-scraping.
-# Rule: freshness ≈ scrape_window - overlap, so daily scans don't
-# return the same structural stories for a week straight.
 FRESHNESS_HOURS = {
-    "early": 6,         # Social/Sentiment/Insider — 24h scrape window, 6h cache
-    "confirm": 12,      # Technical/Pricing/Competitive/Workforce — 24h window, 12h cache
-    "structural": 120,  # Financial/Macro — 1w scrape window → 5-day cache (120h)
-    "baseline": 168,    # Glassdoor/Blind etc. — slow-moving, 7-day cache (168h)
+    "early": 6,
+    "confirm": 12,
+    "structural": 120,
+    "baseline": 168,
 }
-
 DEFAULT_FRESH_HOURS = 12
 
 
-def _company_key(company_name: str) -> str:
-    """Normalize company name to a safe filename."""
-    return company_name.lower().replace(" ", "_").replace("/", "_")
+async def get_cached(company_name: str) -> dict[str, Any] | None:
+    """Return latest snapshot for the company, mirroring the old JSON shape."""
+    async with session_scope() as session:
+        company = await find_company_by_name_or_alias(session, company_name)
+        if not company:
+            return None
+        latest = await get_latest_company_scan(session, company.id)
+        if not latest:
+            return None
+        prev = await previous_extracted_signals(
+            session, company.id, exclude_scan_id=latest.id
+        )
+        return {
+            "company_name": company.name,
+            "company_ticker": company.ticker,
+            "results": latest.raw_results,
+            "extracted_signals": latest.extracted_signals,
+            "previous_signals": prev,
+            "query_count": latest.query_count,
+            "result_count": latest.result_count,
+            "cached_at": latest.cached_at.isoformat(),
+        }
 
 
-def _cache_path(company_name: str) -> Path:
-    return CACHE_DIR / f"{_company_key(company_name)}.json"
-
-
-def get_cached(company_name: str) -> dict | None:
-    """Load cached company result if it exists."""
-    path = _cache_path(company_name)
-    if not path.exists():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        logger.warning("Corrupt cache for %s, ignoring", company_name)
-        return None
-
-
-def is_fresh(company_name: str, tier: str = "confirm") -> bool:
-    """Check if cached data is still fresh for the given tier."""
-    cached = get_cached(company_name)
-    if not cached:
-        return False
-    cached_at = cached.get("cached_at")
-    if not cached_at:
-        return False
-    try:
-        ts = datetime.fromisoformat(cached_at)
+async def is_fresh(company_name: str, tier: str = "confirm") -> bool:
+    async with session_scope() as session:
+        company = await find_company_by_name_or_alias(session, company_name)
+        if not company:
+            return False
+        latest = await get_latest_company_scan(session, company.id)
+        if not latest:
+            return False
         max_age = timedelta(hours=FRESHNESS_HOURS.get(tier, DEFAULT_FRESH_HOURS))
-        return datetime.now(timezone.utc) - ts < max_age
-    except (ValueError, TypeError):
-        return False
+        return datetime.now(timezone.utc) - latest.cached_at < max_age
 
 
-def save_cached(company_name: str, result: dict) -> None:
-    """Save a company result to cache with timestamp.
+async def save_cached(
+    company_name: str,
+    result: dict[str, Any],
+    *,
+    scan_id: int | None = None,
+    company_ticker: str | None = None,
+) -> int:
+    """Persist a new CompanyScan row for the given company. Returns its id.
 
-    Preserves previous signals for change detection.
+    Previous signals are NOT copied — they're available via the DB join in
+    previous_extracted_signals().
     """
-    # Load existing cache to preserve previous signals
-    existing = get_cached(company_name)
-    if existing:
-        # If existing cache has extracted signals, save them as previous
-        if "extracted_signals" in existing:
-            result["previous_signals"] = existing["extracted_signals"]
-        # Chain: if we already had previous_signals, keep them if no new extraction yet
-        elif "previous_signals" in existing and "extracted_signals" not in result:
-            result["previous_signals"] = existing["previous_signals"]
+    raw_results = result.get("results", [])
+    query_count = result.get("query_count", 0) or 0
+    result_count = result.get("result_count", len(raw_results)) or 0
+    async with session_scope() as session:
+        company = await upsert_company(
+            session, name=company_name, ticker=company_ticker
+        )
+        row = await save_company_scan(
+            session,
+            company_id=company.id,
+            scan_id=scan_id,
+            raw_results=raw_results,
+            query_count=query_count,
+            result_count=result_count,
+        )
+        return row.id
 
-    result["cached_at"] = datetime.now(timezone.utc).isoformat()
-    path = _cache_path(company_name)
-    path.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    logger.info("Cached result for %s → %s", company_name, path.name)
 
-
-def save_extracted_signals(company_name: str, signals: dict) -> None:
-    """Save extracted signals to the company's cache for change detection.
-
-    Flattens the lenses→signals structure into a list that can be loaded
-    as previous_signals on the next scan.
-    """
-    cached = get_cached(company_name)
-    if not cached:
-        return
-
-    # Flatten lenses → flat signal list with lens_id context
-    flat = []
+async def save_extracted_signals(
+    company_name: str, signals: dict[str, Any]
+) -> None:
+    """Save extracted signals onto the latest CompanyScan for this company."""
+    flat: list[dict[str, Any]] = []
     for lens in signals.get("lenses", []):
         lid = lens.get("lens_id", "")
         for s in lens.get("signals", []):
             flat.append({**s, "lens_id": lid})
 
-    cached["extracted_signals"] = flat
-    cached["cached_at"] = datetime.now(timezone.utc).isoformat()
-    path = _cache_path(company_name)
-    path.write_text(json.dumps(cached, indent=2), encoding="utf-8")
+    async with session_scope() as session:
+        company = await find_company_by_name_or_alias(session, company_name)
+        if not company:
+            return
+        latest = await get_latest_company_scan(session, company.id)
+        if not latest:
+            return
+        await update_extracted_signals(session, latest.id, flat)
 
 
-def list_cached() -> list[dict]:
-    """List all cached companies with their freshness status."""
-    results = []
-    for path in CACHE_DIR.glob("*.json"):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            cached_at = data.get("cached_at", "")
-            results.append({
-                "company_name": data.get("company_name", path.stem),
-                "cached_at": cached_at,
-                "is_fresh": is_fresh(data.get("company_name", ""), "confirm"),
-                "file": path.name,
-            })
-        except (json.JSONDecodeError, OSError):
-            continue
-    return results
-
-
-def clear_cache(company_name: str | None = None) -> int:
-    """Clear cache for one company or all. Returns number of files removed."""
-    count = 0
-    if company_name:
-        path = _cache_path(company_name)
-        if path.exists():
-            path.unlink()
-            count = 1
-    else:
-        for path in CACHE_DIR.glob("*.json"):
-            path.unlink()
-            count += 1
-    return count
+async def list_cached() -> list[dict[str, Any]]:
+    async with session_scope() as session:
+        rows = await list_companies_with_latest_scan(session)
+    return [
+        {
+            "company_name": r["name"],
+            "ticker": r["ticker"],
+            "cached_at": r["last_scan_at"],
+            "is_fresh": False,
+            "file": None,
+        }
+        for r in rows
+        if r["has_data"]
+    ]

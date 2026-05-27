@@ -21,7 +21,7 @@ from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
 
 from app.models.schemas import ScanRequest
-from app.services.cache import get_cached, is_fresh, list_cached, save_extracted_signals
+from app.services.cache import save_extracted_signals
 from app.services.pipeline import (
     MAX_FOLLOWUP_ROUNDS,
     decide_followups,
@@ -119,7 +119,7 @@ async def trigger_scan(req: ScanRequest):
                 all_signals.append(signals)
 
                 # Save extracted signals to cache for change detection on next scan
-                save_extracted_signals(company_name, signals)
+                await save_extracted_signals(company_name, signals)
 
                 yield _sse("company_result", {
                     **signals,
@@ -214,7 +214,7 @@ async def trigger_scan(req: ScanRequest):
                                 all_signals[i] = enriched
 
                                 # Save enriched signals to cache for change detection
-                                save_extracted_signals(cs["company_name"], enriched)
+                                await save_extracted_signals(cs["company_name"], enriched)
 
                                 yield _sse("company_result", {
                                     **enriched,
@@ -247,7 +247,7 @@ async def trigger_scan(req: ScanRequest):
                             peer_names.append(new_co.name)
 
                             # Save signals to cache for change detection
-                            save_extracted_signals(new_co.name, sigs)
+                            await save_extracted_signals(new_co.name, sigs)
 
                             # Update ecosystem with discovered company
                             ecosystem.adjacent.append(new_co)
@@ -333,20 +333,5 @@ async def trigger_scan(req: ScanRequest):
     )
 
 
-@router.get("/cache")
-async def get_cache_status():
-    """List all cached company results with freshness status."""
-    return {"cached_companies": list_cached()}
-
-
-@router.get("/cache/{company_name}")
-async def get_cached_company(company_name: str):
-    """Get cached result for a specific company."""
-    cached = get_cached(company_name)
-    if not cached:
-        return {"error": "No cached data", "company_name": company_name}
-    return {
-        "company_name": company_name,
-        "data": cached,
-        "is_fresh": is_fresh(company_name),
-    }
+# Old /api/cache endpoints removed — superseded by /api/companies,
+# /api/summary/{company}, and /api/news/{company}.
