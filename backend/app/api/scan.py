@@ -1,0 +1,352 @@
+"""FastAPI router — adaptive pipeline with SSE streaming.
+
+Flow:
+  Phase 1:   Ecosystem discovery (1 LLM call)           → event:ecosystem
+  Phase 2:   Parallel scraping (no LLM)                  → event:scrape_done per company
+  Phase 3:   Signal extraction (1 LLM call / company)    → event:company_result per company
+  Phase 3.25 Cross-lens reinforcement (deterministic)     → event:reinforcement
+  Phase 3.5: Agentic follow-up (multi-round, max 2)      → event:followup_plan, followup_result
+  Phase 4:   Synthesis (1 LLM call)                      → event:summary
+  Phase 4.5: Verification (1 LLM call)                   → event:verification
+  Done                                                    → event:complete
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+
+from fastapi import APIRouter
+from fastapi.responses import StreamingResponse
+
+from app.models.schemas import ScanRequest
+from app.services.cache import get_cached, is_fresh, list_cached, save_extracted_signals
+from app.services.pipeline import (
+    MAX_FOLLOWUP_ROUNDS,
+    decide_followups,
+    discover_ecosystem,
+    execute_followups,
+    extract_mentioned_companies,
+    extract_signals_for_company,
+    reinforce_signals,
+    scrape_all_companies,
+    scrape_company,
+    synthesize_summary,
+    verify_summary,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api", tags=["scan"])
+
+
+def _sse(event_type: str, data: dict) -> str:
+    return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post("/scan")
+async def trigger_scan(req: ScanRequest):
+    """Full scan pipeline with SSE streaming.
+
+    SSE events:
+      ecosystem       — {primary_company, competitors, ...}
+      scrape_done     — {company_name, result_count, from_cache}
+      company_result  — {company_name, lenses: [...]}
+      reinforcement   — {corroborations, contradictions}
+      followup_plan   — {deep_dives, new_searches, new_companies, round}
+      followup_result — {deep_dives_completed, ...}
+      summary         — {headline, key_risks, key_opportunities, ...}
+      verification    — {verified, score, issues}
+      complete        — {scan_id, total_signals, total_companies}
+      error           — {phase, message}
+    """
+
+    async def stream():
+        scan_id = str(uuid.uuid4())[:8]
+
+        # ── Phase 1: Ecosystem ──
+        yield _sse("phase", {"phase": "ecosystem", "message": "Discovering ecosystem..."})
+        try:
+            ecosystem = await discover_ecosystem(
+                company_name=req.company_name,
+                company_ticker=req.company_ticker,
+                additional_companies=req.additional_companies or None,
+            )
+            yield _sse("ecosystem", {
+                "primary_company": ecosystem.primary_company.model_dump(),
+                "competitors": [c.model_dump() for c in ecosystem.competitors],
+                "customers": [c.model_dump() for c in ecosystem.customers],
+                "suppliers": [c.model_dump() for c in ecosystem.suppliers],
+                "adjacent": [c.model_dump() for c in ecosystem.adjacent],
+                "total_companies": len(ecosystem.all_companies()),
+            })
+        except Exception as exc:
+            logger.exception("Ecosystem discovery failed")
+            yield _sse("error", {"phase": "ecosystem", "message": str(exc)})
+            yield _sse("complete", {"scan_id": scan_id, "status": "failed"})
+            return
+
+        all_companies = ecosystem.all_companies()
+
+        # ── Phase 2: Parallel Scraping ──
+        yield _sse("phase", {
+            "phase": "scraping",
+            "message": f"Scraping {len(all_companies)} companies...",
+        })
+
+        scraped: list[dict] = []
+        async for result in scrape_all_companies(all_companies, req.intensity):
+            scraped.append(result)
+            yield _sse("scrape_done", {
+                "company_name": result["company_name"],
+                "result_count": result.get("result_count", 0),
+                "from_cache": result.get("from_cache", False),
+                "progress": f"{len(scraped)}/{len(all_companies)}",
+            })
+
+        # ── Phase 3: Signal Extraction (per company) ──
+        yield _sse("phase", {
+            "phase": "analysis",
+            "message": f"Analyzing {len(scraped)} companies...",
+        })
+
+        all_signals: list[dict] = []
+        for scrape_data in scraped:
+            company_name = scrape_data["company_name"]
+            try:
+                signals = await extract_signals_for_company(scrape_data)
+                all_signals.append(signals)
+
+                # Save extracted signals to cache for change detection on next scan
+                save_extracted_signals(company_name, signals)
+
+                yield _sse("company_result", {
+                    **signals,
+                    "from_cache": scrape_data.get("from_cache", False),
+                })
+            except Exception as exc:
+                logger.exception("Signal extraction failed for %s", company_name)
+                # Add empty stub so the company isn't invisible in the final summary
+                all_signals.append({
+                    "company_name": company_name,
+                    "lenses": [],
+                    "extraction_failed": True,
+                })
+                yield _sse("error", {
+                    "phase": "analysis",
+                    "message": f"Failed for {company_name}: {exc}",
+                })
+
+        # ── Phase 3.25: Cross-lens Reinforcement ──
+        yield _sse("phase", {
+            "phase": "reinforcement",
+            "message": "Cross-referencing signals for corroboration...",
+        })
+
+        reinforcement = reinforce_signals(all_signals)
+        all_signals = reinforcement["signals"]  # updated confidences
+        corroborations = reinforcement["corroborations"]
+        contradictions = reinforcement["contradictions"]
+
+        yield _sse("reinforcement", {
+            "corroborations": len(corroborations),
+            "contradictions": len(contradictions),
+            "details": {
+                "corroborations": corroborations[:5],
+                "contradictions": contradictions[:5],
+            },
+        })
+
+        # Identify frequently mentioned companies for ecosystem expansion
+        known_names = [c.name for c in all_companies]
+        mentioned = extract_mentioned_companies(all_signals, known_names)
+
+        # ── Phase 3.5: Multi-round Agentic Follow-up ──
+        for round_num in range(1, MAX_FOLLOWUP_ROUNDS + 1):
+            yield _sse("phase", {
+                "phase": "followup",
+                "message": f"Follow-up round {round_num}/{MAX_FOLLOWUP_ROUNDS}...",
+            })
+
+            try:
+                followup_plan = await decide_followups(
+                    all_signals,
+                    contradictions=contradictions,
+                    mentioned_companies=mentioned if round_num == 1 else None,
+                    round_num=round_num,
+                )
+                n_dives = len(followup_plan.get("deep_dives", []))
+                n_searches = len(followup_plan.get("new_searches", []))
+                n_new = len(followup_plan.get("new_companies", []))
+
+                yield _sse("followup_plan", {
+                    "round": round_num,
+                    "deep_dives": n_dives,
+                    "new_searches": n_searches,
+                    "new_companies": n_new,
+                    "reasoning": followup_plan.get("reasoning", ""),
+                })
+
+                # Nothing to do → break early
+                if not (n_dives or n_searches or n_new):
+                    yield _sse("followup_result", {
+                        "round": round_num,
+                        "message": "No follow-ups needed — signals are well-covered",
+                    })
+                    break
+
+                peer_names = [c.name for c in all_companies]
+                followup_results = await execute_followups(
+                    followup_plan, all_signals, peer_names,
+                )
+
+                # Merge enriched signals back (with backup for rollback)
+                if followup_results["enriched_signals"]:
+                    for enriched in followup_results["enriched_signals"]:
+                        ename = enriched.get("company_name", "").strip().lower()
+                        for i, cs in enumerate(all_signals):
+                            if cs.get("company_name", "").strip().lower() == ename:
+                                # Backup original before override
+                                enriched["_original_signals"] = cs
+                                # Preserve the canonical company_name
+                                enriched["company_name"] = cs["company_name"]
+                                all_signals[i] = enriched
+
+                                # Save enriched signals to cache for change detection
+                                save_extracted_signals(cs["company_name"], enriched)
+
+                                yield _sse("company_result", {
+                                    **enriched,
+                                    "enriched": True,
+                                    "round": round_num,
+                                })
+                                break
+
+                # Handle newly discovered companies
+                if followup_results["new_companies"]:
+                    for new_co in followup_results["new_companies"]:
+                        yield _sse("phase", {
+                            "phase": "followup_scrape",
+                            "message": f"Scraping discovered: {new_co.name}...",
+                        })
+                        try:
+                            sd = await scrape_company(
+                                new_co, req.intensity,
+                                ecosystem_peers=peer_names,
+                            )
+                            yield _sse("scrape_done", {
+                                "company_name": sd["company_name"],
+                                "result_count": sd.get("result_count", 0),
+                                "from_cache": sd.get("from_cache", False),
+                                "discovered": True,
+                            })
+                            sigs = await extract_signals_for_company(sd)
+                            all_signals.append(sigs)
+                            all_companies.append(new_co)
+                            peer_names.append(new_co.name)
+
+                            # Save signals to cache for change detection
+                            save_extracted_signals(new_co.name, sigs)
+
+                            # Update ecosystem with discovered company
+                            ecosystem.adjacent.append(new_co)
+
+                            yield _sse("company_result", {
+                                **sigs,
+                                "discovered": True,
+                            })
+                        except Exception as exc:
+                            logger.warning("Follow-up company %s failed: %s", new_co.name, exc)
+
+                    # Re-emit updated ecosystem
+                    yield _sse("ecosystem", {
+                        "primary_company": ecosystem.primary_company.model_dump(),
+                        "competitors": [c.model_dump() for c in ecosystem.competitors],
+                        "customers": [c.model_dump() for c in ecosystem.customers],
+                        "suppliers": [c.model_dump() for c in ecosystem.suppliers],
+                        "adjacent": [c.model_dump() for c in ecosystem.adjacent],
+                        "total_companies": len(ecosystem.all_companies()),
+                        "updated": True,
+                    })
+
+                yield _sse("followup_result", {
+                    "round": round_num,
+                    "deep_dives_completed": len(followup_results["deep_dive_results"]),
+                    "searches_completed": len(followup_results["search_results"]),
+                    "companies_added": len(followup_results["new_companies"]),
+                    "signals_enriched": len(followup_results["enriched_signals"]),
+                })
+
+            except Exception as exc:
+                logger.exception("Follow-up round %d failed", round_num)
+                yield _sse("error", {"phase": "followup", "message": str(exc)})
+                break
+
+        # ── Phase 4: Synthesis ──
+        yield _sse("phase", {"phase": "synthesis", "message": "Generating summary..."})
+        try:
+            summary = await synthesize_summary(
+                all_signals,
+                contradictions=contradictions,
+                corroborations=corroborations,
+            )
+            yield _sse("summary", summary)
+        except Exception as exc:
+            logger.exception("Synthesis failed")
+            yield _sse("error", {"phase": "synthesis", "message": str(exc)})
+            summary = None
+
+        # ── Phase 4.5: Verification ──
+        if summary and "raw_output" not in summary:
+            yield _sse("phase", {"phase": "verification", "message": "Fact-checking summary..."})
+            try:
+                verification = await verify_summary(summary, all_signals)
+                yield _sse("verification", verification)
+
+                # If verification failed and provided adjusted summary, use it
+                if not verification.get("verified", True) and verification.get("adjusted_summary"):
+                    summary = verification["adjusted_summary"]
+                    yield _sse("summary", {**summary, "adjusted": True})
+            except Exception as exc:
+                logger.exception("Verification failed")
+                yield _sse("error", {"phase": "verification", "message": str(exc)})
+
+        # ── Done ──
+        total_signals = sum(
+            sum(len(l.get("signals", [])) for l in cs.get("lenses", []))
+            for cs in all_signals
+        )
+        yield _sse("complete", {
+            "scan_id": scan_id,
+            "status": "completed",
+            "total_signals": total_signals,
+            "total_companies": len(all_signals),
+            "contradictions_found": len(contradictions),
+            "corroborations_found": len(corroborations),
+        })
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/cache")
+async def get_cache_status():
+    """List all cached company results with freshness status."""
+    return {"cached_companies": list_cached()}
+
+
+@router.get("/cache/{company_name}")
+async def get_cached_company(company_name: str):
+    """Get cached result for a specific company."""
+    cached = get_cached(company_name)
+    if not cached:
+        return {"error": "No cached data", "company_name": company_name}
+    return {
+        "company_name": company_name,
+        "data": cached,
+        "is_fresh": is_fresh(company_name),
+    }

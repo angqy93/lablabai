@@ -1,0 +1,275 @@
+"""Bright Data scraper — SERP API + Scraping Browser.
+
+Two products:
+  1. SERP API  → POST https://api.brightdata.com/request  (zone-based REST)
+  2. Scraping Browser → Playwright over CDP WebSocket  (handles CAPTCHAs, JS)
+
+All page-level scraping goes through Scraping Browser, which auto-solves
+CAPTCHAs and renders JavaScript.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from functools import partial
+from urllib.parse import quote_plus
+
+import httpx
+from playwright.sync_api import sync_playwright
+
+from app.core.config import settings
+from app.models.schemas import ScrapeQuery, ScrapeResult, SourceType
+from app.services.query_gen import SOURCE_WEIGHTS
+
+logger = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT = 90.0
+BROWSER_TIMEOUT = 90_000  # ms for Playwright
+MAX_CONCURRENT = 5
+MAX_RETRIES = 2
+RETRY_DELAY = 3.0
+
+# SERP API endpoint
+BRIGHT_DATA_API = "https://api.brightdata.com/request"
+
+
+def _headers() -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {settings.bright_data_api_key}",
+        "Content-Type": "application/json",
+    }
+
+
+def _domain(url: str) -> str:
+    m = re.search(r"https?://(?:www\.)?([^/]+)", url)
+    return m.group(1) if m else "unknown"
+
+
+# ---------------------------------------------------------------------------
+# SERP API — Google search via REST
+# ---------------------------------------------------------------------------
+
+async def serp_search(
+    query: str,
+    search_type: str = "news",
+    num_results: int = 10,
+    time_range: str | None = None,
+) -> list[dict]:
+    """Search Google via Bright Data SERP API zone.
+
+    Args:
+        time_range: Google tbs param — "d"=24h, "w"=week, "m"=month.
+                    Defaults to "d" for news, None for web.
+    """
+    q_encoded = quote_plus(query)
+    if search_type == "news":
+        tbs = time_range or "d"  # default 24h for news
+        google_url = f"https://www.google.com/search?q={q_encoded}&tbm=nws&hl=en&gl=us&num={num_results}&tbs=qdr:{tbs}"
+    else:
+        google_url = f"https://www.google.com/search?q={q_encoded}&hl=en&gl=us&num={num_results}"
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        resp = await client.post(
+            BRIGHT_DATA_API,
+            headers=_headers(),
+            json={
+                "zone": settings.bright_data_serp_zone,
+                "url": google_url,
+                "format": "raw",
+            },
+        )
+        resp.raise_for_status()
+
+    # Response is raw HTML from Google; extract text and article URLs
+    html = resp.text
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    # Extract actual article URLs from Google SERP HTML
+    # Google wraps results in <a href="https://..."> or /url?q=https://...
+    urls: list[str] = []
+    # Pattern 1: /url?q=<actual_url>& (Google redirect links)
+    for m in re.finditer(r'/url\?q=(https?://[^&"]+)', html):
+        url = m.group(1)
+        # Skip Google's own URLs
+        if "google.com" not in url and "googleapis.com" not in url:
+            urls.append(url)
+    # Pattern 2: Direct href links to articles
+    if not urls:
+        for m in re.finditer(r'href="(https?://(?!www\.google\.|accounts\.google\.)[^"]+)"', html):
+            urls.append(m.group(1))
+    # Deduplicate while preserving order
+    seen: set[str] = set()
+    unique_urls: list[str] = []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            unique_urls.append(u)
+
+    # Return as a single result with raw content for the LLM to parse
+    return [{"raw_html": html, "raw_text": text, "article_urls": unique_urls[:10]}]
+
+
+# ---------------------------------------------------------------------------
+# Scraping Browser — Playwright over CDP (sync API in thread)
+# ---------------------------------------------------------------------------
+
+def _browser_fetch_sync(url: str, wss: str) -> str:
+    """Sync Playwright — runs in a thread to avoid Windows event loop issues."""
+    with sync_playwright() as pw:
+        browser = pw.chromium.connect_over_cdp(wss)
+        try:
+            page = browser.new_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=BROWSER_TIMEOUT)
+            try:
+                page.wait_for_load_state("networkidle", timeout=15_000)
+            except Exception:
+                pass  # networkidle timeout is non-fatal
+            content = page.content()
+        finally:
+            browser.close()
+    return content
+
+
+async def browser_fetch(url: str) -> str:
+    """Fetch a URL via Bright Data Scraping Browser (Playwright CDP).
+
+    Uses sync Playwright in a thread executor to avoid the Windows
+    asyncio subprocess limitation.
+    """
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None, partial(_browser_fetch_sync, url, settings.bright_data_browser_wss)
+    )
+
+
+def _source_credibility(url: str) -> float:
+    """Look up source credibility weight by domain."""
+    domain = _domain(url)
+    # Check exact match, then parent domain
+    if domain in SOURCE_WEIGHTS:
+        return SOURCE_WEIGHTS[domain]
+    # Try parent: jobs.linkedin.com → linkedin.com
+    parts = domain.split(".")
+    if len(parts) > 2:
+        parent = ".".join(parts[-2:])
+        if parent in SOURCE_WEIGHTS:
+            return SOURCE_WEIGHTS[parent]
+    return 0.5  # default
+
+
+# ---------------------------------------------------------------------------
+# Unified dispatcher
+# ---------------------------------------------------------------------------
+
+async def execute_query(query: ScrapeQuery) -> list[ScrapeResult]:
+    """Route a single ScrapeQuery to the correct Bright Data product.
+
+    Retries once on 5xx errors or timeouts.
+    """
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            return await _execute_query_inner(query)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code >= 500 and attempt < MAX_RETRIES:
+                logger.warning("Retry %s (HTTP %s)", query.query_id, exc.response.status_code)
+                await asyncio.sleep(RETRY_DELAY)
+                continue
+            logger.error("HTTP %s for %s", exc.response.status_code, query.query_id)
+        except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
+            if attempt < MAX_RETRIES:
+                logger.warning("Retry %s (timeout, attempt %d)", query.query_id, attempt + 1)
+                await asyncio.sleep(RETRY_DELAY * (attempt + 1))
+                continue
+            logger.error("Timeout for %s after %d attempts", query.query_id, MAX_RETRIES + 1)
+        except (httpx.ConnectError, httpx.RemoteProtocolError, ConnectionError) as exc:
+            if attempt < MAX_RETRIES:
+                logger.warning("Retry %s (connection error, attempt %d)", query.query_id, attempt + 1)
+                await asyncio.sleep(RETRY_DELAY * (attempt + 1))
+                continue
+            logger.error("Connection failed for %s after %d attempts: %s", query.query_id, MAX_RETRIES + 1, exc)
+        except Exception as exc:
+            msg = str(exc)
+            if "robots.txt" in msg or "brob" in msg:
+                logger.warning("Blocked by robots.txt for %s — skipping", query.query_id)
+            else:
+                logger.exception("Error executing query %s", query.query_id)
+            break  # don't retry non-transient errors
+    return []
+
+
+async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
+    """Inner dispatch — called by execute_query with retry wrapper."""
+    # SERP queries → Google search via REST API
+    if query.source_type in (SourceType.SERP_NEWS, SourceType.SERP_WEB):
+        st = "news" if query.source_type == SourceType.SERP_NEWS else "web"
+        items = await serp_search(
+            query.query_text, search_type=st,
+            time_range=query.time_range,
+        )
+        if not items:
+            return []
+        item = items[0]
+        article_urls = item.get("article_urls", [])
+        # Use the first article URL if available, else fall back to query text
+        best_url = article_urls[0] if article_urls else query.query_text
+        return [
+            ScrapeResult(
+                query_id=query.query_id,
+                company_name=query.company_name,
+                lens_id=query.lens_id,
+                tier=query.tier,
+                source_type=query.source_type,
+                url=best_url,
+                title=f"SERP: {query.query_text[:100]}",
+                snippet=item["raw_text"][:500],
+                raw_content=item["raw_text"][:5000],
+                source_name=_domain(best_url) if best_url.startswith("http") else "Google",
+                source_credibility=_source_credibility(best_url),
+                article_urls=article_urls[:5],
+            )
+        ]
+
+    # All page scraping → Scraping Browser (handles CAPTCHAs + JS)
+    elif query.source_type in (
+        SourceType.WEB_SCRAPER,
+        SourceType.BROWSER,
+        SourceType.WEB_UNLOCKER,
+    ):
+        html = await browser_fetch(query.query_text)
+        text = re.sub(r"<[^>]+>", " ", html)
+        text = re.sub(r"\s+", " ", text).strip()
+        return [
+            ScrapeResult(
+                query_id=query.query_id,
+                company_name=query.company_name,
+                lens_id=query.lens_id,
+                tier=query.tier,
+                source_type=query.source_type,
+                url=query.query_text,
+                title=text[:150],
+                snippet=text[:500],
+                raw_content=text[:5000],
+                source_name=_domain(query.query_text),
+                source_credibility=_source_credibility(query.query_text),
+            )
+        ]
+
+    return []
+
+
+async def execute_queries(
+    queries: list[ScrapeQuery],
+    concurrency: int = MAX_CONCURRENT,
+) -> list[ScrapeResult]:
+    """Execute many queries with bounded concurrency."""
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _bounded(q: ScrapeQuery) -> list[ScrapeResult]:
+        async with sem:
+            return await execute_query(q)
+
+    nested = await asyncio.gather(*[_bounded(q) for q in queries])
+    return [r for batch in nested for r in batch]

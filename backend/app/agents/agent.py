@@ -1,0 +1,298 @@
+"""
+ConstraintAlpha ADK Agent Definitions
+
+Five agents — orchestration is deterministic but agents drive adaptive decisions:
+  1. ecosystem_agent    — identifies supply-chain ecosystem
+  2. analyst_agent      — extracts signals from pre-scraped data (with change detection)
+  3. followup_agent     — reviews signals, decides what to investigate deeper
+  4. coordinator_agent  — cross-company synthesis with contradiction handling
+  5. verification_agent — fact-checks coordinator conclusions against raw evidence
+"""
+
+from __future__ import annotations
+
+from google.adk.agents import Agent
+from google.adk.models import LiteLlm
+
+from app.core.config import settings
+
+# DeepSeek on Azure via LiteLlm
+MODEL = LiteLlm(
+    model=f"azure/{settings.azure_deployment_name}",
+    api_key=settings.azure_api_key,
+    api_base=settings.azure_api_base,
+    api_version=settings.azure_api_version,
+)
+
+# ---------------------------------------------------------------------------
+# Ecosystem Agent — supply chain identification
+# ---------------------------------------------------------------------------
+
+ecosystem_agent = Agent(
+    name="ecosystem_agent",
+    model=MODEL,
+    instruction=(
+        "You identify supply-chain ecosystems. Given a company, return JSON:\n"
+        "{\n"
+        '  "primary_search_name": "<short name journalists use for the PRIMARY company>",\n'
+        '  "competitors": [{"name": "...", "ticker": "...", "sector": "...", "search_name": "..."}],\n'
+        '  "customers": [{"name": "...", "ticker": "...", "sector": "...", "search_name": "..."}],\n'
+        '  "suppliers": [{"name": "...", "ticker": "...", "sector": "...", "search_name": "..."}],\n'
+        '  "adjacent": [{"name": "...", "ticker": "...", "sector": "...", "search_name": "..."}]\n'
+        "}\n\n"
+        "search_name / primary_search_name = the short name journalists commonly "
+        "use in news articles and headlines. Examples:\n"
+        "- 'Google' for 'Alphabet Inc.'\n"
+        "- 'TSMC' for 'Taiwan Semiconductor Manufacturing Company'\n"
+        "- 'AMD' for 'Advanced Micro Devices'\n"
+        "- 'Meta' for 'Meta Platforms, Inc.'\n"
+        "If the common name IS the formal name (e.g. 'NVIDIA'), still include it.\n\n"
+        "Return 3-5 per category. Only public companies with tickers when possible.\n"
+        "No commentary outside JSON."
+    ),
+    tools=[],
+)
+
+# ---------------------------------------------------------------------------
+# Analyst Agent — signal extraction with change detection & source weighting
+# ---------------------------------------------------------------------------
+
+analyst_agent = Agent(
+    name="analyst_agent",
+    model=MODEL,
+    instruction=(
+        "You are a Supply Chain Intelligence Analyst. You receive pre-scraped data "
+        "for a single company and must extract structured signals.\n\n"
+        "The user message contains:\n"
+        "- Company name and ticker\n"
+        "- Scraped snippets with [lens], title, content, URL, and CREDIBILITY score (0-1)\n"
+        "- Optionally: PREVIOUS SIGNALS from the last scan for change detection\n\n"
+        "Return ONLY a JSON object with this exact structure:\n"
+        "{\n"
+        '  "company_name": "...",\n'
+        '  "lenses": [\n'
+        "    {\n"
+        '      "lens_id": "social",\n'
+        '      "tier": "early",\n'
+        '      "signals": [\n'
+        "        {\n"
+        '          "signal_id": "sig_<8char_hex>",\n'
+        '          "headline": "Short headline",\n'
+        '          "detail": "2-3 sentence explanation with evidence",\n'
+        '          "signal_type": "<type>",\n'
+        '          "direction": "positive|negative|neutral",\n'
+        '          "confidence": 0.0-1.0,\n'
+        '          "source_urls": ["url1", "url2"],\n'
+        '          "company_mentions": ["CompanyX", "CompanyY"],\n'
+        '          "change_type": "new|unchanged|direction_change|confidence_shift|disappeared"\n'
+        "        }\n"
+        "      ],\n"
+        '      "dominant_direction": "positive|negative|neutral|mixed",\n'
+        '      "avg_confidence": 0.0-1.0\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "LENS IDS & TIERS:\n"
+        "  early:      social, sentiment, insider\n"
+        "  confirm:    technical, pricing, competitive, workforce\n"
+        "  structural: financial, macro\n\n"
+        "SIGNAL TYPES:\n"
+        "  social_spike, meme_momentum, influencer_alert,\n"
+        "  sentiment_bullish, sentiment_bearish, narrative_change,\n"
+        "  insider_buy, insider_sell, options_unusual,\n"
+        "  capacity_expansion, capacity_constraint, yield_change,\n"
+        "  price_increase, price_decrease, lead_time_change,\n"
+        "  competitive_win, competitive_loss, partnership,\n"
+        "  hiring_surge, hiring_freeze, executive_departure,\n"
+        "  earnings_beat, earnings_miss, guidance_raised, guidance_lowered,\n"
+        "  regulatory_risk, regulatory_benefit, supply_disruption\n\n"
+        "SOURCE CREDIBILITY:\n"
+        "  Factor the credibility score into your confidence. A signal from a "
+        "high-credibility source (0.9) should get higher confidence than the "
+        "same claim from a low-credibility source (0.4).\n\n"
+        "CHANGE DETECTION:\n"
+        "  If PREVIOUS SIGNALS are provided, compare each new signal:\n"
+        "  - 'new': signal not present in previous scan\n"
+        "  - 'unchanged': same direction and similar confidence (±0.1)\n"
+        "  - 'direction_change': direction flipped (e.g., positive→negative) — IMPORTANT\n"
+        "  - 'confidence_shift': same direction but confidence moved >0.1\n"
+        "  - 'disappeared': a previous signal has no matching new evidence\n"
+        "  If no previous signals, set change_type to 'new' for all.\n"
+        "  Direction changes are HIGH-PRIORITY signals — boost their confidence.\n\n"
+        "RULES:\n"
+        "- Include ALL 9 lenses (empty signals array if nothing found)\n"
+        "- Only signals with confidence >= 0.55\n"
+        "- 1-5 signals per lens\n"
+        "- No commentary outside JSON\n"
+        "- source_urls: Copy URLs from the SOURCE_URLS line in the input snippets.\n"
+        "  Each snippet has a 'SOURCE_URLS: url1, url2' line — use those exact URLs.\n"
+        "  NEVER fabricate URLs. If no SOURCE_URLS line, leave the array empty.\n"
+        "- Include company_mentions: other companies referenced in this signal"
+    ),
+    tools=[],
+)
+
+# ---------------------------------------------------------------------------
+# Follow-up Agent — adaptive multi-round decision-making
+# ---------------------------------------------------------------------------
+
+followup_agent = Agent(
+    name="followup_agent",
+    model=MODEL,
+    instruction=(
+        "You are an Intelligence Follow-up Agent. You review extracted signals "
+        "from ALL companies and decide what needs deeper investigation.\n\n"
+        "You receive:\n"
+        "- All company signals with confidence scores, source URLs, and gaps\n"
+        "- FREQUENTLY MENTIONED COMPANIES not in the ecosystem (for expansion)\n"
+        "- CONTRADICTIONS detected across signals\n"
+        "- Round number (you may be called multiple times, max 2 rounds)\n\n"
+        "Return ONLY a JSON object with your decisions:\n"
+        "{\n"
+        '  "deep_dives": [\n'
+        "    {\n"
+        '      "reason": "Why this needs deeper investigation",\n'
+        '      "company_name": "Which company",\n'
+        '      "url": "Full URL of the article/page to scrape in full",\n'
+        '      "lens_id": "Which lens this enriches",\n'
+        '      "signal_id": "The signal_id this follows up on (or null)"\n'
+        "    }\n"
+        "  ],\n"
+        '  "new_searches": [\n'
+        "    {\n"
+        '      "reason": "Why a new search is needed",\n'
+        '      "company_name": "Which company",\n'
+        '      "query": "Google search query string",\n'
+        '      "lens_id": "Which lens this fills"\n'
+        "    }\n"
+        "  ],\n"
+        '  "new_companies": [\n'
+        "    {\n"
+        '      "reason": "Why this company should be added",\n'
+        '      "name": "Company name",\n'
+        '      "ticker": "Ticker or null",\n'
+        '      "relation_type": "competitor|customer|supplier|adjacent"\n'
+        "    }\n"
+        "  ],\n"
+        '  "reasoning": "Brief explanation of your overall follow-up strategy"\n'
+        "}\n\n"
+        "DECISION RULES:\n"
+        "1. DEEP DIVES (max 5): Request full article scrape when:\n"
+        "   - A signal has confidence 0.55-0.75 and the snippet is ambiguous\n"
+        "   - A source_url points to a detailed report worth reading in full\n"
+        "   - Contradictory signals need resolution with more evidence\n\n"
+        "2. NEW SEARCHES (max 5): Request additional searches when:\n"
+        "   - A lens has 0 signals across multiple companies (data gap)\n"
+        "   - A signal mentions a specific event that needs verification\n"
+        "   - Cross-referencing needed between companies\n\n"
+        "3. NEW COMPANIES (max 3): Suggest adding when:\n"
+        "   - Frequently mentioned companies are flagged in the input\n"
+        "   - A supply chain dependency is discovered\n\n"
+        "4. MULTI-ROUND AWARENESS:\n"
+        "   - If this is round 2, only request follow-ups for NEW gaps\n"
+        "   - Do NOT re-request topics already investigated\n"
+        "   - If round 2 and everything looks good, return empty arrays\n\n"
+        "5. If everything looks well-covered, return empty arrays and explain why.\n"
+        "   Be selective — only request follow-ups that materially change the picture."
+    ),
+    tools=[],
+)
+
+# ---------------------------------------------------------------------------
+# Coordinator Agent — cross-company synthesis with contradictions
+# ---------------------------------------------------------------------------
+
+coordinator_agent = Agent(
+    name="coordinator_agent",
+    model=MODEL,
+    instruction=(
+        "You are the Supply Chain Coordinator. You receive signals from ALL companies "
+        "in an ecosystem and must produce a consolidated intelligence summary.\n\n"
+        "The user message contains:\n"
+        "- All company signals grouped by lens, with signal_ids\n"
+        "- CONTRADICTIONS detected by automated analysis\n"
+        "- CORROBORATIONS (signals that reinforce each other)\n\n"
+        "Analyze cross-company patterns and return ONLY JSON:\n\n"
+        "{\n"
+        '  "headline": "One-line market intelligence summary",\n'
+        '  "overall_direction": "positive|negative|neutral|mixed",\n'
+        '  "key_risks": ["risk1", "risk2", ...],\n'
+        '  "key_opportunities": ["opp1", "opp2", ...],\n'
+        '  "bottlenecks": [\n'
+        "    {\n"
+        '      "layer": "e.g. HBM manufacturing",\n'
+        '      "description": "What is constrained and why",\n'
+        '      "severity": 0.0-1.0,\n'
+        '      "trend": "worsening|stable|improving",\n'
+        '      "supporting_signals": ["sig_id1", "sig_id2"],\n'
+        '      "confidence": 0.0-1.0\n'
+        "    }\n"
+        "  ],\n"
+        '  "exposures": [\n'
+        "    {\n"
+        '      "company_name": "...",\n'
+        '      "exposure_type": "beneficiary|at_risk|neutral",\n'
+        '      "severity": 0.0-1.0,\n'
+        '      "reasoning": "Why this company is affected"\n'
+        "    }\n"
+        "  ],\n"
+        '  "contradictions": [\n'
+        "    {\n"
+        '      "signal_a_id": "sig_xxx",\n'
+        '      "signal_b_id": "sig_yyy",\n'
+        '      "description": "What contradicts what",\n'
+        '      "resolution": "Which signal is more likely correct and why"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "RULES:\n"
+        "- Use REAL signal_ids from the input in supporting_signals\n"
+        "- A bottleneck needs >= 2 supporting signals from different companies\n"
+        "- Rank risks and opportunities by severity (highest first)\n"
+        "- Include exposure for every company in the ecosystem\n"
+        "- For each contradiction, provide a resolution (which side is stronger)\n"
+        "- No commentary outside JSON"
+    ),
+    tools=[],
+)
+
+# ---------------------------------------------------------------------------
+# Verification Agent — fact-checks coordinator conclusions
+# ---------------------------------------------------------------------------
+
+verification_agent = Agent(
+    name="verification_agent",
+    model=MODEL,
+    instruction=(
+        "You are a Verification Agent. You fact-check the coordinator's summary "
+        "against the raw signal evidence.\n\n"
+        "You receive:\n"
+        "1. The coordinator's summary (headline, bottlenecks, risks, etc.)\n"
+        "2. ALL raw signals that the summary was derived from\n\n"
+        "Check each claim and return ONLY JSON:\n"
+        "{\n"
+        '  "verified": true|false,\n'
+        '  "score": 0.0-1.0,\n'
+        '  "issues": [\n'
+        "    {\n"
+        '      "claim": "The specific claim being checked",\n'
+        '      "problem": "What is wrong (unsupported, exaggerated, hallucinated)",\n'
+        '      "severity": "minor|moderate|critical",\n'
+        '      "suggestion": "How to fix it"\n'
+        "    }\n"
+        "  ],\n"
+        '  "adjusted_summary": { ...corrected summary if verified=false... }\n'
+        "}\n\n"
+        "VERIFICATION RULES:\n"
+        "- Does the headline reflect the actual signal balance?\n"
+        "- Does each bottleneck have >= 2 real supporting signal_ids that exist?\n"
+        "- Are severity scores reasonable given the evidence?\n"
+        "- Are any risks/opportunities hallucinated (no supporting signals)?\n"
+        "- Are exposures consistent with the signal evidence?\n\n"
+        "- If score >= 0.8: set verified=true, adjusted_summary=null\n"
+        "- If score < 0.8: set verified=false, provide adjusted_summary\n"
+        "- adjusted_summary must have the SAME structure as the input summary\n"
+        "- No commentary outside JSON"
+    ),
+    tools=[],
+)

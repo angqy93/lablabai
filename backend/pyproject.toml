@@ -1,0 +1,15 @@
+[project]
+name = "backend"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12, <3.14"
+dependencies = [
+    "fastapi[standard]>=0.136.3",
+    "google-adk[extensions]>=2.1.0",
+    "httpx>=0.28.1",
+    "playwright>=1.52.0",
+    "pydantic>=2.12.5,<2.13",
+    "pydantic-settings>=2.14.1",
+    "uvicorn>=0.48.0",
+]
