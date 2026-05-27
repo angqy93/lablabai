@@ -390,6 +390,41 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P0_3_source_stratification:
+    shipped_on: 2026-05-28
+    summary: |
+      Source classification (news/analyst/filing/social/jobs/other) at parse
+      time. /api/news stratifies via class filter (default = news+analyst+
+      filing). New /api/sentiment/{company} returns 30-day volume sparkline
+      + bullish/bearish/neutral tone breakdown + top viral discussions.
+      Summary cards now exclude lens_id=social from inputs — facts only.
+      NewsTable rebuilt with tabs.
+    backend_changes:
+      - services/news_ranker.py: _classify_source() deterministic domain map,
+        FACT_CLASSES/SOCIAL_CLASSES constants. rank_news takes class_filter +
+        suppress_low_value (drops subreddit landing pages whose title is
+        just "r/foo"). Class boost in score (filings 1.20, news 1.15,
+        analyst 1.10). Social items lose direction unless overlap >= 2.
+      - services/news_ranker.py: aggregate_sentiment() computes 30-day
+        volume buckets + tone counts + top-8 viral threads from social class.
+      - api/dashboard.py: /api/news adds ?classes= csv filter; defaults to
+        FACT_CLASSES. /api/summary now filters extracted_signals to exclude
+        lens_id=='social'. New /api/sentiment/{company} endpoint.
+    frontend_changes:
+      - lib/types.ts: SourceClass union, NewsItem.source_class,
+        SentimentResponse + viral/tone/volume types.
+      - lib/api.ts: news() accepts opts.classes; new sentiment().
+      - components/NewsTable.tsx: rebuilt with 4 tabs — News & Analyst /
+        Sentiment / Filings / Workforce. Fetches per tab. Direction filter
+        hidden when on Sentiment tab.
+      - new components/SentimentPulse.tsx: 30-day volume sparkline
+        (1px-per-day bars), tone breakdown bar + 3 cards, viral threads
+        list with external-link icons.
+    validation: |
+      03b_nvidia_news_tab.png shows the new tabbed header with News & Analyst
+      tab active. 04b_amd_sentiment_tab.png on AMD shows the Sentiment Pulse:
+      30 days · 19 posts, tone counts, top discussions from r/AMD etc.
+
   P0_2_master_brief:
     shipped_on: 2026-05-28
     summary: |

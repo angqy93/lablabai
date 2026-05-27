@@ -110,6 +110,51 @@ async function main() {
       console.log("  WARN: AMD not in sidebar");
     }
 
+    // Capture the new tabbed news / sentiment views.
+    console.log("→ News tabs");
+    // Sentiment tab — scope to NewsTable header tabs to avoid matching
+    // the SENTIMENT lens tag in supporting signals.
+    const sentimentTab = page
+      .locator('button')
+      .filter({ hasText: /^Sentiment$/ })
+      .first();
+    if (await sentimentTab.count()) {
+      await sentimentTab.scrollIntoViewIfNeeded();
+      await sentimentTab.click();
+      await page
+        .waitForFunction(
+          () =>
+            /Tone breakdown|No sentiment data|No viral threads/i.test(
+              document.body.innerText || ""
+            ),
+          { timeout: 20000 }
+        )
+        .catch(() => console.log("  WARN: Sentiment tab content didn't load"));
+      await page.waitForTimeout(800);
+      await shot(page, "04b_amd_sentiment_tab");
+    }
+    // Back to primary NVIDIA dashboard for news tab screenshot.
+    await page.goto(`${BASE}/dashboard?company=NVIDIA`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page.waitForSelector('h1:has-text("NVIDIA Intelligence Hub")', {
+      timeout: 20000,
+    });
+    // Wait for news fetch in the tab to land.
+    await page
+      .waitForFunction(
+        () => {
+          const text = document.body.innerText || "";
+          return /No news items|Investing\.com|Reuters|Bloomberg|MSN|MarketWatch|CNBC|Analytics Insight|Seeking Alpha|Yahoo/i.test(
+            text
+          );
+        },
+        { timeout: 20000 }
+      )
+      .catch(() => console.log("  WARN: News tab content didn't load"));
+    await page.waitForTimeout(800);
+    await shot(page, "03b_nvidia_news_tab");
+
     console.log("→ Empty state for an uncached company");
     await page.goto(`${BASE}/dashboard?company=Apple`, {
       waitUntil: "domcontentloaded",

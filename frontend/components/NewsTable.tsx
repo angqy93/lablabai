@@ -1,31 +1,114 @@
 "use client";
 
-import { useState } from "react";
-import { FileDown, SlidersHorizontal } from "lucide-react";
-import type { Direction, NewsItem } from "@/lib/types";
+import { useEffect, useMemo, useState } from "react";
+import {
+  FileDown,
+  SlidersHorizontal,
+  Newspaper,
+  MessagesSquare,
+  FileText,
+  Briefcase,
+} from "lucide-react";
+import { api } from "@/lib/api";
+import type {
+  Direction,
+  NewsItem,
+  NewsResponse,
+  SentimentResponse,
+  SourceClass,
+} from "@/lib/types";
 import { DirectionChip } from "./DirectionChip";
+import { SentimentPulse } from "./SentimentPulse";
+
+type Tab = "news" | "sentiment" | "filings" | "workforce";
+
+const TAB_DEFS: Array<{
+  key: Tab;
+  label: string;
+  icon: React.ReactNode;
+  classes?: SourceClass[];
+}> = [
+  { key: "news", label: "News & Analyst", icon: <Newspaper size={14} />, classes: ["news", "analyst"] },
+  { key: "sentiment", label: "Sentiment", icon: <MessagesSquare size={14} /> },
+  { key: "filings", label: "Filings", icon: <FileText size={14} />, classes: ["filing"] },
+  { key: "workforce", label: "Workforce", icon: <Briefcase size={14} />, classes: ["jobs"] },
+];
 
 interface Props {
   companyName: string;
   ticker: string | null;
-  items: NewsItem[];
 }
 
-export function NewsTable({ companyName, ticker, items }: Props) {
+export function NewsTable({ companyName, ticker }: Props) {
+  const [tab, setTab] = useState<Tab>("news");
+  const [data, setData] = useState<NewsResponse | null>(null);
+  const [sentiment, setSentiment] = useState<SentimentResponse | null>(null);
+  const [loading, setLoading] = useState(false);
   const [directionFilter, setDirectionFilter] = useState<Direction | "all">("all");
-  const filtered =
-    directionFilter === "all"
-      ? items
-      : items.filter((i) => i.direction === directionFilter);
+
+  useEffect(() => {
+    setDirectionFilter("all");
+  }, [tab, companyName]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+
+    async function load() {
+      try {
+        if (tab === "sentiment") {
+          const r = await api.sentiment(companyName);
+          if (!cancelled) {
+            setSentiment(r);
+            setData(null);
+          }
+        } else {
+          const def = TAB_DEFS.find((t) => t.key === tab)!;
+          const r = await api.news(companyName, { limit: 15, classes: def.classes });
+          if (!cancelled) {
+            setData(r);
+            setSentiment(null);
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          setData(null);
+          setSentiment(null);
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, companyName]);
+
+  const items = data?.items ?? [];
+  const filtered = useMemo(
+    () =>
+      directionFilter === "all"
+        ? items
+        : items.filter((i) => i.direction === directionFilter),
+    [items, directionFilter]
+  );
 
   return (
     <div className="card p-6">
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-base font-semibold flex items-center gap-2">
-          <span className="inline-block w-1.5 h-4 rounded-sm" style={{ background: "var(--color-primary)" }} />
-          Top {items.length} News: {companyName}
+          <span
+            className="inline-block w-1.5 h-4 rounded-sm"
+            style={{ background: "var(--color-primary)" }}
+          />
+          Intelligence: {companyName}
           {ticker ? (
-            <span className="font-normal" style={{ color: "var(--color-ink-muted)" }}>
+            <span
+              className="font-normal"
+              style={{ color: "var(--color-ink-muted)" }}
+            >
               ({ticker})
             </span>
           ) : null}
@@ -38,19 +121,61 @@ export function NewsTable({ companyName, ticker, items }: Props) {
           >
             <FileDown size={14} /> Export PDF
           </button>
-          <div className="relative">
-            <FilterMenu
-              value={directionFilter}
-              onChange={(v) => setDirectionFilter(v)}
-            />
-          </div>
+          {tab !== "sentiment" && (
+            <div className="relative">
+              <FilterMenu value={directionFilter} onChange={setDirectionFilter} />
+            </div>
+          )}
         </div>
       </div>
 
-      {filtered.length === 0 ? (
+      <div
+        className="flex items-center gap-1 mb-5 -mx-1 border-b"
+        style={{ borderColor: "var(--color-border-soft)" }}
+      >
+        {TAB_DEFS.map((t) => (
+          <button
+            key={t.key}
+            onClick={() => setTab(t.key)}
+            className="px-3 py-2 text-sm flex items-center gap-2 -mb-px transition"
+            style={{
+              color:
+                tab === t.key
+                  ? "var(--color-primary)"
+                  : "var(--color-ink-muted)",
+              borderBottom:
+                tab === t.key
+                  ? "2px solid var(--color-primary)"
+                  : "2px solid transparent",
+              fontWeight: tab === t.key ? 600 : 500,
+            }}
+          >
+            {t.icon}
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {loading ? (
         <div className="py-10 text-center text-sm" style={{ color: "var(--color-ink-muted)" }}>
-          No news items match the current filter.
+          Loading {tab}…
         </div>
+      ) : tab === "sentiment" ? (
+        sentiment ? (
+          <SentimentPulse data={sentiment} />
+        ) : (
+          <EmptyHint text="No sentiment data available." />
+        )
+      ) : filtered.length === 0 ? (
+        <EmptyHint
+          text={
+            tab === "filings"
+              ? "No filings surfaced for this company yet."
+              : tab === "workforce"
+              ? "No hiring or workforce items surfaced yet."
+              : "No news items match the current filter."
+          }
+        />
       ) : (
         <ul className="flex flex-col">
           {filtered.map((it, idx) => (
@@ -62,7 +187,10 @@ export function NewsTable({ companyName, ticker, items }: Props) {
               }}
             >
               <div className="col-span-2">
-                <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--color-ink)" }}>
+                <div
+                  className="text-xs font-semibold uppercase tracking-wider truncate"
+                  style={{ color: "var(--color-ink)" }}
+                >
                   {it.source}
                 </div>
                 <div className="text-xs" style={{ color: "var(--color-ink-muted)" }}>
@@ -101,6 +229,14 @@ export function NewsTable({ companyName, ticker, items }: Props) {
   );
 }
 
+function EmptyHint({ text }: { text: string }) {
+  return (
+    <div className="py-10 text-center text-sm" style={{ color: "var(--color-ink-muted)" }}>
+      {text}
+    </div>
+  );
+}
+
 interface FilterProps {
   value: Direction | "all";
   onChange: (v: Direction | "all") => void;
@@ -134,7 +270,9 @@ function FilterMenu({ value, onChange }: FilterProps) {
                 onChange(o.value);
                 setOpen(false);
               }}
-              className={`text-left text-sm px-3 py-2 rounded-lg ${value === o.value ? "nav-item-active" : ""}`}
+              className={`text-left text-sm px-3 py-2 rounded-lg ${
+                value === o.value ? "nav-item-active" : ""
+              }`}
               style={{ color: "var(--color-ink)" }}
             >
               {o.label}

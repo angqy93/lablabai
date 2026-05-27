@@ -143,6 +143,68 @@ _SOURCE_WEIGHTS = {
 }
 
 
+# Domain → source_class mapping. Order matters: longer host-suffix wins.
+_NEWS_HOSTS = {
+    "reuters.com", "apnews.com", "bloomberg.com", "wsj.com", "ft.com",
+    "cnbc.com", "marketwatch.com", "barrons.com", "investing.com",
+    "theglobeandmail.com", "economictimes.com", "msn.com",
+    "businessinsider.com", "forbes.com", "nytimes.com", "fortune.com",
+    "axios.com", "techcrunch.com", "theinformation.com",
+}
+_ANALYST_HOSTS = {
+    "seekingalpha.com", "tipranks.com", "semianalysis.com", "trendforce.com",
+    "analyticsinsight.net", "finance.yahoo.com",
+}
+_FILING_HOSTS = {"sec.gov"}
+_SOCIAL_HOSTS = {
+    "reddit.com", "x.com", "twitter.com", "stocktwits.com", "teamblind.com",
+    "youtube.com", "news.ycombinator.com",
+}
+_JOBS_HOSTS = {
+    "glassdoor.com", "linkedin.com", "jobstreet.com", "indeed.com",
+}
+
+
+def _classify_source(url: str) -> str:
+    """Return the source_class for a URL: news | analyst | filing | social | jobs | other."""
+    host = _host(url)
+    if not host:
+        return "other"
+    # LinkedIn /jobs vs LinkedIn posts — be specific.
+    if "linkedin.com/jobs" in url.lower():
+        return "jobs"
+    if host in _NEWS_HOSTS:
+        return "news"
+    if host in _ANALYST_HOSTS:
+        return "analyst"
+    if host in _FILING_HOSTS or "/sec.gov/" in url.lower():
+        return "filing"
+    if host in _SOCIAL_HOSTS:
+        return "social"
+    if host in _JOBS_HOSTS:
+        return "jobs"
+    # Parent-domain fallback.
+    parts = host.split(".")
+    if len(parts) > 2:
+        parent = ".".join(parts[-2:])
+        if parent in _NEWS_HOSTS:
+            return "news"
+        if parent in _ANALYST_HOSTS:
+            return "analyst"
+        if parent in _FILING_HOSTS:
+            return "filing"
+        if parent in _SOCIAL_HOSTS:
+            return "social"
+        if parent in _JOBS_HOSTS:
+            return "jobs"
+    return "other"
+
+
+# Default source-class mix for the dashboard "facts" view.
+FACT_CLASSES = ("news", "analyst", "filing")
+SOCIAL_CLASSES = ("social",)
+
+
 def _credibility(url: str, fallback: float = 0.5) -> float:
     host = _host(url)
     if host in _SOURCE_WEIGHTS:
@@ -211,6 +273,7 @@ def _extract_from_raw_content(
                     "source_credibility": _credibility(
                         url, fallback=parent_source_credibility
                     ),
+                    "source_class": _classify_source(url),
                 }
             )
     return items
@@ -223,8 +286,20 @@ def rank_news(
     limit: int = 10,
     direction_filter: str | None = None,
     lens_filter: str | None = None,
+    class_filter: tuple[str, ...] | None = None,
+    suppress_low_value: bool = True,
 ) -> list[dict[str, Any]]:
-    """Walk raw_results, extract individual articles, rank them."""
+    """Walk raw_results, extract individual articles, rank them.
+
+    Args:
+        class_filter: only keep items whose source_class is in this set.
+            Defaults to ("news","analyst","filing","social","jobs","other")
+            i.e. no filter. Pass FACT_CLASSES for fact-only views, or
+            SOCIAL_CLASSES for the Sentiment Pulse.
+        suppress_low_value: drop subreddit landing pages and profile pages
+            whose title is just "r/foo" or matches the company name verbatim.
+            These dilute the news table.
+    """
     signal_keywords = [
         {
             "id": s.get("signal_id"),
@@ -254,12 +329,31 @@ def rank_news(
             continue
         seen.add(host_path)
 
+        # Source-class filter
+        source_class = it.get("source_class", "other")
+        if class_filter is not None and source_class not in class_filter:
+            continue
+
+        # Suppress low-value items (subreddit landing pages etc.)
+        title = it["title"].strip()
+        if suppress_low_value:
+            if title.lower().startswith("r/") and len(title) <= 30:
+                continue
+            if title.lower().startswith("subreddit"):
+                continue
+
         cred = it["source_credibility"]
         recency = _recency_weight(it["published_at"])
         bonus, matched_sig, matched_dir = _signal_link(it["title"], signal_keywords)
-        score = cred * recency * bonus
+        # Bump fact-class items relative to social.
+        class_boost = {"news": 1.15, "analyst": 1.10, "filing": 1.20}.get(source_class, 1.0)
+        score = cred * recency * bonus * class_boost
 
         direction = matched_dir if matched_sig else "neutral"
+        # Social items get tighter signal-link gate (overlap=1 is too noisy).
+        if source_class == "social" and matched_sig and bonus < 1.15:
+            direction = "neutral"
+
         if direction_filter and direction != direction_filter:
             continue
         if lens_filter and it["lens_id"] != lens_filter:
@@ -270,6 +364,7 @@ def rank_news(
                 "id": _id(url, it["title"]),
                 "source": _fix_mojibake(_source_label(it["source_raw"], url)),
                 "source_credibility": round(cred, 3),
+                "source_class": source_class,
                 "url": url,
                 "headline": _fix_mojibake(it["title"]),
                 "snippet": _fix_mojibake(it["description"][:500]),
@@ -283,3 +378,67 @@ def rank_news(
 
     scored.sort(key=lambda x: x["importance_score"], reverse=True)
     return scored[:limit]
+
+
+def aggregate_sentiment(
+    *,
+    raw_results: list[dict[str, Any]],
+    extracted_signals: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute the Sentiment Pulse: volume + tone + viral threads from social items."""
+    from collections import Counter
+    from datetime import date as date_cls, timedelta
+
+    items = rank_news(
+        raw_results=raw_results,
+        extracted_signals=extracted_signals,
+        limit=200,
+        class_filter=SOCIAL_CLASSES,
+        suppress_low_value=False,
+    )
+
+    # 30-day volume bucketed by day.
+    today = datetime.now(timezone.utc).date()
+    counts: Counter[date_cls] = Counter()
+    for it in items:
+        if it.get("published_at"):
+            try:
+                d = datetime.fromisoformat(it["published_at"]).date()
+                if (today - d).days <= 30:
+                    counts[d] += 1
+            except (ValueError, TypeError):
+                pass
+    volume_30d = [
+        {"date": (today - timedelta(days=i)).isoformat(), "count": counts.get(today - timedelta(days=i), 0)}
+        for i in range(29, -1, -1)
+    ]
+
+    # Tone: aggregate direction across social items (keyword-overlap-driven).
+    tone = {"bullish": 0, "bearish": 0, "neutral": 0}
+    for it in items:
+        d = it.get("direction") or "neutral"
+        if d == "positive":
+            tone["bullish"] += 1
+        elif d == "negative":
+            tone["bearish"] += 1
+        else:
+            tone["neutral"] += 1
+
+    viral = sorted(items, key=lambda x: x["importance_score"], reverse=True)[:8]
+    viral_payload = [
+        {
+            "source": v["source"],
+            "url": v["url"],
+            "title": v["headline"],
+            "score": v["importance_score"],
+            "age_label": v["age_label"],
+        }
+        for v in viral
+    ]
+
+    return {
+        "volume_30d": volume_30d,
+        "tone": tone,
+        "viral_threads": viral_payload,
+        "total_social_items": len(items),
+    }

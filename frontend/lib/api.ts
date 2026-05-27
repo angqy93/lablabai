@@ -4,6 +4,8 @@ import type {
   EcosystemResponse,
   NewsResponse,
   ReadacrossResponse,
+  SentimentResponse,
+  SourceClass,
   SummaryResponse,
 } from "./types";
 
@@ -24,10 +26,21 @@ export const api = {
     getJSON<EcosystemResponse>(`/api/ecosystem/${encodeURIComponent(company)}`),
   summary: (company: string) =>
     getJSON<SummaryResponse>(`/api/summary/${encodeURIComponent(company)}`),
-  news: (company: string, limit = 10) =>
-    getJSON<NewsResponse>(
-      `/api/news/${encodeURIComponent(company)}?limit=${limit}`
-    ),
+  news: (
+    company: string,
+    opts: { limit?: number; classes?: SourceClass[] } = {}
+  ) => {
+    const params = new URLSearchParams();
+    params.set("limit", String(opts.limit ?? 10));
+    if (opts.classes && opts.classes.length > 0) {
+      params.set("classes", opts.classes.join(","));
+    }
+    return getJSON<NewsResponse>(
+      `/api/news/${encodeURIComponent(company)}?${params.toString()}`
+    );
+  },
+  sentiment: (company: string) =>
+    getJSON<SentimentResponse>(`/api/sentiment/${encodeURIComponent(company)}`),
   readacross: (primary: string, peer: string) =>
     getJSON<ReadacrossResponse>(
       `/api/readacross/${encodeURIComponent(primary)}/${encodeURIComponent(peer)}`

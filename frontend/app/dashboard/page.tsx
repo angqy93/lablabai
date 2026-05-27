@@ -295,7 +295,6 @@ function DashboardContent() {
               <NewsTable
                 companyName={activeName}
                 ticker={news.ticker}
-                items={news.items}
               />
             </div>
           </>
