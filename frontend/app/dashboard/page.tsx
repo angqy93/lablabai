@@ -21,6 +21,7 @@ import type {
   Quote,
   ReadacrossResponse,
   RelationType,
+  SignalFirstSeenItem,
   SummaryResponse,
 } from "@/lib/types";
 import { Sidebar, SIDEBAR_ICONS } from "@/components/Sidebar";
@@ -32,6 +33,7 @@ import { PriceChip } from "@/components/PriceChip";
 import { DiffBanner } from "@/components/DiffBanner";
 import { CatalystStrip } from "@/components/CatalystStrip";
 import { EcosystemMap } from "@/components/EcosystemMap";
+import { StockChart } from "@/components/StockChart";
 import { EmptyState } from "@/components/EmptyState";
 
 function DashboardContent() {
@@ -49,6 +51,7 @@ function DashboardContent() {
   const [diff, setDiff] = useState<DiffResponse | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [catalysts, setCatalysts] = useState<CatalystsResponse | null>(null);
+  const [signalMarkers, setSignalMarkers] = useState<SignalFirstSeenItem[]>([]);
   const [loadingActive, setLoadingActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -130,6 +133,22 @@ function DashboardContent() {
       cancelled = true;
     };
   }, [primaryName]);
+
+  // F12: load signal first-seen markers for the active company's stock chart.
+  useEffect(() => {
+    if (!activeName) {
+      setSignalMarkers([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .signalFirstSeen(activeName)
+      .then((items) => !cancelled && setSignalMarkers(items))
+      .catch(() => !cancelled && setSignalMarkers([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [activeName]);
 
   // Load the catalyst calendar for whichever company is in focus.
   useEffect(() => {
@@ -361,6 +380,26 @@ function DashboardContent() {
                 initiallyExpanded={!isPeerView}
               />
             ) : null}
+            {(() => {
+              const peer =
+                activeName === ecosystem.primary.name
+                  ? ecosystem.primary
+                  : [
+                      ...ecosystem.competitors,
+                      ...ecosystem.customers,
+                      ...ecosystem.suppliers,
+                      ...ecosystem.adjacent,
+                    ].find((c) => c.name === activeName);
+              const tk = peer?.ticker;
+              if (!tk) return null;
+              return (
+                <StockChart
+                  ticker={tk}
+                  quote={quotes[tk]}
+                  markers={signalMarkers}
+                />
+              );
+            })()}
             {catalysts && catalysts.count > 0 ? (
               <CatalystStrip data={catalysts} />
             ) : null}

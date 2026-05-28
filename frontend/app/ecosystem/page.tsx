@@ -132,7 +132,11 @@ function EcosystemContent() {
   }
 
   if (loading) {
-    return <CenteredMessage text="Loading ecosystem…" />;
+    return (
+      <CenteredMessage
+        text={`Discovering ${primaryName}'s ecosystem — this can take up to 15 seconds, one time only.`}
+      />
+    );
   }
   if (error) {
     return (
@@ -154,6 +158,20 @@ function EcosystemContent() {
           <ArrowLeft size={14} /> Back
         </button>
       </header>
+
+      {data.discovered_now ? (
+        <div
+          className="mb-6 px-4 py-2 rounded-lg text-sm flex items-center gap-2"
+          style={{
+            background: "var(--color-primary-soft)",
+            color: "var(--color-primary)",
+            border: "1px solid var(--color-border-soft)",
+          }}
+        >
+          We just discovered {data.primary.name}'s ecosystem using AI. Edit the
+          selection below before continuing.
+        </div>
+      ) : null}
 
       <section className="mb-8">
         <div className="text-xs uppercase tracking-wider mb-1" style={{ color: "var(--color-ink-muted)" }}>

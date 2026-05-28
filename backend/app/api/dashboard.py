@@ -7,7 +7,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.engine import get_session
-from app.db.models import CompanyScan, NewsItem
+from app.db.models import CompanyScan, NewsItem, SignalHistory
 from app.db.repositories import (
     find_company_by_name_or_alias,
     get_latest_company_scan,
@@ -220,6 +220,36 @@ async def get_news_counts(
             counts[cls] = int(n or 0)
     counts["total"] = sum(counts.values())
     return counts
+
+
+@router.get("/signal_first_seen/{ticker}")
+async def get_signal_first_seen(
+    ticker: str, session: AsyncSession = Depends(get_session)
+):
+    """F12: list signal first-seen events for chart markers."""
+    primary = await find_company_by_name_or_alias(session, ticker)
+    if primary is None:
+        raise HTTPException(status_code=404, detail=f"Company not found: {ticker}")
+    stmt = (
+        select(
+            SignalHistory.signal_id,
+            SignalHistory.first_seen_at,
+            SignalHistory.direction,
+            SignalHistory.headline,
+        )
+        .where(SignalHistory.company_id == primary.id)
+        .order_by(SignalHistory.first_seen_at.asc())
+    )
+    rows = (await session.execute(stmt)).all()
+    return [
+        {
+            "signal_id": r[0],
+            "first_seen_at": r[1].isoformat() if r[1] else None,
+            "direction": r[2] or "neutral",
+            "headline": r[3] or "",
+        }
+        for r in rows
+    ]
 
 
 @router.get("/sentiment/{company}")
