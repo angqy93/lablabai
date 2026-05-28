@@ -391,6 +391,46 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P2_3_calibration:
+    shipped_on: 2026-05-28
+    summary: |
+      Every signal logged at first-emission with the company's t0 price.
+      Forward-return columns (price_30d/return_30d, _90d) remain NULL until
+      30/90 days post first_seen — the cron will fill them later.
+      GET /api/calibration/{signal_id} computes similar-past-signals stats:
+      type-universe count, keyword-tight count, matured count, hit rate,
+      avg returns. CalibrationChip surfaces them on each supporting signal
+      in the Read-across panel.
+    backend_changes:
+      - new SQLModel SignalHistory (signal_id, company_id, scan_id,
+        lens_id, signal_type, direction, confidence, headline,
+        headline_keywords, first_seen_at, price_t0, price_30d, price_90d,
+        return_30d, return_90d). Alembic migration b5130edc8d25.
+      - new backend/scripts/backfill_signal_history.py — for every
+        signal in company_scans.extracted_signals, inserts a SignalHistory
+        row with price_t0 from yfinance (batched). Idempotent on
+        (signal_id, company_id). Ran once: 130 rows.
+      - new app/api/calibration.py — GET /api/calibration/{signal_id}.
+        Matches by (signal_type, direction) for the "similar" universe,
+        then keyword overlap for the "tight" subset. Reports
+        matured/avg_return/hit_rate over the matured subset.
+    frontend_changes:
+      - lib/types: CalibrationExample, CalibrationResponse.
+      - lib/api: calibration().
+      - new components/CalibrationChip.tsx — shows "Hist +X% / 30d"
+        when matured signals exist, "N similar · awaiting maturation"
+        when type-universe has rows but none matured, or "No history
+        yet" as the cold-start.
+      - components/ReadacrossPanel.tsx: each supporting signal gets a
+        CalibrationChip under its headline.
+    notes: |
+      Current state: 130 SignalHistory rows, all return_30d/_90d NULL
+      (signals emitted today). Calibration chip will read "N similar ·
+      awaiting maturation" until the 30-day forward-fill cron runs.
+      The fill_signal_returns.py cron mentioned in the SPEC plan is not
+      implemented; once 30 days elapse and we add it, returns populate
+      automatically.
+
   P2_2_ticker_directory:
     shipped_on: 2026-05-28
     summary: |

@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.admin import router as admin_router
 from app.api.brief import router as brief_router
+from app.api.calibration import router as calibration_router
 from app.api.companies import router as companies_router
 from app.api.dashboard import router as dashboard_router
 from app.api.diff import router as diff_router
@@ -64,6 +65,7 @@ app.include_router(scans_router)
 app.include_router(diff_router)
 app.include_router(admin_router)
 app.include_router(directory_router)
+app.include_router(calibration_router)
 
 
 @app.get("/health")

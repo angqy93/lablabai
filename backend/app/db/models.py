@@ -212,6 +212,40 @@ class NewsItem(SQLModel, table=True):
     )
 
 
+class SignalHistory(SQLModel, table=True):
+    """Append-only log of every signal we've ever emitted, plus the forward
+    price reaction of the company. Powers the Calibration widget (P2.3)."""
+
+    __tablename__ = "signal_history"
+
+    id: int | None = Field(default=None, primary_key=True)
+    signal_id: str = Field(index=True)
+    company_id: int = Field(
+        sa_column=Column(Integer, ForeignKey("companies.id"), nullable=False, index=True)
+    )
+    scan_id: int | None = Field(
+        default=None,
+        sa_column=Column(Integer, ForeignKey("scans.id", ondelete="SET NULL"), nullable=True, index=True),
+    )
+    lens_id: str | None = None
+    signal_type: str | None = Field(default=None, index=True)
+    direction: str | None = Field(default=None, index=True)
+    confidence: float | None = None
+    headline: str | None = None
+    headline_keywords: list[str] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
+    )
+    first_seen_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow, index=True),
+    )
+    price_t0: float | None = None
+    price_30d: float | None = None
+    price_90d: float | None = None
+    return_30d: float | None = None
+    return_90d: float | None = None
+
+
 class Directory(SQLModel, table=True):
     """Universal US ticker directory mirrored from SEC EDGAR.
 
