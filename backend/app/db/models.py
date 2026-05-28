@@ -102,6 +102,19 @@ class Scan(SQLModel, table=True):
     corroborations: list[Any] = Field(
         default_factory=list, sa_column=Column(JSONB, nullable=False, server_default="[]")
     )
+    # G4: per-company {news_summary, opportunity, risk} cards keyed by name.
+    narratives: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSONB, nullable=True)
+    )
+    # G4: 2-hop discovery output from propagation_agent (discover mode).
+    derived_plays: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSONB, nullable=True)
+    )
+    # G6: per-peer {exposure_type, hops, severity, confidence, blurb,
+    # supporting_signals} keyed by ticker. Populated by propagation peers mode.
+    peer_exposures: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSONB, nullable=True)
+    )
 
 
 class CompanyScan(SQLModel, table=True):
