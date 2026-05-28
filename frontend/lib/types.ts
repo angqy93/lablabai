@@ -88,6 +88,26 @@ export interface CalibrationExample {
   headline: string | null;
 }
 
+export interface DerivedPlay {
+  id: number;
+  target_ticker: string;
+  target_name: string;
+  exposure_type: "beneficiary" | "at_risk";
+  hops: number;
+  severity: number | null;
+  confidence: number | null;
+  reasoning: string | null;
+  source_signal_id: string | null;
+  target_company_id: number | null;
+}
+
+export interface DerivedResponse {
+  primary: { name: string; ticker: string | null };
+  scan_id: number | null;
+  derived: DerivedPlay[];
+  has_data: boolean;
+}
+
 export type CatalystKind =
   | "earnings"
   | "regulator"

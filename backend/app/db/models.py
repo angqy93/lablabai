@@ -212,6 +212,33 @@ class NewsItem(SQLModel, table=True):
     )
 
 
+class DerivedExposure(SQLModel, table=True):
+    """Second-order plays — tickers the primary's signals propagate to."""
+
+    __tablename__ = "derived_exposures"
+
+    id: int | None = Field(default=None, primary_key=True)
+    scan_id: int = Field(
+        sa_column=Column(Integer, ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True)
+    )
+    source_signal_id: str | None = Field(default=None, index=True)
+    target_company_id: int | None = Field(
+        default=None,
+        sa_column=Column(Integer, ForeignKey("companies.id"), nullable=True, index=True),
+    )
+    target_ticker: str = Field(index=True)
+    target_name: str
+    exposure_type: str  # beneficiary | at_risk
+    hops: int = Field(default=2)
+    severity: float | None = None
+    reasoning: str | None = None
+    confidence: float | None = None
+    created_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
+
+
 class Catalyst(SQLModel, table=True):
     """Upcoming catalysts that subscribers should be aware of: earnings,
     product launches, regulator decisions, investor days, scheduled filings."""
