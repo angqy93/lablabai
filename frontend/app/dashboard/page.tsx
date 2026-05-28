@@ -60,6 +60,10 @@ function DashboardContent() {
   // lazy effects below SKIP (snapshotLoaded gates them).
   const [snapshotLoaded, setSnapshotLoaded] = useState(false);
   const [snapshotDate, setSnapshotDate] = useState<string | null>(null);
+  // True once the snapshot fetch has settled (either loaded or fell back).
+  // Legacy lazy effects only fire after this so we don't double-load the
+  // dashboard on every navigation.
+  const [snapshotResolved, setSnapshotResolved] = useState(false);
 
   const isPeerView = !!primaryName && activeName !== primaryName;
 
@@ -70,6 +74,7 @@ function DashboardContent() {
     if (!primaryName) return;
     let cancelled = false;
     setSnapshotLoaded(false);
+    setSnapshotResolved(false);
     setSnapshotDate(null);
     api
       .dashboard(primaryName, dateParam ? { date: dateParam } : {})
@@ -77,6 +82,7 @@ function DashboardContent() {
         if (cancelled) return;
         if (!res.snapshot || res.fallback) {
           // Legacy path will load below.
+          setSnapshotResolved(true);
           return;
         }
         // Hydrate every dashboard piece from the snapshot envelope.
@@ -132,10 +138,15 @@ function DashboardContent() {
             count: res.catalysts.length,
           } as CatalystsResponse);
         }
+        // Snapshot owns the primary view's data — make sure the legacy
+        // skeleton gate releases too.
+        setLoadingActive(false);
         setSnapshotLoaded(true);
+        setSnapshotResolved(true);
       })
       .catch(() => {
         // Snapshot endpoint not available — legacy path runs.
+        setSnapshotResolved(true);
       });
     return () => {
       cancelled = true;
@@ -149,6 +160,7 @@ function DashboardContent() {
       return;
     }
     setLastActiveCompany(primaryName);
+    if (!snapshotResolved) return;
     if (snapshotLoaded) return;
     let cancelled = false;
     api
@@ -171,11 +183,12 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [primaryName, router, snapshotLoaded]);
+  }, [primaryName, router, snapshotLoaded, snapshotResolved]);
 
   // Load batched quotes for every sidebar ticker once the ecosystem lands.
   useEffect(() => {
     if (!ecosystem) return;
+    if (!snapshotResolved) return;
     if (snapshotLoaded) return;
     const tickers = [
       ecosystem.primary.ticker,
@@ -193,11 +206,12 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [ecosystem, snapshotLoaded]);
+  }, [ecosystem, snapshotLoaded, snapshotResolved]);
 
   // Load the ecosystem-wide Master Brief once per primary.
   useEffect(() => {
     if (!primaryName) return;
+    if (!snapshotResolved) return;
     if (snapshotLoaded) return;
     let cancelled = false;
     api
@@ -207,7 +221,7 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [primaryName, snapshotLoaded]);
+  }, [primaryName, snapshotLoaded, snapshotResolved]);
 
   // Load the diff (latest vs penultimate scan) for the primary.
   useEffect(() => {
@@ -228,6 +242,7 @@ function DashboardContent() {
       setSignalMarkers([]);
       return;
     }
+    if (!snapshotResolved && activeName === primaryName) return;
     // Skip when snapshot already populated markers for the primary view.
     if (snapshotLoaded && activeName === primaryName) return;
     let cancelled = false;
@@ -238,11 +253,12 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName, primaryName, snapshotLoaded]);
+  }, [activeName, primaryName, snapshotLoaded, snapshotResolved]);
 
   // Load the catalyst calendar for whichever company is in focus.
   useEffect(() => {
     if (!activeName) return;
+    if (!snapshotResolved && activeName === primaryName) return;
     if (snapshotLoaded && activeName === primaryName) return;
     let cancelled = false;
     api
@@ -252,7 +268,7 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName, primaryName, snapshotLoaded]);
+  }, [activeName, primaryName, snapshotLoaded, snapshotResolved]);
 
   // Load read-across whenever the user pivots to a peer.
   useEffect(() => {
@@ -273,6 +289,7 @@ function DashboardContent() {
   // Reload summary + news whenever active company changes.
   useEffect(() => {
     if (!activeName) return;
+    if (!snapshotResolved && activeName === primaryName) return;
     // Snapshot populated summary/news for the primary view — skip refetch.
     if (snapshotLoaded && activeName === primaryName) return;
     let cancelled = false;
@@ -315,34 +332,39 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName, primaryName, snapshotLoaded]);
+  }, [activeName, primaryName, snapshotLoaded, snapshotResolved]);
 
-  const filteredGroups = useMemo(() => {
-    if (!ecosystem) return [];
-    const sel = getEcosystemSelection(primaryName);
+  // J7: filtered peer set used by BOTH the Sidebar and the EcosystemMap.
+  // Source of truth:
+  //   1. Server-persisted ecosystem.picker_selection (from latest scan)
+  //   2. Fall back to localStorage (legacy / pre-scan tabs)
+  //   3. Show everything if neither is present (custom company, no scan yet)
+  // Custom-added peers from localStorage still get appended so user-typed
+  // names continue to surface even after a server-side scan.
+  const filteredEcosystem = useMemo(() => {
+    if (!ecosystem) return null;
+    const dbSel = ecosystem.picker_selection;
+    const localSel = getEcosystemSelection(primaryName);
+    const localTotal =
+      localSel.competitors.length +
+      localSel.customers.length +
+      localSel.suppliers.length +
+      localSel.adjacent.length;
+    const useDb = dbSel != null;
     const allowed: Record<RelationType, Set<string>> = {
-      competitor: new Set(sel.competitors),
-      customer: new Set(sel.customers),
-      supplier: new Set(sel.suppliers),
-      adjacent: new Set(sel.adjacent),
+      competitor: new Set(useDb ? dbSel!.competitors : localSel.competitors),
+      customer: new Set(useDb ? dbSel!.customers : localSel.customers),
+      supplier: new Set(useDb ? dbSel!.suppliers : localSel.suppliers),
+      adjacent: new Set(useDb ? dbSel!.adjacent : localSel.adjacent),
     };
-    const filter = (
-      arr: CompanyMeta[],
-      type: RelationType,
-      customs: CompanyMeta[]
-    ): CompanyMeta[] => {
-      const base = sel.competitors.length + sel.customers.length + sel.suppliers.length + sel.adjacent.length > 0
-        ? arr.filter((c) => allowed[type].has(c.name))
-        : arr;
-      return [...base, ...customs];
-    };
+    const applyFilter = useDb || localTotal > 0;
     const customs: Record<RelationType, CompanyMeta[]> = {
       competitor: [],
       customer: [],
       supplier: [],
       adjacent: [],
     };
-    for (const c of sel.custom) {
+    for (const c of localSel.custom) {
       customs[c.relation_type].push({
         name: c.name,
         ticker: c.ticker,
@@ -350,33 +372,48 @@ function DashboardContent() {
         has_data: false,
       });
     }
+    const pick = (arr: CompanyMeta[], type: RelationType): CompanyMeta[] => {
+      const base = applyFilter ? arr.filter((c) => allowed[type].has(c.name)) : arr;
+      return [...base, ...customs[type]];
+    };
+    return {
+      ...ecosystem,
+      competitors: pick(ecosystem.competitors, "competitor"),
+      customers: pick(ecosystem.customers, "customer"),
+      suppliers: pick(ecosystem.suppliers, "supplier"),
+      adjacent: pick(ecosystem.adjacent, "adjacent"),
+    };
+  }, [ecosystem, primaryName]);
+
+  const filteredGroups = useMemo(() => {
+    if (!filteredEcosystem) return [];
     return [
       {
         type: "competitor" as RelationType,
         label: "Competitors",
         icon: SIDEBAR_ICONS.competitor,
-        companies: filter(ecosystem.competitors, "competitor", customs.competitor),
+        companies: filteredEcosystem.competitors,
       },
       {
         type: "customer" as RelationType,
         label: "Customers",
         icon: SIDEBAR_ICONS.customer,
-        companies: filter(ecosystem.customers, "customer", customs.customer),
+        companies: filteredEcosystem.customers,
       },
       {
         type: "supplier" as RelationType,
         label: "Suppliers",
         icon: SIDEBAR_ICONS.supplier,
-        companies: filter(ecosystem.suppliers, "supplier", customs.supplier),
+        companies: filteredEcosystem.suppliers,
       },
       {
         type: "adjacent" as RelationType,
         label: "Adjacent",
         icon: SIDEBAR_ICONS.adjacent,
-        companies: filter(ecosystem.adjacent, "adjacent", customs.adjacent),
+        companies: filteredEcosystem.adjacent,
       },
     ];
-  }, [ecosystem, primaryName]);
+  }, [filteredEcosystem]);
 
   function switchTo(name: string) {
     const q = new URLSearchParams({ company: primaryName });
@@ -516,9 +553,9 @@ function DashboardContent() {
             {catalysts && catalysts.count > 0 ? (
               <CatalystStrip data={catalysts} />
             ) : null}
-            {!isPeerView && ecosystem ? (
+            {!isPeerView && filteredEcosystem ? (
               <PeerImpactMap
-                ecosystem={ecosystem}
+                ecosystem={filteredEcosystem}
                 quotes={quotes}
                 activeCompany={activeName}
                 onSelect={switchTo}

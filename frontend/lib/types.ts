@@ -208,6 +208,14 @@ export interface EcosystemResponse {
   suppliers: CompanyMeta[];
   adjacent: CompanyMeta[];
   discovered_now?: boolean;
+  // J7: server-persisted picker selection from the latest completed scan.
+  // null when the primary has no scan yet (treat as "show all").
+  picker_selection?: {
+    competitors: string[];
+    customers: string[];
+    suppliers: string[];
+    adjacent: string[];
+  } | null;
 }
 
 export type Direction = "positive" | "negative" | "neutral";

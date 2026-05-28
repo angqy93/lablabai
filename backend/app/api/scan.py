@@ -114,6 +114,27 @@ async def trigger_scan(req: ScanRequest):
                     )
                 except Exception:
                     logger.exception("Persist picker ecosystem failed")
+            # J7: snapshot the user's picker selection on the Scan row so the
+            # dashboard sidebar + EcosystemMap can render the exact peer set
+            # the user chose, even across browsers / sessions.
+            if req.additional_companies and scan_row is not None:
+                picker_sel: dict[str, list[str]] = {
+                    "competitors": [],
+                    "customers": [],
+                    "suppliers": [],
+                    "adjacent": [],
+                }
+                for c in req.additional_companies:
+                    rel = c.relation_type or "adjacent"
+                    bucket = (
+                        "competitors" if rel == "competitor"
+                        else "customers" if rel == "customer"
+                        else "suppliers" if rel == "supplier"
+                        else "adjacent"
+                    )
+                    picker_sel[bucket].append(c.name)
+                scan_row.picker_selection = picker_sel
+                session.add(scan_row)
             await session.commit()
 
             # G8: emit scan_started AFTER db row exists so dashboard can deep-link.

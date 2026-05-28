@@ -218,6 +218,14 @@ async def get_ecosystem_for(
             })
         return out
 
+    # J7: surface the user's picker selection from the latest completed
+    # scan so the dashboard sidebar + EcosystemMap can render the same
+    # peer subset the user actually picked. NULL when no scan has run
+    # yet OR the scan predates J7 — UI treats null as "show all".
+    picker_selection = None
+    if latest_scan is not None and latest_scan.picker_selection:
+        picker_selection = latest_scan.picker_selection
+
     return {
         "primary": primary_out,
         "competitors": _project(groups.get("competitor", [])),
@@ -225,4 +233,5 @@ async def get_ecosystem_for(
         "suppliers":   _project(groups.get("supplier", [])),
         "adjacent":    _project(groups.get("adjacent", [])),
         "discovered_now": discovered_now,
+        "picker_selection": picker_selection,
     }
