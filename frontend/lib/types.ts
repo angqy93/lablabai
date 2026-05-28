@@ -503,3 +503,73 @@ export interface BriefResponse {
   scan_completed_at: string | null;
   has_brief: boolean;
 }
+
+// J3: prebuilt dashboard snapshot. payload mirrors the existing endpoint
+// shapes (BriefResponse, EcosystemResponse, etc.) but in one envelope so
+// the dashboard renders from a single round-trip.
+export interface DashboardSnapshotEnvelope {
+  id: number;
+  scan_id: number;
+  scan_date: string;
+  built_at: string | null;
+  schema_version: number;
+}
+
+export interface DashboardSnapshotResponse {
+  snapshot: DashboardSnapshotEnvelope | null;
+  fallback: boolean;
+  scan_id?: number | null;
+  message?: string;
+  // payload fields (flattened beside snapshot envelope)
+  scan?: {
+    id: number;
+    primary_id: number;
+    scan_date: string;
+    intensity: string;
+    status: string;
+    completed_at: string | null;
+  };
+  primary?: BriefPrimary;
+  ecosystem?: {
+    primary: CompanyMeta;
+    competitors: CompanyMeta[];
+    customers: CompanyMeta[];
+    suppliers: CompanyMeta[];
+    adjacent: CompanyMeta[];
+  };
+  brief?: Omit<BriefResponse, "scan_id" | "primary" | "scan_completed_at" | "has_brief">;
+  summary_cards?: SummaryResponse;
+  narrative?: Record<string, SummaryResponse>;
+  news_top_50?: NewsItem[];
+  stock_chart?: {
+    tickers: string[];
+    quotes: QuotesResponse["quotes"];
+    signal_markers: SignalFirstSeenItem[];
+  };
+  catalysts?: CatalystsResponse["catalysts"];
+  derived_plays?: Array<{
+    target_ticker: string;
+    target_name: string;
+    exposure_type: string;
+    hops: number;
+    severity: number | null;
+    confidence: number | null;
+    reasoning: string | null;
+    source_signal: ResolvedSignal | null;
+  }>;
+  peer_exposures?: Record<string, PeerExposure>;
+  built_at?: string;
+  schema_version?: number;
+}
+
+export interface ScanCalendarEntry {
+  scan_date: string;
+  scan_id: number;
+  status: string;
+  intensity: string;
+}
+
+export interface ScanCalendarResponse {
+  company_name: string;
+  dates: ScanCalendarEntry[];
+}

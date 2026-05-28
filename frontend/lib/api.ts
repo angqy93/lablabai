@@ -3,6 +3,7 @@ import type {
   CalibrationResponse,
   CatalystsResponse,
   CompanyListResponse,
+  DashboardSnapshotResponse,
   DerivedResponse,
   DiffResponse,
   DirectoryResponse,
@@ -10,6 +11,7 @@ import type {
   EvidenceRecord,
   NewsCountsResponse,
   NewsResponse,
+  ScanCalendarResponse,
   SignalFirstSeenItem,
   QuotesResponse,
   ReadacrossResponse,
@@ -139,6 +141,23 @@ export const api = {
   signalFirstSeen: (company: string) =>
     getJSON<SignalFirstSeenItem[]>(
       `/api/signal_first_seen/${encodeURIComponent(company)}`
+    ),
+  // J3: single fast read of a prebuilt DashboardSnapshot.
+  dashboard: (
+    company: string,
+    opts: { date?: string; scanId?: number } = {}
+  ) => {
+    const params = new URLSearchParams();
+    if (opts.date) params.set("date", opts.date);
+    if (opts.scanId != null) params.set("scan_id", String(opts.scanId));
+    const qs = params.toString();
+    return getJSON<DashboardSnapshotResponse>(
+      `/api/dashboard/${encodeURIComponent(company)}${qs ? `?${qs}` : ""}`
+    );
+  },
+  scanCalendar: (company: string) =>
+    getJSON<ScanCalendarResponse>(
+      `/api/scan_calendar/${encodeURIComponent(company)}`
     ),
   directory: (q: string, opts: { curatedOnly?: boolean; limit?: number } = {}) => {
     const params = new URLSearchParams();

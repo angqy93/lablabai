@@ -35,12 +35,14 @@ import { CatalystStrip } from "@/components/CatalystStrip";
 import { PeerImpactMap } from "@/components/PeerImpactMap";
 import { StockChart } from "@/components/StockChart";
 import { EmptyState } from "@/components/EmptyState";
+import { DatePicker } from "@/components/DatePicker";
 
 function DashboardContent() {
   const router = useRouter();
   const sp = useSearchParams();
   const primaryName = sp.get("company") || "";
   const activeName = sp.get("active") || primaryName;
+  const dateParam = sp.get("date");
 
   const [ecosystem, setEcosystem] = useState<EcosystemResponse | null>(null);
   const [summary, setSummary] = useState<SummaryResponse | null>(null);
@@ -54,8 +56,91 @@ function DashboardContent() {
   const [signalMarkers, setSignalMarkers] = useState<SignalFirstSeenItem[]>([]);
   const [loadingActive, setLoadingActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // J5: when set, all child data comes from this snapshot and the legacy
+  // lazy effects below SKIP (snapshotLoaded gates them).
+  const [snapshotLoaded, setSnapshotLoaded] = useState(false);
+  const [snapshotDate, setSnapshotDate] = useState<string | null>(null);
 
   const isPeerView = !!primaryName && activeName !== primaryName;
+
+  // J5: single fast read — try the pre-materialised dashboard snapshot first.
+  // Hydrates ecosystem / brief / summary / news / catalysts / quotes from one
+  // round-trip. Falls back to the existing per-endpoint lazy load if missing.
+  useEffect(() => {
+    if (!primaryName) return;
+    let cancelled = false;
+    setSnapshotLoaded(false);
+    setSnapshotDate(null);
+    api
+      .dashboard(primaryName, dateParam ? { date: dateParam } : {})
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.snapshot || res.fallback) {
+          // Legacy path will load below.
+          return;
+        }
+        // Hydrate every dashboard piece from the snapshot envelope.
+        setSnapshotDate(res.snapshot.scan_date);
+        if (res.ecosystem) {
+          setEcosystem({
+            primary: { ...res.ecosystem.primary, has_data: true },
+            competitors: res.ecosystem.competitors,
+            customers: res.ecosystem.customers,
+            suppliers: res.ecosystem.suppliers,
+            adjacent: res.ecosystem.adjacent,
+          } as EcosystemResponse);
+        }
+        if (res.brief) {
+          setBrief({
+            scan_id: res.scan?.id ?? null,
+            primary: res.primary as BriefResponse["primary"],
+            headline: res.brief.headline ?? "",
+            overall_direction: res.brief.overall_direction ?? "neutral",
+            key_risks: res.brief.key_risks ?? [],
+            key_opportunities: res.brief.key_opportunities ?? [],
+            bottlenecks: res.brief.bottlenecks ?? [],
+            beneficiaries: res.brief.beneficiaries ?? [],
+            at_risk: res.brief.at_risk ?? [],
+            neutral_exposures: res.brief.neutral_exposures ?? [],
+            contradictions: res.brief.contradictions ?? [],
+            corroborations: res.brief.corroborations ?? [],
+            scan_completed_at: res.scan?.completed_at ?? null,
+            has_brief: (res.brief.bottlenecks?.length ?? 0) > 0,
+          });
+        }
+        if (res.summary_cards) {
+          setSummary({ ...res.summary_cards, has_data: true } as SummaryResponse);
+        }
+        if (res.news_top_50) {
+          setNews({
+            company_name: primaryName,
+            ticker: res.primary?.ticker ?? null,
+            items: res.news_top_50 ?? [],
+            has_data: (res.news_top_50?.length ?? 0) > 0,
+          } as NewsResponse);
+        }
+        if (res.stock_chart) {
+          setQuotes(res.stock_chart.quotes ?? {});
+          setSignalMarkers(res.stock_chart.signal_markers ?? []);
+        }
+        if (res.catalysts) {
+          setCatalysts({
+            company_name: primaryName,
+            ticker: res.primary?.ticker ?? null,
+            window_days: 120,
+            catalysts: res.catalysts,
+            count: res.catalysts.length,
+          } as CatalystsResponse);
+        }
+        setSnapshotLoaded(true);
+      })
+      .catch(() => {
+        // Snapshot endpoint not available — legacy path runs.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [primaryName, dateParam]);
 
   // Load ecosystem once per primary.
   useEffect(() => {
@@ -64,6 +149,7 @@ function DashboardContent() {
       return;
     }
     setLastActiveCompany(primaryName);
+    if (snapshotLoaded) return;
     let cancelled = false;
     api
       .ecosystem(primaryName)
@@ -85,11 +171,12 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [primaryName, router]);
+  }, [primaryName, router, snapshotLoaded]);
 
   // Load batched quotes for every sidebar ticker once the ecosystem lands.
   useEffect(() => {
     if (!ecosystem) return;
+    if (snapshotLoaded) return;
     const tickers = [
       ecosystem.primary.ticker,
       ...ecosystem.competitors.map((c) => c.ticker),
@@ -106,11 +193,12 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [ecosystem]);
+  }, [ecosystem, snapshotLoaded]);
 
   // Load the ecosystem-wide Master Brief once per primary.
   useEffect(() => {
     if (!primaryName) return;
+    if (snapshotLoaded) return;
     let cancelled = false;
     api
       .brief(primaryName)
@@ -119,7 +207,7 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [primaryName]);
+  }, [primaryName, snapshotLoaded]);
 
   // Load the diff (latest vs penultimate scan) for the primary.
   useEffect(() => {
@@ -140,6 +228,8 @@ function DashboardContent() {
       setSignalMarkers([]);
       return;
     }
+    // Skip when snapshot already populated markers for the primary view.
+    if (snapshotLoaded && activeName === primaryName) return;
     let cancelled = false;
     api
       .signalFirstSeen(activeName)
@@ -148,11 +238,12 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName]);
+  }, [activeName, primaryName, snapshotLoaded]);
 
   // Load the catalyst calendar for whichever company is in focus.
   useEffect(() => {
     if (!activeName) return;
+    if (snapshotLoaded && activeName === primaryName) return;
     let cancelled = false;
     api
       .catalysts(activeName, 120)
@@ -161,7 +252,7 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName]);
+  }, [activeName, primaryName, snapshotLoaded]);
 
   // Load read-across whenever the user pivots to a peer.
   useEffect(() => {
@@ -182,6 +273,8 @@ function DashboardContent() {
   // Reload summary + news whenever active company changes.
   useEffect(() => {
     if (!activeName) return;
+    // Snapshot populated summary/news for the primary view — skip refetch.
+    if (snapshotLoaded && activeName === primaryName) return;
     let cancelled = false;
     setLoadingActive(true);
     setSummary(null);
@@ -222,7 +315,7 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName]);
+  }, [activeName, primaryName, snapshotLoaded]);
 
   const filteredGroups = useMemo(() => {
     if (!ecosystem) return [];
@@ -288,6 +381,16 @@ function DashboardContent() {
   function switchTo(name: string) {
     const q = new URLSearchParams({ company: primaryName });
     if (name !== primaryName) q.set("active", name);
+    if (dateParam) q.set("date", dateParam);
+    router.replace(`/dashboard?${q.toString()}`);
+  }
+
+  // J5: DatePicker callback — updates ?date= in the URL so a fresh snapshot
+  // load fires via the useEffect on dateParam.
+  function changeDate(date: string | null, _scanId: number | null) {
+    const q = new URLSearchParams({ company: primaryName });
+    if (activeName !== primaryName) q.set("active", activeName);
+    if (date) q.set("date", date);
     router.replace(`/dashboard?${q.toString()}`);
   }
 
@@ -335,9 +438,19 @@ function DashboardContent() {
             </h1>
             <p className="text-sm mt-1" style={{ color: "var(--color-ink-muted)" }}>
               Real-time news processing &amp; portfolio risk assessment.
+              {snapshotDate ? (
+                <span className="ml-2" style={{ color: "var(--color-ink-muted)" }}>
+                  · as of {snapshotDate}
+                </span>
+              ) : null}
             </p>
           </div>
           <div className="flex items-center gap-3">
+            <DatePicker
+              company={primaryName}
+              selectedDate={dateParam}
+              onChange={changeDate}
+            />
             <div
               className="flex items-center gap-2 px-3 py-2 rounded-full text-xs"
               style={{ background: "var(--color-bg-card)", border: "1px solid var(--color-border-soft)" }}
