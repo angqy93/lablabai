@@ -36,12 +36,18 @@ async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str,
     H2 writes extracted_signals as a FLAT list of {signal_id, lens_id,
     headline, ...} dicts. Older /api/scan paths wrote the nested
     {"lenses": [{"signals": [...]}]} shape. Support both.
+
+    H16: project ONLY extracted_signals — pulling full CompanyScan rows
+    drags ~100KB raw_results per row over the wire (60s on Neon free).
+    Skinny projection drops to <3s for 5 rows.
     """
-    stmt = select(CompanyScan).where(CompanyScan.scan_id == scan_id)
-    company_scans = list((await session.execute(stmt)).scalars().all())
+    stmt = select(CompanyScan.extracted_signals).where(
+        CompanyScan.scan_id == scan_id
+    )
+    rows = list((await session.execute(stmt)).all())
     lookup: dict[str, dict] = {}
-    for cs in company_scans:
-        es = cs.extracted_signals or []
+    for row in rows:
+        es = row[0] or []
         # H2 path: flat list of signal dicts.
         if isinstance(es, list) and es and isinstance(es[0], dict) and "lens_id" in es[0]:
             for sig in es:
