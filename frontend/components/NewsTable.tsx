@@ -6,8 +6,6 @@ import {
   SlidersHorizontal,
   Newspaper,
   MessagesSquare,
-  FileText,
-  Briefcase,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import type {
@@ -20,7 +18,7 @@ import type {
 import { DirectionChip } from "./DirectionChip";
 import { SentimentPulse } from "./SentimentPulse";
 
-type Tab = "news" | "sentiment" | "filings" | "workforce";
+type Tab = "news" | "sentiment";
 
 const TAB_DEFS: Array<{
   key: Tab;
@@ -28,10 +26,11 @@ const TAB_DEFS: Array<{
   icon: React.ReactNode;
   classes?: SourceClass[];
 }> = [
+  // F11: Filings + Workforce tabs removed (no real content; the
+  // filing source_class is always empty and Workforce was LinkedIn /
+  // Glassdoor pages that don't move verdicts).
   { key: "news", label: "News & Analyst", icon: <Newspaper size={14} />, classes: ["news", "analyst"] },
   { key: "sentiment", label: "Sentiment", icon: <MessagesSquare size={14} /> },
-  { key: "filings", label: "Filings", icon: <FileText size={14} />, classes: ["filing"] },
-  { key: "workforce", label: "Workforce", icon: <Briefcase size={14} />, classes: ["jobs"] },
 ];
 
 interface Props {
@@ -167,15 +166,7 @@ export function NewsTable({ companyName, ticker }: Props) {
           <EmptyHint text="No sentiment data available." />
         )
       ) : filtered.length === 0 ? (
-        <EmptyHint
-          text={
-            tab === "filings"
-              ? "No filings surfaced for this company yet."
-              : tab === "workforce"
-              ? "No hiring or workforce items surfaced yet."
-              : "No news items match the current filter."
-          }
-        />
+        <EmptyHint text="No news items match the current filter." />
       ) : (
         <ul className="flex flex-col">
           {filtered.map((it, idx) => (
