@@ -1,6 +1,7 @@
 import type {
   BriefResponse,
   CalibrationResponse,
+  CatalystsResponse,
   CompanyListResponse,
   DiffResponse,
   DirectoryResponse,
@@ -72,6 +73,10 @@ export const api = {
   calibration: (signalId: string) =>
     getJSON<CalibrationResponse>(
       `/api/calibration/${encodeURIComponent(signalId)}`
+    ),
+  catalysts: (company: string, windowDays = 90) =>
+    getJSON<CatalystsResponse>(
+      `/api/catalysts/${encodeURIComponent(company)}?window_days=${windowDays}`
     ),
   directory: (q: string, opts: { curatedOnly?: boolean; limit?: number } = {}) => {
     const params = new URLSearchParams();

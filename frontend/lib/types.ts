@@ -88,6 +88,31 @@ export interface CalibrationExample {
   headline: string | null;
 }
 
+export type CatalystKind =
+  | "earnings"
+  | "regulator"
+  | "product"
+  | "investor_day"
+  | "filing";
+
+export interface CatalystItem {
+  id: number;
+  event_date: string;
+  days_out: number;
+  kind: CatalystKind | string;
+  summary: string;
+  source_url: string | null;
+  confidence: number | null;
+}
+
+export interface CatalystsResponse {
+  company_name: string;
+  ticker: string | null;
+  window_days: number;
+  catalysts: CatalystItem[];
+  count: number;
+}
+
 export interface CalibrationResponse {
   signal: {
     signal_id: string;
