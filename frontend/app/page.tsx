@@ -20,7 +20,17 @@ export default function PickerPage() {
   const [directory, setDirectory] = useState<DirectoryItem[]>([]);
   const [customName, setCustomName] = useState("");
   const [customTicker, setCustomTicker] = useState("");
+  const [sectorFilter, setSectorFilter] = useState<string>("all");
   const directoryAbort = useRef<AbortController | null>(null);
+
+  // F7: list of unique sectors present in the populated companies.
+  const sectors = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of companies) {
+      if (c.sector) set.add(c.sector);
+    }
+    return Array.from(set).sort();
+  }, [companies]);
 
   useEffect(() => {
     let cancelled = false;
@@ -39,12 +49,18 @@ export default function PickerPage() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return companies;
-    return companies.filter((c) => {
-      const hay = [c.name, c.ticker || "", c.sector || ""].join(" ").toLowerCase();
-      return hay.includes(q);
-    });
-  }, [companies, query]);
+    let out = companies;
+    if (sectorFilter !== "all") {
+      out = out.filter((c) => (c.sector || "").toLowerCase() === sectorFilter.toLowerCase());
+    }
+    if (q) {
+      out = out.filter((c) => {
+        const hay = [c.name, c.ticker || "", c.sector || ""].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    return out;
+  }, [companies, query, sectorFilter]);
 
   // Debounced /api/directory search for any US ticker.
   useEffect(() => {
@@ -112,6 +128,24 @@ export default function PickerPage() {
           news, opportunities, and risks for the company and its ecosystem.
         </p>
       </section>
+
+      {sectors.length > 0 && (
+        <section className="mb-4 flex flex-wrap gap-2">
+          <SectorPill
+            label="All sectors"
+            active={sectorFilter === "all"}
+            onClick={() => setSectorFilter("all")}
+          />
+          {sectors.map((s) => (
+            <SectorPill
+              key={s}
+              label={s.charAt(0).toUpperCase() + s.slice(1)}
+              active={sectorFilter.toLowerCase() === s.toLowerCase()}
+              onClick={() => setSectorFilter(s)}
+            />
+          ))}
+        </section>
+      )}
 
       <section className="card mb-8" style={{ background: "white" }}>
         <div className="flex items-center gap-3 p-6">
@@ -249,5 +283,29 @@ export default function PickerPage() {
         </div>
       </section>
     </main>
+  );
+}
+
+interface SectorPillProps {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+}
+
+function SectorPill({ label, active, onClick }: SectorPillProps) {
+  return (
+    <button
+      onClick={onClick}
+      className="px-3 py-1.5 rounded-full text-xs font-medium transition"
+      style={{
+        background: active ? "var(--color-primary)" : "var(--color-bg-card)",
+        color: active ? "#fff" : "var(--color-ink-muted)",
+        border: active
+          ? "1px solid var(--color-primary)"
+          : "1px solid var(--color-border-soft)",
+      }}
+    >
+      {label}
+    </button>
   );
 }

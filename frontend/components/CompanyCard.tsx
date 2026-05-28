@@ -25,16 +25,8 @@ export function CompanyCard({ company, onSelect }: Props) {
               style={{ color: "var(--color-ink-muted)" }}
             >
               {company.ticker}
-              {company.sector ? ` · ${company.sector}` : ""}
             </div>
-          ) : (
-            <div
-              className="text-xs font-medium mt-0.5"
-              style={{ color: "var(--color-ink-muted)" }}
-            >
-              {company.sector || "—"}
-            </div>
-          )}
+          ) : null}
         </div>
         <span
           className={`chip ${has ? "chip-bullish" : "chip-neutral"}`}
@@ -43,6 +35,19 @@ export function CompanyCard({ company, onSelect }: Props) {
           {has ? "Data ready" : "No data"}
         </span>
       </div>
+      {company.sector ? (
+        <div className="mb-3">
+          <span
+            className="chip"
+            style={{
+              background: "var(--color-bg-card-alt)",
+              color: "var(--color-primary)",
+            }}
+          >
+            {company.sector}
+          </span>
+        </div>
+      ) : null}
       <div className="flex items-center justify-between text-xs">
         <span style={{ color: "var(--color-ink-muted)" }}>
           {has ? `${company.signal_count ?? 0} signals` : "Awaiting scan"}
