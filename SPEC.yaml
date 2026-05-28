@@ -25,6 +25,9 @@ meta:
     were shipped on 2026-05-28; see `v04_shipped:` for the per-item
     summary of what landed and what requires the next /api/scan to
     fully manifest.
+    `v05_plan:` is the Agent & Scraping Improvement Plan (G1-G8).
+    NOT yet implemented; execute in priority order. G2 supersedes
+    v0.4 F10 (deep-fetch) and removes it.
 
 # ---------------------------------------------------------------------------
 # Stack
@@ -1411,6 +1414,723 @@ v04_shipped:
   migrations_applied:
     - a1c9f3e8b201_company_discovery_attempted_at.py (F8)
     - b2e4f7a91c45_news_items_full_text.py (F10)
+
+# ===========================================================================
+# v0.5 PLAN — Agent & Scraping Improvement Plan
+# Implementation has NOT started. Execute G1 -> G8 in order unless the user
+# reorders. Each item's `spec:` is a full design note — read it before you
+# touch any code for that fix. Read GUARDRAIL.md first.
+# ===========================================================================
+v05_plan:
+
+  G1_multi_article_serp_scraping:
+    priority: P0
+    estimated_hours: 2.5
+    title: scrape top-N articles per SERP query instead of using Google snippet
+    spec: |
+      # PROBLEM (verified against bright_data.py)
+      backend/app/services/bright_data.py:217 currently does:
+          best_url = article_urls[0] if article_urls else query.query_text
+      and packs the Google SERP page's raw_text into raw_content. The
+      analyst_agent then receives Google's 150-char snippet, not actual
+      article body. With 20 SERP queries per company we discover 200+
+      candidate URLs but scrape zero of them.
+
+      # DECISION
+      For every SERP_NEWS / SERP_WEB query, after the SERP returns:
+        1. Emit ScrapeResult #0 = the SERP snippet itself (cheap, immediate
+           context, source_credibility=0.5, title prefixed "SERP:")
+        2. Loop article_urls[:SERP_SCRAPE_DEPTH], browser_fetch() each one,
+           strip HTML to text, emit one ScrapeResult per article with the
+           real domain as source_name and _source_credibility(url) as score.
+      Failures on individual articles log a warning and continue — never
+      crash the query.
+
+      # SERP_SCRAPE_DEPTH by intensity
+      Make the depth a function of ScrapeQuery / scan intensity:
+          low    = 1 article per SERP
+          medium = 2 articles per SERP
+          high   = 3 articles per SERP
+      Plumb intensity through to _execute_query_inner via the existing
+      ScrapeQuery model (add `serp_scrape_depth: int = 3` field) — default
+      3 keeps backwards compat for any direct caller.
+
+      # URL DEDUPLICATION
+      In execute_queries(), maintain a per-scan `seen_urls: set[str]` and
+      skip ScrapeResults whose url has already been emitted within the
+      same scan. Same article surfacing in 3 SERP queries -> scraped once.
+
+      # CONCURRENCY
+      Bump MAX_CONCURRENT from 5 to 8. Bump the per-company result cap
+      in scrape_company() from results[:50] to results[:100] (after dedup
+      this is the post-dedup ceiling).
+
+      # FILES AFFECTED
+      - backend/app/services/bright_data.py:
+          - _execute_query_inner(): rewrite the SERP_NEWS / SERP_WEB branch
+            per spec above
+          - execute_queries(): add seen_urls dedup
+          - MAX_CONCURRENT 5 -> 8
+          - new top-level constant SERP_SCRAPE_DEPTH_BY_INTENSITY map
+      - backend/app/services/scrape_query.py (or wherever ScrapeQuery is
+        defined): add `serp_scrape_depth: int = 3` field
+      - backend/app/services/pipeline.py:
+          - scrape_company(): bump result cap 50 -> 100, pass intensity to
+            query builder so per-query serp_scrape_depth is set
+          - query builder: set ScrapeQuery.serp_scrape_depth from the
+            current scan's intensity
+
+      # ACCEPTANCE
+      - For a single SERP_NEWS query at intensity=high, _execute_query_inner
+        returns >= 2 ScrapeResults (SERP snippet + >= 1 article).
+        Smoke test: pick a known-good query, assert len(results) >= 2.
+      - For intensity=low, returns exactly 2 (snippet + 1 article) or
+        fewer if scraping fails.
+      - execute_queries() across 20 queries never emits two ScrapeResults
+        with the same url (assert via set comprehension in smoke).
+      - 6-company NVIDIA scan completes in <= 30 minutes wall-clock at
+        intensity=high. (Current ~6 min projects to ~20-30 min after
+        Phase 1.)
+
+  G2_remove_f10_deep_fetch:
+    priority: P0
+    estimated_hours: 0.5
+    title: delete F10 deep-fetch service — G1 supersedes it
+    spec: |
+      # PROBLEM
+      v0.4 F10 added backend/app/services/deep_fetch.py + the
+      news_items.full_text / full_text_fetched_at / full_text_source
+      columns to pull *one* top-credibility article per company and
+      prepend a "DEEP-FETCHED EVIDENCE" block to the analyst prompt.
+      Once G1 lands, EVERY article comes through browser_fetch as
+      raw_content. F10 becomes redundant and adds an unused code path.
+
+      # DECISION
+      Rip F10 out cleanly:
+        1. Delete backend/app/services/deep_fetch.py.
+        2. Remove its import + call site in pipeline.extract_signals_
+           for_company. The "DEEP-FETCHED EVIDENCE" block disappears from
+           the analyst prompt; analyst input is now uniformly raw_content
+           from every ScrapeResult.
+        3. Alembic down-migration that drops the three columns from
+           news_items: full_text, full_text_fetched_at, full_text_source.
+        4. Search the repo for any other reference to these columns or
+           the deep_fetch module — clean them up.
+
+      # FILES AFFECTED
+      - delete: backend/app/services/deep_fetch.py
+      - backend/app/services/pipeline.py:
+          extract_signals_for_company(): drop deep_fetch call + the
+          "DEEP-FETCHED EVIDENCE" prompt block
+      - backend/app/db/models.py: drop full_text* fields from NewsItem
+      - new alembic migration: drop_news_items_full_text.py
+        (down: re-add them as nullable for safe rollback)
+
+      # ACCEPTANCE
+      - grep -r "deep_fetch\|full_text" backend/app returns nothing
+        except this migration file.
+      - alembic upgrade head + downgrade -1 both succeed against Neon.
+      - Smoke (frontend/scripts/smoke.mjs) still passes.
+
+  G3_analyst_prompt_source_awareness:
+    priority: P0
+    estimated_hours: 0.5
+    title: analyst_agent learns to distinguish SERP snippets from articles
+    spec: |
+      # PROBLEM
+      With G1, analyst_agent receives a mix of (a) Google SERP snippets
+      labeled "SERP: <query>" and (b) full article text from named
+      domains. Today the prompt treats every input identically.
+
+      # DECISION
+      Add two new sections to the analyst_agent instruction in
+      backend/app/agents/agent.py:
+
+      ## SOURCE DIVERSITY
+        When multiple articles cover the same event, increase confidence.
+        When only one source reports something, mark it "single-source"
+        in the reasoning field. Cross-reference: Reuters + Bloomberg
+        agreeing on a fact carries higher confidence than a Reddit-only
+        mention.
+
+      ## INPUT TYPES
+        Inputs prefixed "SERP:" are Google search snippets — low detail,
+        treat as breadcrumbs to the underlying articles. Inputs that are
+        full article body (any other title) are higher detail; prefer
+        these for evidence. When a signal is supported by full-article
+        evidence, boost confidence one tier.
+
+      Also ensure extract_signals_for_company() passes the REAL article
+      url from each ScrapeResult into the SOURCE_URLS line — not the
+      SERP-page url. With G1 each ScrapeResult.url is already a real
+      article url for non-SERP results, so this is a one-line check.
+
+      # FILES AFFECTED
+      - backend/app/agents/agent.py: analyst_agent.instruction string
+      - backend/app/services/pipeline.py:
+          extract_signals_for_company(): verify per-result url is used in
+          SOURCE_URLS
+
+      # ACCEPTANCE
+      - Eyeball one company's analyst output post-rescan: at least one
+        signal references "Reuters" / "Bloomberg" / a real outlet (not
+        google.com).
+      - At least one signal reasoning string mentions either
+        "single-source" or cross-reference language.
+
+  G4_wire_narrative_and_propagation_agents:
+    priority: P0
+    estimated_hours: 2.0
+    title: narrative_agent + propagation_agent run during scan, not lazy on GET
+    spec: |
+      # PROBLEM (verified)
+      backend/app/services/pipeline.py imports only coordinator_agent.
+      narrative_agent and propagation_agent are defined in agent.py but
+      have no call site in the scan pipeline. They only fire when the
+      frontend hits /api/summary or /api/recommendation — which the
+      dashboard does lazily on first view. First-time visitors see
+      "Loading..." for 10-20s while these agents fire serially.
+
+      # DECISION — add two new pipeline phases
+
+      ## Phase 4.75 — Narrative generation (per company, parallel)
+      After verification (Phase 4.5):
+          async def generate_narratives(
+              all_signals: list[dict],
+              news_items: list[dict],
+          ) -> dict[str, dict]:
+              tasks = [
+                  _run_agent_once(narrative_agent,
+                                  _build_narrative_input(cs, news_items))
+                  for cs in all_signals
+              ]
+              raws = await asyncio.gather(*tasks, return_exceptions=True)
+              return {
+                  cs["company_name"]: _parse_json(raw)
+                  for cs, raw in zip(all_signals, raws)
+                  if isinstance(raw, str) and _parse_json(raw)
+              }
+      Input per company: that company's top extracted_signals + top
+      news_items from rank_news(). Output: {news_summary[], opportunity,
+      risk}. Persist into Scan.narratives JSONB (new column, alembic).
+
+      ## Phase 4.8 — Propagation (two parallel calls — see G6 amendment)
+      After narratives:
+          async def find_derived_plays(
+              primary_signals: dict,
+              ecosystem: dict,
+              ticker_whitelist: list[str],
+              mode: "discover" | "peers" = "discover",
+          ) -> dict | None
+      Pass A (discover mode): existing behaviour — 2-hop tickers OUTSIDE
+      the ecosystem. Persist into DerivedExposure rows + Scan.derived_
+      plays JSONB.
+      Pass B (peers mode, NEW — see G6): same agent, INPUT MODE flipped
+      so the whitelist IS the ecosystem and hops is always 1. Output
+      persisted into Scan.peer_exposures JSONB only (no relational
+      table). PeerImpactMap reads this column.
+      Run A and B as parallel asyncio tasks to keep latency flat.
+
+      ## SSE events
+      After Phase 4.75: emit `event:narrative` with {company_name,
+      payload} per company as they complete (gather as_completed style).
+      After Phase 4.8: emit `event:derived_plays` with the payload.
+
+      ## API impact (lazy endpoints still work)
+      /api/summary and /api/recommendation should first try
+      Scan.narratives / Scan.derived_plays from the latest completed scan
+      for that primary; fall back to the existing lazy LLM call only if
+      the JSONB is null. This keeps the lazy contract intact while
+      eliminating cold-load latency for any company that has been
+      scanned.
+
+      # FILES AFFECTED
+      - backend/app/services/pipeline.py:
+          + generate_narratives(), find_derived_plays()
+          + run them between verification and persist
+          + emit SSE events
+      - backend/app/db/models.py: Scan.narratives (JSONB nullable),
+        Scan.derived_plays (JSONB nullable)
+      - new alembic migration: scan_narratives_and_derived_plays.py
+      - backend/app/api/summary.py: prefer Scan.narratives over lazy call
+      - backend/app/api/recommendation.py: prefer Scan.derived_plays
+      - backend/app/api/scan.py: forward new SSE events
+
+      # ACCEPTANCE
+      - A fresh /api/scan SSE stream contains at least one `event:
+        narrative` event and exactly one `event:derived_plays` event.
+        After G6 lands, also emits `event:peer_exposures`.
+      - After scan completes, GET /api/summary returns <300ms (reads
+        JSONB) — not 10s+.
+      - LLM call count for a 6-company scan: ~10 -> ~17 baseline, +1
+        for Pass B propagation when G6 is shipped (~18 total).
+
+  G5_resolve_signal_ids_in_brief:
+    priority: P1
+    estimated_hours: 0.75
+    title: replace raw sig_* codes in MasterBrief with readable headlines
+    spec: |
+      # PROBLEM (verified)
+      backend/app/api/brief.py:134 returns:
+          "supporting_signals": b.supporting_signals or []
+      which is a list[str] of "sig_cdef1234"-style codes. Frontend
+      components/MasterBrief.tsx renders these strings verbatim. F14
+      already added EvidenceChip with a richer
+      `supporting_signal_evidence` shape for popovers — but the inline
+      chip text on bottlenecks + contradictions still shows raw codes.
+
+      # DECISION
+      In brief.py get_brief(), build a signal_lookup once at the top:
+          signal_lookup: dict[str, dict] = {}
+          company_scans = (await session.execute(
+              select(CompanyScan).where(CompanyScan.scan_id == scan.id)
+          )).scalars().all()
+          for cs in company_scans:
+              for lens in (cs.extracted_signals or {}).get("lenses", []):
+                  for sig in lens.get("signals", []):
+                      sid = sig.get("signal_id") or sig.get("id")
+                      if sid:
+                          signal_lookup[sid] = {
+                              "signal_id": sid,
+                              "headline": sig.get("headline", ""),
+                              "lens_id": lens.get("lens_id", ""),
+                              "direction": sig.get("direction", "neutral"),
+                              "confidence": sig.get("confidence", 0),
+                          }
+
+      Then replace `supporting_signals` list[str] with list[ResolvedSignal]
+      using signal_lookup.get(sid, {"signal_id": sid, "headline": sid}).
+      Apply to BOTH bottlenecks AND contradictions (same shape problem in
+      both rows). If F14's `supporting_signal_evidence` already carries
+      this, reuse it instead of duplicating the lookup.
+
+      # FRONTEND
+      - frontend/lib/types.ts: add ResolvedSignal interface; change
+        BriefBottleneck.supporting_signals: string[] -> ResolvedSignal[].
+        Same for contradictions.
+      - frontend/components/MasterBrief.tsx: render s.headline + a small
+        s.lens_id badge instead of raw string. EvidenceChip popover keeps
+        working (it already takes a richer shape).
+
+      # FILES AFFECTED
+      - backend/app/api/brief.py
+      - frontend/lib/types.ts
+      - frontend/components/MasterBrief.tsx
+
+      # ACCEPTANCE
+      - Visit /dashboard?company=NVIDIA. Inspect MasterBrief in DOM:
+        no element contains text matching /sig_[a-f0-9]{6,}/.
+      - All bottleneck and contradiction rows show readable headlines.
+      - Playwright smoke: assert page text does NOT match /^sig_[a-f0-9]/m.
+
+  G6_peer_impact_map_replaces_ecosystem_map:
+    priority: P1
+    estimated_hours: 4.0
+    title: replace dashboard EcosystemMap with a robust Peer Impact Map
+    spec: |
+      # PROBLEM
+      v0.4 F13 put EcosystemMap on the dashboard — a 4-column grid of
+      1-hop peers (Competitors / Customers / Suppliers / Adjacent) with
+      ticker, name, verdict badge, read-across dot, live PriceChip. It
+      is visually clean but information-thin:
+        - No "why is this company in this bucket" (the G6-original
+          complaint).
+        - No "why should I care about this peer GIVEN the primary's
+          current signals" — the read-across dot is one colour and
+          conveys almost nothing.
+        - No evidence trail per peer; the popover infrastructure built
+          for MasterBrief (F14) is not reused here.
+      v0.3's DerivedPlays had richer per-row reasoning but suffered from
+      hallucinated signal_ids (v0.4 F2 fixed the IDs but the widget was
+      already pulled in F13). User wants the v0.3 *depth* with v0.4
+      *trust controls* and the new ecosystem reason context.
+
+      # DECISION — Peer Impact Map (PIM)
+      Replace components/EcosystemMap.tsx with components/PeerImpactMap.
+      Same 4-column layout (Competitors / Customers / Suppliers /
+      Adjacent — Read A from the v0.5 design session). Each peer card
+      grows from 3 lines to 5:
+          [TICKER]  Company Name              [PriceChip]
+          [verdict badge]  hops=1
+          Ecosystem reason  (G6 — why this peer is in this bucket)
+          Exposure blurb    (per-peer propagation — why THIS peer
+                             matters given primary's current signals)
+          [Sources (N)]     (EvidenceChip popover reusing F14)
+
+      Click a card -> switches active company (current behaviour
+      preserved).
+
+      # DATA SOURCES PER PEER
+      1. Ecosystem reason -> EcosystemEdge.reason (NEW column, see
+         "Schema" below).
+      2. Exposure blurb + supporting signals -> Scan.peer_exposures
+         JSONB (NEW column, keyed by peer ticker). Populated by an
+         extended propagation phase that INCLUDES peers in its
+         candidate set (see G4 amendment below).
+      3. Verdict badge + read-across dot -> existing /api/readacross.
+      4. PriceChip -> existing /api/quotes.
+      5. EvidenceChip popover -> reuse F14 evidence_resolver against
+         the supporting_signals listed in peer_exposures.
+
+      # SCHEMA CHANGES
+      ## EcosystemEdge.reason (str | None)
+      Same as the original G6: 1 sentence, max 15 words, why this peer
+      sits in this bucket. Concrete, not generic.
+
+      ## Scan.peer_exposures (JSONB nullable)
+      Denormalized output of propagation, keyed by peer ticker:
+          {
+            "AAPL": {
+              "exposure_type": "at_risk" | "beneficiary" | "neutral",
+              "hops": 1,
+              "severity": 0.0-1.0,
+              "confidence": 0.0-1.0,
+              "blurb": "1-2 sentences citing mechanism + which primary
+                        signal it propagates from.",
+              "supporting_signals": ["sig_abc12345", ...]
+            },
+            ...
+          }
+      Existing scans get NULL — frontend tolerates absence.
+
+      # G4 AMENDMENT (propagation phase covers peers too)
+      G4's propagation_agent currently EXCLUDES peers from its candidate
+      set ("Exclude companies already in the known ecosystem"). Change
+      the agent instruction + caller so propagation runs in TWO passes:
+        Pass A (existing): 2-hop discoveries -> DerivedExposure rows
+          + Scan.derived_plays JSONB. UI-hidden, kept for memory layer.
+        Pass B (new): 1-hop peers — for each EcosystemEdge of the
+          primary, produce {exposure_type, hops=1, severity, confidence,
+          blurb, supporting_signals[]}. Persist as Scan.peer_exposures
+          JSONB only (no relational table; the keys are tickers, the
+          rows live in EcosystemEdge).
+      Both passes share the same primary-signals input + ticker context;
+      Pass B's whitelist is exactly the peer tickers. Run them as two
+      parallel asyncio tasks inside Phase 4.8.
+
+      ## Pass B agent (reuse propagation_agent with a peer-mode flag)
+      Simpler than a new agent: extend propagation_agent's prompt to
+      accept an INPUT MODE: "discover" (current behaviour) or "peers"
+      (new). In peers mode the whitelist IS the ecosystem; output shape
+      stays the same but hops is always 1, and "exclude ecosystem" rule
+      flips to "RESTRICT to ecosystem". The pipeline picks the mode
+      based on which pass it's running.
+
+      # API
+      ## /api/ecosystem (extended)
+      Each peer block gains:
+          "reason": str | null           (G6 — from EcosystemEdge)
+          "exposure": null | {           (G6/PIM — from Scan.peer_exposures
+            "exposure_type": "...",       of the latest completed scan)
+            "hops": 1,
+            "severity": float,
+            "confidence": float,
+            "blurb": str,
+            "supporting_signals": [
+              {"signal_id": "...", "headline": "...", "lens_id": "...",
+               "direction": "...", "confidence": float}
+            ]
+          }
+      The supporting_signals list is pre-resolved server-side (reusing
+      the G5 signal_lookup) so the frontend has no extra round-trip.
+
+      ## /api/evidence/{scan_id}/{signal_id} (existing F14)
+      No change. PeerImpactMap's EvidenceChip uses it the same way
+      MasterBrief does.
+
+      # FRONTEND
+      ## DELETE components/EcosystemMap.tsx
+      Component file removed. Any import lingering after the swap is a
+      typecheck error -> fail loud.
+
+      ## NEW components/PeerImpactMap.tsx
+      Same props as EcosystemMap (ecosystem, quotes, activeCompany,
+      onSelect). Each peer renders the 5-line card described above.
+      Sort within each column: peers with an exposure block first
+      (sorted by severity desc), peers without exposure last
+      (alphabetical). Hide the exposure section gracefully when null
+      (pre-G6-scan ecosystems still render).
+
+      ## components/PeerExposureBlurb.tsx (small inner component)
+      Renders the blurb + verdict colour bar. Kept separate so unit
+      changes to the blurb visual don't churn PeerImpactMap.
+
+      ## Dashboard wiring
+      In frontend/app/dashboard/page.tsx, swap the import:
+          import { EcosystemMap } from "@/components/EcosystemMap"
+          ->
+          import { PeerImpactMap } from "@/components/PeerImpactMap"
+      Same render slot, same conditions. The "{!isPeerView && ecosystem
+      ? <EcosystemMap.../>" line becomes PeerImpactMap.
+
+      ## /ecosystem checkbox picker
+      Keep the existing 4-bucket checkbox layout. Add the G6 reason as
+      a muted subtitle under each checkbox row (no exposure data — this
+      page is pre-scan). Locked in from the design session: this page
+      stays a curate-watchlist tool.
+
+      ## Sidebar (frontend/components/Sidebar.tsx)
+      Structure unchanged. Add CSS to hide the scrollbar chrome while
+      keeping scroll behaviour:
+          .sidebar-list {
+            scrollbar-width: none;        /* Firefox */
+          }
+          .sidebar-list::-webkit-scrollbar { display: none; }
+      Tooltip-on-hover for the G6 reason is OUT OF SCOPE for v0.5 — the
+      reason lives on the PeerImpactMap card body, not the nav.
+
+      # TYPES
+      frontend/lib/types.ts:
+          interface ResolvedSignal { ... }      // shared with G5
+          interface PeerExposure {
+            exposure_type: "beneficiary" | "at_risk" | "neutral";
+            hops: number;
+            severity: number;
+            confidence: number;
+            blurb: string;
+            supporting_signals: ResolvedSignal[];
+          }
+          interface CompanyMeta {
+            ...
+            reason?: string | null;
+            exposure?: PeerExposure | null;
+          }
+
+      # FILES AFFECTED
+      - backend/app/agents/agent.py:
+          - ecosystem_agent.instruction: add `reason` field rule
+          - propagation_agent.instruction: add INPUT MODE = "discover"
+            | "peers" branching
+      - backend/app/db/models.py:
+          - EcosystemEdge.reason: str | None
+          - Scan.peer_exposures: JSONB nullable
+      - new alembic migration ecosystem_edge_reason_and_peer_exposures.py
+          - adds ecosystem_edges.reason
+          - adds scans.peer_exposures
+      - backend/app/services/ecosystem_discovery.py:
+          - parse + persist reason (trim to 15 words)
+      - backend/app/services/pipeline.py:
+          - Phase 4.8 fork: discover-mode + peers-mode in parallel
+          - persist Scan.peer_exposures
+      - backend/app/api/ecosystem.py:
+          - include reason in each peer block
+          - load latest Scan.peer_exposures, attach to each peer block,
+            pre-resolve supporting_signals via G5 lookup
+      - frontend/lib/types.ts: PeerExposure, CompanyMeta extensions
+      - delete: frontend/components/EcosystemMap.tsx
+      - new: frontend/components/PeerImpactMap.tsx
+      - new: frontend/components/PeerExposureBlurb.tsx
+      - frontend/app/dashboard/page.tsx: swap import + render
+      - frontend/app/ecosystem/page.tsx: G6 reason subtitle under
+        each row
+      - frontend/components/Sidebar.tsx: hide scrollbar CSS
+
+      # ACCEPTANCE
+      - After a fresh scan + discovery on NVIDIA:
+          - Dashboard renders PeerImpactMap (no EcosystemMap anywhere).
+          - At least one peer card per non-empty column shows a non-null
+            ecosystem reason.
+          - At least one peer card shows an exposure blurb.
+          - Clicking the "Sources (N)" chip on a peer with exposure
+            opens a popover listing the supporting signals' headlines.
+      - Peers without exposure (e.g. small adjacent companies the LLM
+        skipped) render the top 3 lines only, no blurb skeleton.
+      - Sidebar scrolls but shows no scrollbar chrome on Chrome /
+        Firefox / Safari.
+      - /ecosystem checkbox page shows reasons as subtitles; no
+        exposure section there.
+      - typecheck passes (no dangling EcosystemMap imports).
+      - Smoke test exercises PeerImpactMap path.
+
+  G7_force_rediscover_ecosystem_endpoint:
+    priority: P1
+    estimated_hours: 0.5
+    title: explicit POST /api/ecosystem/{company}/discover for force re-run
+    spec: |
+      # PROBLEM
+      v0.4 F8 auto-discovers ecosystem on GET when none exists. There is
+      no way to refresh stale or low-quality discoveries — the
+      discovery_attempted_at stamp prevents re-firing.
+
+      # DECISION
+      Add POST /api/ecosystem/{company}/discover that:
+        1. Loads the primary Company (404 if not found).
+        2. Calls ecosystem_discovery.discover_and_persist(force=True),
+           which IGNORES the discovery_attempted_at stamp and upserts
+           the full ecosystem fresh. Edges from previous discovery for
+           the same primary are deleted before insert (the easiest way
+           to avoid duplicate edges; relationships rarely change).
+        3. Returns the same shape as GET /api/ecosystem/{company}.
+
+      Add ecosystem_discovery.discover_and_persist(force: bool = False).
+      When force=True: skip the discovery_attempted_at short-circuit and
+      delete prior EcosystemEdge(primary_id=primary.id) before insert.
+
+      # FRONTEND
+      - frontend/lib/api.ts: api.rediscoverEcosystem(company) ->
+        POST /api/ecosystem/{company}/discover
+      - frontend/app/ecosystem/page.tsx: small "Re-discover ecosystem"
+        button in the header. While in-flight show spinner.
+
+      # FILES AFFECTED
+      - backend/app/api/ecosystem.py
+      - backend/app/services/ecosystem_discovery.py
+      - frontend/lib/api.ts
+      - frontend/app/ecosystem/page.tsx
+
+      # ACCEPTANCE
+      - POST /api/ecosystem/NVIDIA/discover replaces all edges and
+        returns a fresh response.
+      - The button on the ecosystem page wires through and reloads the
+        view.
+      - GET (auto-discover-when-empty) behavior is unchanged.
+
+  G8_scan_trigger_ui_with_intensity_picker:
+    priority: P1
+    estimated_hours: 3.0
+    title: ScanTrigger panel + dedicated /scanning progress page
+    spec: |
+      # PROBLEM
+      POST /api/scan exists and accepts intensity + custom_keywords +
+      additional_companies — but there is no UI. Dashboard empty state
+      literally tells users "Run a scan via POST /api/scan or pick
+      another company in the sidebar."
+
+      # DECISION — three pieces
+
+      ## A. lib/api.ts
+      Add:
+          export interface StartScanRequest {
+            company_name: string;
+            company_ticker?: string | null;
+            intensity: "low" | "medium" | "high";
+            custom_keywords?: string[];
+            additional_companies?: { name: string; ticker?: string }[];
+          }
+      and a low-level helper that opens the SSE stream:
+          startScanStream(body): Promise<Response> (returns the fetch
+          Response so the caller can iterate the body as SSE chunks).
+
+      ## B. components/ScanTrigger.tsx
+      Intensity segmented control (low / medium / High default).
+      Optional comma-separated custom_keywords input.
+      "Start Scan" button:
+        - Posts via api.startScanStream(...)
+        - On 200, immediately routes to
+          /scanning?company=<primary>&scan_id=<id-if-known>
+        - Body of the SSE stream is consumed by the /scanning page —
+          ScanTrigger itself does NOT block on it.
+
+      ## C. /scanning?company=X page
+      New page frontend/app/scanning/page.tsx that:
+        1. Reads `company` query param.
+        2. Re-opens the SSE stream via GET /api/scans/active?company=...
+           (or hands off the body from a server ref — pick the simpler
+           path that requires no backend changes; if /api/scans/active
+           doesn't exist, add a lightweight GET /api/scans/stream/
+           {primary} that resumes the in-flight scan).
+        3. Renders 7 phase rows (Discovery / Queries / Scraping /
+           Signal extraction / Synthesis / Verification / Narrative &
+           propagation), highlighting in-progress + completed + failed.
+        4. Auto-redirects to /dashboard?company=<primary> on `event:
+           done`.
+        5. Renders error state on `event:error` with a "Back to
+           ecosystem" button.
+
+      ## Placement
+      ScanTrigger lives at the bottom of frontend/app/ecosystem/page.tsx,
+      below the checkboxes. Natural flow: search -> review ecosystem ->
+      pick intensity -> Start Scan -> /scanning -> /dashboard.
+
+      # BACKEND CHANGES (small)
+      If POST /api/scan does not currently return a scan_id in its first
+      SSE event, add an `event:scan_started` with {scan_id, primary_id}
+      so the /scanning page can re-attach.
+
+      # FILES AFFECTED
+      - frontend/lib/types.ts: StartScanRequest, ScanPhase
+      - frontend/lib/api.ts: startScanStream, scanStream(scan_id)
+      - new frontend/components/ScanTrigger.tsx
+      - new frontend/app/scanning/page.tsx
+      - frontend/app/ecosystem/page.tsx: mount ScanTrigger
+      - backend/app/api/scan.py: emit event:scan_started if not already
+      - backend/app/api/scans.py: add stream/{primary} resume endpoint
+        if needed
+
+      # ACCEPTANCE
+      - Click Start Scan on /ecosystem?company=NVIDIA: lands on
+        /scanning?company=NVIDIA with at least one phase row marked
+        in_progress within 3s.
+      - As the backend emits SSE phase events, the page updates
+        without manual refresh.
+      - On done, auto-redirects to /dashboard?company=NVIDIA.
+      - Smoke test covers the happy path (intensity=low to keep test
+        runtime sane).
+
+# Priority order for v0.5 execution.
+v05_priority_order:
+  P0_data_and_correctness:
+    - G1 multi-article SERP scraping (2.5h)
+    - G2 remove F10 deep-fetch (0.5h, depends on G1 landing)
+    - G3 analyst prompt source awareness (0.5h)
+    - G4 wire narrative + propagation agents (2.0h)
+  P1_polish_and_ux:
+    - G5 resolve signal IDs in brief (0.75h)
+    - G6 peer impact map replaces EcosystemMap (4.0h)
+    - G7 force re-discover ecosystem endpoint (0.5h)
+    - G8 scan trigger UI + progress page (3.0h)
+  total_estimated: 13.75h
+  note: |
+    G6 grew from 1.5h to 4.0h after the design pivot — it now
+    REPLACES the dashboard EcosystemMap with a Peer Impact Map that
+    folds in per-peer propagation. G4's Phase 4.8 also gained a
+    parallel "peers mode" pass that feeds G6's data column.
+
+# Notes that apply to v0.5 overall — read before executing.
+v05_global_notes:
+  rescan_required: |
+    G1 only changes scraping for future scans — existing CompanyScan rows
+    keep their thin Google-snippet raw_content. To see the benefit on
+    NVIDIA, kick a fresh scan from the new UI (G8) after all phases land.
+    G2 is destructive on news_items.full_text* (column drop). Run the
+    alembic migration in maintenance window if you care about retaining
+    those few values; otherwise drop is safe.
+    G3 takes effect on next scan (prompt change).
+    G4 takes effect on next scan (new pipeline phases).
+    G5 reads existing data; no re-scan needed.
+    G6 has TWO data dependencies:
+      (a) EcosystemEdge.reason — populates on next discovery only
+          (re-discovery via G7 is the way to backfill).
+      (b) Scan.peer_exposures — populates on next /api/scan only.
+      Until BOTH refresh, the PeerImpactMap card degrades gracefully:
+      no exposure block, no reason subtitle — falls back to the v0.4
+      EcosystemMap visual.
+    G7 is the explicit re-discovery trigger — pairs naturally with G6
+      so users can backfill reasons without waiting for a new scan.
+    G8 is the UI to drive all of the above.
+  llm_budget_impact: |
+    Before: ~N+4 LLM calls per scan (N companies + 4 fixed phases).
+    After G4: ~2N+5 calls. For N=6: 10 -> 17 (+70%).
+    Mitigations: narratives parallelize via asyncio.gather; propagation
+    is a single extra call.
+  scrape_budget_impact: |
+    Before: ~30 Bright Data calls per company (~60s).
+    After G1 at intensity=high: ~90 calls per company (~120-180s ideal;
+    expect 3-6 minutes in practice with retries). A 6-company scan
+    extends from ~6 min to 20-30 min. SSE progress UI (G8) is now
+    load-bearing — users cannot watch a blank dashboard for 30 min.
+  out_of_scope_for_v05: |
+    - Cognee memory layer (still deferred; see COGNEE_MEMORY.md).
+    - Resurrecting DerivedPlays as a visible UI section (data layer
+      grows under Scan.derived_plays JSONB but UI stays as v0.4 left it).
+    - Auth / multi-tenant.
+    - Caching browser_fetch results across scans (only intra-scan dedup
+      in G1 — cross-scan caching is its own design problem).
+  migrations_planned:
+    - drop_news_items_full_text.py (G2)
+    - scan_narratives_and_derived_plays.py (G4)
+    - ecosystem_edge_reason_and_peer_exposures.py (G6 — combined:
+      ecosystem_edges.reason + scans.peer_exposures)
 
 # ===========================================================================
 # v0.3 SHIPPED — items completed during the current v0.3 execution
