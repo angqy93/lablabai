@@ -82,18 +82,29 @@ async def upsert_company(
 
 
 async def find_company_by_name_or_alias(
-    session: AsyncSession, name: str
+    session: AsyncSession,
+    name: str,
+    *,
+    ticker: str | None = None,
 ) -> Company | None:
-    """Case-insensitive lookup by name, search_name, ticker, or alias."""
+    """Case-insensitive lookup by name, search_name, ticker, or alias.
+
+    `ticker` (if given) is an additional matching path — useful when callers
+    have both the human name AND a ticker symbol and want to disambiguate
+    (e.g. "Samsung" vs "Samsung Heavy Industries"). Matches that hit on
+    ticker OR name/alias are both returned (name wins on tie via order of
+    clauses).
+    """
     norm = _norm(name)
-    stmt = select(Company).where(
-        or_(
-            func.lower(Company.name) == norm,
-            func.lower(Company.search_name) == norm,
-            func.lower(Company.ticker) == norm,
-            Company.aliases.any(name),  # exact alias match
-        )
-    )
+    clauses = [
+        func.lower(Company.name) == norm,
+        func.lower(Company.search_name) == norm,
+        func.lower(Company.ticker) == norm,
+        Company.aliases.any(name),  # exact alias match
+    ]
+    if ticker:
+        clauses.append(func.lower(Company.ticker) == ticker.lower())
+    stmt = select(Company).where(or_(*clauses))
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
