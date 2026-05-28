@@ -90,6 +90,7 @@ async def trigger_scan(req: ScanRequest):
                 company_name=req.company_name,
                 company_ticker=req.company_ticker,
                 additional_companies=req.additional_companies or None,
+                use_picker_only=req.use_picker_only,
             )
             # H2: now that we know the primary, look it up + create the Scan row.
             primary_co = await find_company_by_name_or_alias(

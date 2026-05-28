@@ -186,8 +186,41 @@ async def discover_ecosystem(
     company_name: str,
     company_ticker: str | None,
     additional_companies: list[Company] | None = None,
+    use_picker_only: bool = False,
 ) -> Ecosystem:
-    """Use LLM to identify the company's ecosystem, merge user additions."""
+    """Use LLM to identify the company's ecosystem, merge user additions.
+
+    H6: when `use_picker_only=True` and `additional_companies` is
+    non-empty, skip the LLM call entirely and build the Ecosystem
+    directly from the user's picks. Each pick's `relation_type` field
+    decides which column it lands in (defaults to "adjacent").
+    """
+    # H6: skip the LLM call when the user already curated the picks.
+    if use_picker_only and additional_companies:
+        primary = Company(
+            name=company_name,
+            ticker=company_ticker,
+            search_name=None,
+            relation_type="primary",
+        )
+        eco = Ecosystem(
+            primary_company=primary,
+            competitors=[],
+            customers=[],
+            suppliers=[],
+            adjacent=[],
+        )
+        for c in additional_companies:
+            if c.relation_type == "competitor":
+                eco.competitors.append(c)
+            elif c.relation_type == "customer":
+                eco.customers.append(c)
+            elif c.relation_type == "supplier":
+                eco.suppliers.append(c)
+            else:
+                eco.adjacent.append(c)
+        return eco
+
     raw = await _run_agent_once(
         ecosystem_agent,
         f"Identify the supply-chain ecosystem for {company_name}"

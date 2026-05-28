@@ -228,6 +228,10 @@ class ScanRequest(BaseModel):
         default_factory=list,
         description="Extra companies the user wants included in the scan",
     )
+    # H6: when true, skip the ecosystem_agent LLM call and build the
+    # Ecosystem directly from additional_companies. Frontend should set
+    # this true whenever the user came from the /ecosystem picker.
+    use_picker_only: bool = False
 
 
 class ScanStatus(BaseModel):
