@@ -26,8 +26,8 @@ async def main() -> None:
     started = time.time()
     seen_events: list[tuple[float, str]] = []
 
-    print(f"POST /api/scan body={json.dumps(body)}")
-    print("-" * 70)
+    print(f"POST /api/scan body={json.dumps(body)}", flush=True)
+    print("-" * 70, flush=True)
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
         try:
@@ -53,7 +53,7 @@ async def main() -> None:
                             preview = json.dumps(data)[:200]
                         except Exception:
                             preview = data_str[:200]
-                        print(f"[{elapsed:6.1f}s] {event_name:18s} | {preview}")
+                        print(f"[{elapsed:6.1f}s] {event_name:18s} | {preview}", flush=True)
                         if event_name == "complete":
                             break
                         # Bail on first error so we see it cleanly.
