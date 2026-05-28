@@ -5,6 +5,7 @@ Use these from API handlers and services instead of raw SQL.
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 from typing import Any
 
@@ -81,6 +82,14 @@ async def upsert_company(
     return company
 
 
+# J4: tiny in-process TTL cache for Company-name lookups. On Neon free-tier
+# cold the 4-clause OR + alias array probe takes ~13s; 6 dashboard endpoints
+# each calling it tornadoes the page load. Cache lookups by lowercase
+# (name, ticker) -> company_id for 60s. Hit path becomes a PK fetch (<1ms).
+_COMPANY_ID_CACHE: dict[tuple[str, str | None], tuple[int, float]] = {}
+_COMPANY_ID_CACHE_TTL = 60.0
+
+
 async def find_company_by_name_or_alias(
     session: AsyncSession,
     name: str,
@@ -96,6 +105,18 @@ async def find_company_by_name_or_alias(
     clauses).
     """
     norm = _norm(name)
+    cache_key = (norm, ticker.lower() if ticker else None)
+    now = time.monotonic()
+    hit = _COMPANY_ID_CACHE.get(cache_key)
+    if hit is not None:
+        company_id, expires = hit
+        if expires > now:
+            company = await session.get(Company, company_id)
+            if company is not None:
+                return company
+        # Expired or row vanished — fall through to a fresh lookup.
+        _COMPANY_ID_CACHE.pop(cache_key, None)
+
     clauses = [
         func.lower(Company.name) == norm,
         func.lower(Company.search_name) == norm,
@@ -106,7 +127,10 @@ async def find_company_by_name_or_alias(
         clauses.append(func.lower(Company.ticker) == ticker.lower())
     stmt = select(Company).where(or_(*clauses))
     result = await session.execute(stmt)
-    return result.scalar_one_or_none()
+    company = result.scalar_one_or_none()
+    if company is not None and company.id is not None:
+        _COMPANY_ID_CACHE[cache_key] = (company.id, now + _COMPANY_ID_CACHE_TTL)
+    return company
 
 
 async def list_companies_with_latest_scan(

@@ -18,10 +18,13 @@ async def get_companies(session: AsyncSession = Depends(get_session)):
     return {"companies": rows}
 
 
-# H12: cheap endpoint that opens one Neon connection so the next real
-# request hits a warm pool. Frontend pings this on landing-page mount
-# so navigating to /dashboard isn't a 30-60s cold spin.
+# H12 + J4: cheap endpoint that opens one Neon connection AND touches the
+# companies + dashboard_snapshots tables so their page caches warm too.
+# Frontend pings on landing + during long-running scans so the post-scan
+# dashboard load doesn't hit 30-60s cold spin.
 @router.get("/warmup")
 async def warmup(session: AsyncSession = Depends(get_session)):
     await session.execute(text("SELECT 1"))
+    await session.execute(text("SELECT 1 FROM companies LIMIT 1"))
+    await session.execute(text("SELECT 1 FROM dashboard_snapshots LIMIT 1"))
     return {"ok": True}
