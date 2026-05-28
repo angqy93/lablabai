@@ -50,6 +50,7 @@ from app.services.scan_persistence import (
     persist_synthesis,
     upsert_company_scan,
 )
+from app.services.dashboard_snapshot import build_dashboard_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -509,6 +510,22 @@ async def trigger_scan(req: ScanRequest):
                 await session.commit()
             except Exception:
                 logger.exception("Finalize scan failed")
+                await session.rollback()
+
+        # J2: materialise the dashboard snapshot for the primary so the
+        # /api/dashboard endpoint serves <500ms reads after this scan.
+        if db_scan_id is not None and primary_id is not None:
+            try:
+                snap = await build_dashboard_snapshot(
+                    session, scan_id=db_scan_id, primary_id=primary_id
+                )
+                await session.commit()
+                yield _sse("snapshot_built", {
+                    "snapshot_id": snap.id,
+                    "scan_date": snap.scan_date.isoformat(),
+                })
+            except Exception:
+                logger.exception("Build dashboard snapshot failed")
                 await session.rollback()
 
         # ── Done ──
