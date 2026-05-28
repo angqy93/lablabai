@@ -63,6 +63,20 @@ async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str,
     return lookup
 
 
+@router.post("/ecosystem/{company}/discover")
+async def force_rediscover(
+    company: str, session: AsyncSession = Depends(get_session)
+):
+    """G7: force-rerun ecosystem_agent for `company`, replacing all prior
+    LLM-discovered edges so reasons backfill on next GET."""
+    primary = await find_company_by_name_or_alias(session, company)
+    if primary is None:
+        raise HTTPException(status_code=404, detail=f"Company not found: {company}")
+    result = await discover_and_persist(session, primary, force=True)
+    # Reuse the GET handler to return the fresh shape.
+    return await get_ecosystem_for(company=company, session=session)
+
+
 @router.get("/ecosystem/{company}")
 async def get_ecosystem_for(
     company: str, session: AsyncSession = Depends(get_session)

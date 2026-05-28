@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, ArrowRight, Plus } from "lucide-react";
+import { ArrowLeft, ArrowRight, Plus, RefreshCcw } from "lucide-react";
 
 import { api } from "@/lib/api";
 import { getEcosystemSelection, setEcosystemSelection } from "@/lib/storage";
@@ -24,6 +24,7 @@ function EcosystemContent() {
   const [data, setData] = useState<EcosystemResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [rediscovering, setRediscovering] = useState(false);
   const [selection, setSelection] = useState<StoredEcosystemSelection>(() => ({
     competitors: [],
     customers: [],
@@ -131,6 +132,20 @@ function EcosystemContent() {
     router.push(`/dashboard?company=${encodeURIComponent(primaryName)}`);
   }
 
+  // G7: force ecosystem_agent to re-run; replaces all prior peers + reasons.
+  async function rediscover() {
+    if (!primaryName || rediscovering) return;
+    setRediscovering(true);
+    try {
+      const fresh = await api.rediscoverEcosystem(primaryName);
+      setData(fresh);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRediscovering(false);
+    }
+  }
+
   if (loading) {
     return (
       <CenteredMessage
@@ -151,12 +166,26 @@ function EcosystemContent() {
     <main className="max-w-6xl mx-auto px-8 py-10">
       <header className="flex items-center justify-between mb-8">
         <Brand />
-        <button
-          onClick={() => router.back()}
-          className="btn-ghost flex items-center gap-2"
-        >
-          <ArrowLeft size={14} /> Back
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={rediscover}
+            disabled={rediscovering}
+            className="btn-ghost flex items-center gap-2 disabled:opacity-60"
+            title="Re-run AI ecosystem discovery — replaces current peers."
+          >
+            <RefreshCcw
+              size={14}
+              className={rediscovering ? "animate-spin" : undefined}
+            />
+            {rediscovering ? "Re-discovering…" : "Re-discover"}
+          </button>
+          <button
+            onClick={() => router.back()}
+            className="btn-ghost flex items-center gap-2"
+          >
+            <ArrowLeft size={14} /> Back
+          </button>
+        </div>
       </header>
 
       {data.discovered_now ? (
