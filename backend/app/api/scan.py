@@ -112,7 +112,7 @@ async def trigger_scan(req: ScanRequest):
                         primary_id=primary_id,
                         additional_companies=req.additional_companies,
                     )
-                except Exception:
+                except (Exception, asyncio.CancelledError):
                     logger.exception("Persist picker ecosystem failed")
             # J7: snapshot the user's picker selection on the Scan row so the
             # dashboard sidebar + EcosystemMap can render the exact peer set
@@ -153,7 +153,7 @@ async def trigger_scan(req: ScanRequest):
                 "adjacent": [c.model_dump() for c in ecosystem.adjacent],
                 "total_companies": len(ecosystem.all_companies()),
             })
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             logger.exception("Ecosystem discovery failed")
             yield _sse("error", {"phase": "ecosystem", "message": str(exc)})
             yield _sse("complete", {"scan_id": sse_scan_id, "status": "failed"})
@@ -202,7 +202,7 @@ async def trigger_scan(req: ScanRequest):
                 try:
                     sigs = await extract_signals_for_company(scrape_data)
                     return scrape_data, sigs, None
-                except Exception as e:
+                except (Exception, asyncio.CancelledError) as e:
                     return scrape_data, {}, e
 
         analysis_tasks = [
@@ -242,7 +242,7 @@ async def trigger_scan(req: ScanRequest):
                     if co and co.id:
                         company_name_to_id[company_name] = co.id
                     await session.commit()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.exception("Persist company_scan failed for %s", company_name)
                 await session.rollback()
 
@@ -380,7 +380,7 @@ async def trigger_scan(req: ScanRequest):
                                 **sigs,
                                 "discovered": True,
                             })
-                        except Exception as exc:
+                        except (Exception, asyncio.CancelledError) as exc:
                             logger.warning("Follow-up company %s failed: %s", new_co.name, exc)
 
                     # Re-emit updated ecosystem
@@ -402,7 +402,7 @@ async def trigger_scan(req: ScanRequest):
                     "signals_enriched": len(followup_results["enriched_signals"]),
                 })
 
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 logger.exception("Follow-up round %d failed", round_num)
                 yield _sse("error", {"phase": "followup", "message": str(exc)})
                 break
@@ -416,7 +416,7 @@ async def trigger_scan(req: ScanRequest):
                 corroborations=corroborations,
             )
             yield _sse("summary", summary)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             logger.exception("Synthesis failed")
             yield _sse("error", {"phase": "synthesis", "message": str(exc)})
             summary = None
@@ -432,7 +432,7 @@ async def trigger_scan(req: ScanRequest):
                 if not verification.get("verified", True) and verification.get("adjusted_summary"):
                     summary = verification["adjusted_summary"]
                     yield _sse("summary", {**summary, "adjusted": True})
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 logger.exception("Verification failed")
                 yield _sse("error", {"phase": "verification", "message": str(exc)})
 
@@ -448,7 +448,7 @@ async def trigger_scan(req: ScanRequest):
                     company_name_to_id=company_name_to_id,
                 )
                 await session.commit()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.exception("Persist synthesis failed")
                 await session.rollback()
 
@@ -459,7 +459,7 @@ async def trigger_scan(req: ScanRequest):
             narratives = await generate_narratives(all_signals)
             for company_name, payload in narratives.items():
                 yield _sse("narrative", {"company_name": company_name, **payload})
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             logger.exception("Narrative generation failed")
             yield _sse("error", {"phase": "narrative", "message": str(exc)})
 
@@ -470,7 +470,7 @@ async def trigger_scan(req: ScanRequest):
                     session, scan_id=db_scan_id, narratives=narratives
                 )
                 await session.commit()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.exception("Persist narratives failed")
                 await session.rollback()
 
@@ -503,7 +503,7 @@ async def trigger_scan(req: ScanRequest):
             peer_exposures = await peers_task
             yield _sse("derived_plays", derived)
             yield _sse("peer_exposures", peer_exposures)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             logger.exception("Propagation failed")
             yield _sse("error", {"phase": "propagation", "message": str(exc)})
 
@@ -518,7 +518,7 @@ async def trigger_scan(req: ScanRequest):
                     company_name_to_id=company_name_to_id,
                 )
                 await session.commit()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.exception("Persist propagation failed")
                 await session.rollback()
 
@@ -529,7 +529,7 @@ async def trigger_scan(req: ScanRequest):
                     session, scan_id=db_scan_id, status="completed"
                 )
                 await session.commit()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.exception("Finalize scan failed")
                 await session.rollback()
 
@@ -545,7 +545,7 @@ async def trigger_scan(req: ScanRequest):
                     "snapshot_id": snap.id,
                     "scan_date": snap.scan_date.isoformat(),
                 })
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.exception("Build dashboard snapshot failed")
                 await session.rollback()
 

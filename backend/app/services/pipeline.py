@@ -101,6 +101,13 @@ async def _run_agent_once(agent, message: str) -> str:
     except asyncio.TimeoutError:
         logger.error("LLM timeout after %ds for agent %s", LLM_TIMEOUT, agent.name)
         return ""
+    except asyncio.CancelledError:
+        # J8: ADK / litellm sometimes surface transient upstream failures
+        # (Azure 500, network blip) as CancelledError. The pipeline must
+        # NOT die from a single agent's hiccup — return empty and let the
+        # caller's _parse_json default kick in, same as a timeout.
+        logger.error("LLM cancelled (likely upstream API issue) for agent %s", agent.name)
+        return ""
 
 
 def _filter_low_confidence(company_signals: dict) -> dict:
