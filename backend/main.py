@@ -22,6 +22,7 @@ from app.api.calibration import router as calibration_router
 from app.api.catalysts import router as catalysts_router
 from app.api.companies import router as companies_router
 from app.api.dashboard import router as dashboard_router
+from app.api.derived import router as derived_router
 from app.api.diff import router as diff_router
 from app.api.directory import router as directory_router
 from app.api.ecosystem import router as ecosystem_router
@@ -68,6 +69,7 @@ app.include_router(admin_router)
 app.include_router(directory_router)
 app.include_router(calibration_router)
 app.include_router(catalysts_router)
+app.include_router(derived_router)
 
 
 @app.get("/health")

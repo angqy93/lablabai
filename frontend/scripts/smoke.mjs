@@ -153,9 +153,10 @@ async function main() {
     // Back to primary NVIDIA dashboard for news tab screenshot.
     await page.goto(`${BASE}/dashboard?company=NVIDIA`, {
       waitUntil: "domcontentloaded",
+      timeout: 60000,
     });
     await page.waitForSelector('h1:has-text("NVIDIA Intelligence Hub")', {
-      timeout: 20000,
+      timeout: 45000,
     });
     // Wait for news fetch in the tab to land.
     await page

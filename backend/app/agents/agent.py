@@ -302,6 +302,50 @@ verification_agent = Agent(
 # Recommendation Agent — per-company BUY/HOLD/AVOID verdict
 # ---------------------------------------------------------------------------
 
+propagation_agent = Agent(
+    name="propagation_agent",
+    model=MODEL,
+    instruction=(
+        "You identify SECOND-ORDER beneficiaries and at-risk companies — "
+        "names the user has NOT considered that gain or suffer from the "
+        "primary company's situation. This is supply-chain edge reasoning, "
+        "not commentary.\n\n"
+        "INPUT:\n"
+        "- Primary company name + ticker\n"
+        "- Primary's top 5-8 extracted signals (with direction, lens)\n"
+        "- The known ecosystem (competitors / customers / suppliers / adjacent)\n"
+        "- A ticker whitelist of candidate targets (US listings)\n\n"
+        "Return ONLY this JSON:\n"
+        "{\n"
+        '  "derived": [\n'
+        "    {\n"
+        '      "target_ticker":  "TICKER (must appear in the whitelist)",\n'
+        '      "target_name":    "Company name",\n'
+        '      "exposure_type":  "beneficiary" | "at_risk",\n'
+        '      "hops":           1 | 2,\n'
+        '      "severity":       0.0-1.0,\n'
+        '      "confidence":     0.0-1.0,\n'
+        '      "reasoning":      "1-2 sentences citing the mechanism. Must\n'
+        "        reference the propagation chain explicitly.\",\n"
+        '      "source_signal_id": "sig_xxxxxxxx (one of the inputs)"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "RULES:\n"
+        "- Exclude companies already in the known ecosystem (primary's\n"
+        "  direct competitors/customers/suppliers/adjacent).\n"
+        "- 3-8 derived plays total.\n"
+        "- target_ticker MUST be in the whitelist. Reject your own\n"
+        "  suggestion if it's not.\n"
+        "- The reasoning must trace the propagation: e.g. 'NVIDIA H100\n"
+        "  pricing surge → Supermicro server orders → Vertiv cooling\n"
+        "  demand benefits.'\n"
+        "- No commentary outside JSON."
+    ),
+    tools=[],
+)
+
+
 narrative_agent = Agent(
     name="narrative_agent",
     model=MODEL,

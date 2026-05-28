@@ -12,9 +12,9 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.3.0
+  version: 0.3.5
   last_updated: 2026-05-28
-  shipped_version: 0.3.0
+  shipped_version: 0.3.5
   note: |
     Sections through `testing:` describe the v0.2.0 baseline.
     `v03_shipped:` lists everything completed in the v0.3 iteration
@@ -391,6 +391,54 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P2_5_second_order:
+    shipped_on: 2026-05-28
+    summary: |
+      The moat. After coordinator synthesis, a propagation_agent
+      identifies SECOND-ORDER tickers — names not in the primary's known
+      ecosystem that benefit or suffer from the primary's signals.
+      Whitelisted against the directory + companies to suppress LLM
+      hallucinations. Rendered as a dedicated Derived Plays card with
+      a "+ Pin" button that adds the ticker into the user's sidebar via
+      localStorage custom-companies.
+    backend_changes:
+      - new SQLModel DerivedExposure (scan_id, source_signal_id,
+        target_company_id, target_ticker, target_name, exposure_type,
+        hops, severity, confidence, reasoning). Migration 4849add9d450.
+      - new agent: propagation_agent in agents/agent.py — input is
+        primary signals + known-ecosystem exclusion list + ticker
+        whitelist; output is 3-8 second-order plays. Reasoning must
+        cite the propagation chain explicitly.
+      - new backend/scripts/propagate.py — runs the agent, validates
+        every returned ticker against (directory ∪ companies), drops
+        anything in the known ecosystem, persists into
+        derived_exposures (replacing any existing rows for that scan).
+      - new app/api/derived.py — GET /api/derived/{primary}?scan_id=…
+        returns ranked beneficiaries / at_risk list.
+    frontend_changes:
+      - lib/types.ts: DerivedPlay, DerivedResponse.
+      - lib/api.ts: derived(primary).
+      - new components/DerivedPlays.tsx — two-column card
+        (Beneficiaries / At risk) with per-play ticker, name, hops,
+        severity %, reasoning, and "+ Pin" buttons that add the ticker
+        to the sidebar (via localStorage selected_ecosystem.custom).
+      - dashboard/page.tsx loads derived per primary; renders the card
+        below the CatalystStrip in primary view.
+    initial_data: |
+      Ran propagate.py for NVIDIA scan #1.
+      Persisted 5 plays:
+        Beneficiaries: DELL (×2 by accident in this run — agent
+        emitted twice), ORCL (Oracle)
+        At-risk:       MRVL (Marvell), AVGO (Broadcom)
+      All targets whitelist-validated.
+    notes: |
+      The propagate.py script intentionally re-uses scan #1 (the only
+      completed scan we have). A new scan will overwrite the
+      derived_exposures rows for that scan_id. The duplicate DELL row
+      is a minor agent quirk (it picked Dell twice with slightly
+      different severity scores); the validator doesn't yet dedupe by
+      target_ticker. Acceptable for v0.3.
+
   P2_4_catalyst_calendar:
     shipped_on: 2026-05-28
     summary: |

@@ -3,6 +3,7 @@ import type {
   CalibrationResponse,
   CatalystsResponse,
   CompanyListResponse,
+  DerivedResponse,
   DiffResponse,
   DirectoryResponse,
   EcosystemResponse,
@@ -78,6 +79,8 @@ export const api = {
     getJSON<CatalystsResponse>(
       `/api/catalysts/${encodeURIComponent(company)}?window_days=${windowDays}`
     ),
+  derived: (primary: string) =>
+    getJSON<DerivedResponse>(`/api/derived/${encodeURIComponent(primary)}`),
   directory: (q: string, opts: { curatedOnly?: boolean; limit?: number } = {}) => {
     const params = new URLSearchParams();
     params.set("q", q);
