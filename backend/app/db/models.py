@@ -125,6 +125,13 @@ class Scan(SQLModel, table=True):
     peer_exposures: dict[str, Any] | None = Field(
         default=None, sa_column=Column(JSONB, nullable=True)
     )
+    # J7: snapshot of the user's picker selection at scan-launch time.
+    # Shape: {"competitors":[name,...], "customers":[...], "suppliers":[...],
+    # "adjacent":[...]}. Read by /api/ecosystem to filter sidebar + map to
+    # the same peers the user actually picked. NULL for legacy scans.
+    picker_selection: dict[str, Any] | None = Field(
+        default=None, sa_column=Column(JSONB, nullable=True)
+    )
 
 
 class CompanyScan(SQLModel, table=True):
