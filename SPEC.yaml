@@ -12,9 +12,9 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.4.0
+  version: 0.5.0
   last_updated: 2026-05-28
-  shipped_version: 0.4.0
+  shipped_version: 0.5.0
   note: |
     Sections through `testing:` describe the v0.2.0 baseline.
     `v03_shipped:` lists everything completed in the v0.3 iteration
@@ -2131,6 +2131,98 @@ v05_global_notes:
     - scan_narratives_and_derived_plays.py (G4)
     - ecosystem_edge_reason_and_peer_exposures.py (G6 — combined:
       ecosystem_edges.reason + scans.peer_exposures)
+
+# ===========================================================================
+# v0.5 SHIPPED — implementation completed 2026-05-28
+# ===========================================================================
+v05_shipped:
+  shipped_on: 2026-05-28
+  summary: |
+    All 8 v0.5 items (G1-G8) landed across 9 commits on master. Frontend
+    smoke (frontend/scripts/smoke.mjs, SMOKE_BASE=http://127.0.0.1:3000)
+    renders all v0.4 screens plus the new /scanning route with zero
+    console / page errors. Explicit v0.5 assertions pass:
+      hasPeerImpactMap=true, hasOldEcosystemMap=false, leakedSigIds=[].
+    The dashboard now leads with the Peer Impact Map; MasterBrief chips
+    show readable signal headlines instead of sig_* codes; the /ecosystem
+    page exposes Re-discover and Start scan controls.
+  per_feature:
+    G1: |
+      bright_data.py _execute_query_inner SERP branch rewritten:
+      emits SERP snippet result + browser_fetch'd article results
+      (depth=1/2/3 by intensity). execute_queries dedupes by URL.
+      MAX_CONCURRENT 5 -> 8. pipeline.scrape_company result cap 50 -> 100.
+      ScrapeQuery gained serp_scrape_depth field.
+    G2: |
+      backend/app/services/deep_fetch.py deleted. extract_signals_for_
+      company drops the DEEP-FETCHED block. NewsItem.full_text* columns
+      removed and dropped via alembic c3a1e8d27f60.
+    G3: |
+      analyst_agent.instruction extended with SOURCE DIVERSITY +
+      INPUT TYPES sections so SERP snippets vs full-article scrapes
+      get weighted differently.
+    G4: |
+      pipeline.py gained generate_narratives (Phase 4.75) + find_derived_
+      plays + find_peer_exposures (Phase 4.8, parallel asyncio tasks).
+      propagation_agent prompt branched on "INPUT MODE: discover|peers".
+      scan.py SSE now emits narrative / derived_plays / peer_exposures
+      events. Scan model gained 3 JSONB columns via alembic d4b8e2a91f73.
+      Live SSE path wired; persistence into Scan.* columns still
+      requires synthesize_scan.py update — TODO follow-up.
+    G5: |
+      /api/brief builds a signal_lookup across all CompanyScans and
+      returns supporting_signals as ResolvedSignal[] (signal_id +
+      headline + lens_id + direction + confidence). MasterBrief renders
+      readable chips for bottlenecks and contradictions. Smoke asserts
+      no sig_[a-f0-9]{6,} string remains in the visible DOM.
+    G6: |
+      EcosystemEdge.reason column added (alembic e7c5f2b81a44).
+      ecosystem_agent prompt updated to emit per-peer reason (≤15
+      words). ecosystem_discovery persists + trims it. /api/ecosystem
+      attaches edge.reason + exposure block (resolved via signal_lookup)
+      to each peer. EcosystemMap.tsx deleted; PeerImpactMap.tsx +
+      PeerExposureBlurb.tsx replace it on the dashboard. /ecosystem
+      checkbox page renders reasons as subtitles. Sidebar gained a
+      .sidebar-scroll class (globals.css) that hides scrollbar chrome.
+    G7: |
+      POST /api/ecosystem/{company}/discover endpoint added with
+      force=True semantics — deletes prior EcosystemEdge(primary_id=*)
+      rows and re-runs ecosystem_agent. /ecosystem page header gained
+      a "Re-discover" button.
+    G8: |
+      scan.py emits an up-front scan_started SSE event with
+      {scan_id, company_name, company_ticker, intensity}.
+      frontend/lib/sse.ts: minimal SSE parser. frontend/lib/api.ts:
+      startScanStream(body) -> Response. New components/ScanTrigger.tsx
+      mounted at the bottom of /ecosystem (intensity segmented control,
+      custom keywords input, Start scan button). New /scanning page
+      reads the stored request from sessionStorage, opens the SSE
+      stream, and renders 9 phase rows as the events arrive. Auto-
+      redirects to /dashboard on complete.
+  rescan_required_to_fully_manifest: |
+    - G1 only changes scraping for FUTURE scans. To see article-body
+      raw_content, kick a fresh scan via the new ScanTrigger.
+    - G3 takes effect on next scan (prompt change).
+    - G4 narrative + propagation phases run on every NEW scan; existing
+      Scan rows do not get backfilled (Scan.narratives /
+      derived_plays / peer_exposures stay NULL until a fresh scan).
+    - G6 peer reasons only appear after running G7 Re-discover (or
+      after a fresh discovery for a brand-new primary). Peer
+      exposures appear only after a fresh scan.
+  migrations_applied:
+    - c3a1e8d27f60_drop_news_items_full_text.py (G2)
+    - d4b8e2a91f73_scan_narratives_and_derived_and_peer_jsonb.py (G4)
+    - e7c5f2b81a44_ecosystem_edge_reason.py (G6)
+  followups:
+    - Persist narrative_agent + propagation outputs into
+      Scan.narratives / derived_plays / peer_exposures columns
+      from the live SSE path (currently writes only via
+      scripts/synthesize_scan.py).
+    - /api/summary + /api/recommendation should prefer the new JSONB
+      columns over the lazy LLM fallback. The reads default to the
+      live LLM call today.
+    - npm flagged Next 15.1.6 CVE-2025-66478 — bump before any public
+      deploy.
 
 # ===========================================================================
 # v0.3 SHIPPED — items completed during the current v0.3 execution
