@@ -2472,16 +2472,205 @@ v06_plan:
       - SSE validation script (scripts/test_scan_sse.py) runs past
         scrape phase without TypeError. Validated 2026-05-28.
 
+  H6_use_picker_only_skip_discovery:
+    priority: P0
+    status: planned
+    estimated_hours: 0.5
+    title: skip ecosystem_agent when the user already curated picks
+    spec: |
+      # PROBLEM (measured 2026-05-28)
+      A 4-company pick (NVIDIA + 3 peers) ran a scan against 24-27
+      companies, taking ~30+ min. Trace:
+        1. POST /api/scan with additional_companies=[3 peers]
+        2. pipeline.discover_ecosystem ALWAYS calls ecosystem_agent
+           regardless of additional_companies. Agent returns ~18-20
+           peers it thought of independently.
+        3. additional_companies gets APPENDED (not merged) to the
+           agent's output. Total: ~20 + 3 = 23 + primary = 24.
+        4. Name collisions ("Advanced Micro Devices" pick vs LLM's
+           "Advanced Micro Devices, Inc.") aren't deduped -> 4 wasted
+           scrapes + analyst calls + DB unique-constraint violations
+           on upsert_company_scan.
+      Net: user picks 4, scan processes 24. Wrong contract.
+
+      # DECISION
+      Add `use_picker_only: bool = False` to ScanRequest. When the
+      frontend ScanTrigger sends this true (the natural case when the
+      user came from the /ecosystem picker), the backend:
+        1. SKIPS ecosystem_agent entirely (zero LLM calls in phase 1).
+        2. Builds the Ecosystem dataclass directly from additional_
+           companies, slotting each into competitors/customers/
+           suppliers/adjacent by the relation_type provided per entry
+           (see H9 for the frontend plumbing).
+        3. Adds the primary as Ecosystem.primary_company.
+      When use_picker_only=False (or additional_companies is empty),
+      keep today's behavior — discover_ecosystem runs as before.
+
+      # FILES AFFECTED
+      - backend/app/models/schemas.py:
+          - ScanRequest gains `use_picker_only: bool = False`.
+          - Company gains optional `relation_type: str | None = None`
+            on the input side so additional_companies entries can
+            carry their column.
+      - backend/app/services/pipeline.py:
+          - discover_ecosystem accepts a `use_picker_only` kwarg.
+            When true + additional_companies non-empty, skip the LLM
+            call and build Ecosystem from picks directly.
+
+      # ACCEPTANCE
+      - POST /api/scan with use_picker_only=true and 3 additional_
+        companies results in exactly 4 `scrape_done` events (primary
+        + 3 picks). Validated via test_h2_persistence.py.
+      - Ecosystem phase SSE event reports total_companies=4.
+      - Time spent in phase=ecosystem is < 5s (vs ~40s for the LLM
+        call today).
+
+  H7_real_upsert_company_scan:
+    priority: P0
+    status: planned
+    estimated_hours: 0.3
+    title: upsert_company_scan must actually upsert, not insert
+    spec: |
+      # PROBLEM (measured 2026-05-28)
+      scan_persistence.upsert_company_scan does plain INSERT:
+          cs = CompanyScan(scan_id=..., company_id=..., ...)
+          session.add(cs)
+          await session.flush()
+      The DB has a unique constraint uq_scan_company on
+      (scan_id, company_id). When the same company arrives twice in
+      one scan — from H6's collision case OR from follow-up deep_dives
+      re-analyzing an existing company — the second insert raises
+      UniqueViolationError. The try/except in scan.py rolls back and
+      moves on, silently dropping the enriched data.
+
+      # DECISION
+      Switch to Postgres dialect ON CONFLICT DO UPDATE on the
+      (scan_id, company_id) index:
+          stmt = (
+              pg_insert(CompanyScan.__table__)
+              .values(row)
+              .on_conflict_do_update(
+                  index_elements=["scan_id", "company_id"],
+                  set_={
+                    "raw_results": pg_insert.excluded.raw_results,
+                    "extracted_signals": pg_insert.excluded.extracted_signals,
+                    "summary_cards": pg_insert.excluded.summary_cards,
+                    "result_count": pg_insert.excluded.result_count,
+                    "cached_at": pg_insert.excluded.cached_at,
+                  },
+              )
+              .returning(CompanyScan.__table__.c.id)
+          )
+      Then DELETE existing news_items rows for (scan_id, company_id)
+      before bulk-inserting fresh rows. Effect: second-arrival
+      enrichments REPLACE the earlier shallow data with the deeper
+      data; no crash; one DB row per (scan_id, company_id).
+
+      # FILES AFFECTED
+      - backend/app/services/scan_persistence.py:
+          - upsert_company_scan: switch to pg_insert + on_conflict_do_
+            update; delete news_items before bulk-insert.
+
+      # ACCEPTANCE
+      - A scan with intentionally duplicated additional_companies
+        (e.g. NVDA picked twice as "AMD" and "Advanced Micro Devices")
+        completes without UniqueViolationError in the backend log.
+      - When follow-up deep-dives an already-analyzed company, the
+        CompanyScan row's extracted_signals reflects the enriched
+        post-deep-dive set, not the original shallow one.
+
+  H8_cap_followup_deep_dives:
+    priority: P1
+    status: planned
+    estimated_hours: 0.1
+    title: cap follow-up deep_dives at 3 per round
+    spec: |
+      # PROBLEM
+      followup_agent can request unbounded deep_dives per round.
+      In 2026-05-28's validation run, round 1 deep-dived Intel,
+      Microsoft, TSMC, NVIDIA (4 companies). Each deep-dive runs a
+      full scrape + analyst pass = ~3 min each. Scan time grows
+      unpredictably.
+
+      # DECISION
+      Clamp the deep_dives list to the first 3 entries in scan.py
+      right after followup_plan returns:
+          deep_dives = (followup_plan.get("deep_dives") or [])[:3]
+          followup_plan["deep_dives"] = deep_dives
+      Per-round cap, applied to both round 1 and round 2.
+      new_companies stays uncapped — user flagged it as the "key
+      highlight" of follow-up research.
+
+      # FILES AFFECTED
+      - backend/app/api/scan.py: apply the slice in the followup loop.
+
+      # ACCEPTANCE
+      - In a scan where the agent would have requested 5 deep-dives,
+        the SSE log shows at most 3 followup_scrape events of type
+        deep_dive per round.
+
+  H9_frontend_sends_relation_type:
+    priority: P0
+    status: planned
+    estimated_hours: 0.3
+    title: ScanTrigger passes relation_type per additional_companies entry
+    spec: |
+      # PROBLEM
+      H6's use_picker_only mode needs to know which column (competitor
+      /customer/supplier/adjacent) each user pick belongs to so it can
+      build the Ecosystem dataclass cleanly. Today's POST body has
+      additional_companies as [{name, ticker}] only — no relation hint.
+
+      # DECISION
+      Two-layer change:
+        1. Frontend ScanTrigger.tsx already receives selectedCompanies
+           categorized by RelationType in the /ecosystem page state.
+           Plumb the relation_type into each StartScanRequest entry:
+              additional_companies: selectedCompanies.map((c) => ({
+                name: c.name,
+                ticker: c.ticker ?? null,
+                relation_type: c.relation_type ?? null,
+              }))
+        2. Frontend /ecosystem/page.tsx selectedCompanies memo gains a
+           `relation_type` field per entry (already known from which
+           bucket the user ticked).
+        3. Frontend lib/types.ts: StartScanRequest's
+           additional_companies entries gain optional relation_type.
+        4. Backend models/schemas.py Company already supports
+           relation_type — frontend just needs to populate it.
+      ScanTrigger also defaults use_picker_only=true since the user
+      came from the /ecosystem picker (the only entry point to this
+      component).
+
+      # FILES AFFECTED
+      - frontend/lib/types.ts: StartScanRequest typing update.
+      - frontend/components/ScanTrigger.tsx: include relation_type +
+        set use_picker_only=true.
+      - frontend/app/ecosystem/page.tsx: extend selectedCompanies memo
+        to track relation_type per entry.
+
+      # ACCEPTANCE
+      - Network tab: POST /api/scan body shows each additional_
+        companies entry has relation_type populated.
+      - Backend ecosystem phase SSE event reports 4 peers correctly
+        distributed across competitors/customers/suppliers/adjacent
+        (matching the user's ticks).
+
 # Priority order for v0.6 execution.
 v06_priority_order:
   P0_unblock_demo:
     - H1 news template coverage (0.25h) — shipped
     - H5 find_company ticker kwarg (0.1h) — shipped
-    - H2 persistence wiring (1.0h) — NEXT
-    - H3 parallel analyst calls (0.5h)
-  P1_speedup:
-    - H4 batch DB I/O in scrape (0.5h)
-  total_estimated: 2.35h (1.65h remaining)
+    - H2 persistence wiring (1.0h) — shipped
+    - H3 parallel analyst calls (0.5h) — shipped
+    - H7 real upsert_company_scan (0.3h) — NEXT
+    - H6 use_picker_only skip discovery (0.5h)
+    - H9 frontend sends relation_type (0.3h)
+  P1_speedup_and_bounds:
+    - H8 cap follow-up deep_dives at 3 (0.1h)
+    - H4 batch DB I/O in scrape (0.5h) — deferred until 18+ company
+      scans become common
+  total_estimated: 3.55h (1.2h remaining after H6-H9)
 
 # Notes that apply to v0.6 overall — read before executing.
 v06_global_notes:
