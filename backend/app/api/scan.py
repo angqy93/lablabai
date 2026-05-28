@@ -13,6 +13,7 @@ Flow:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -153,43 +154,31 @@ async def trigger_scan(req: ScanRequest):
             "message": f"Analyzing {len(scraped)} companies...",
         })
 
+        # H3: parallelize analyst LLM calls bounded to 6. Each task runs
+        # extract_signals_for_company; results arrive via as_completed.
+        # DB persistence + SSE yield stay serial in the main coroutine so
+        # the shared session isn't contested.
         all_signals: list[dict] = []
         company_name_to_id: dict[str, int] = {}
-        for scrape_data in scraped:
+        analysis_sem = asyncio.Semaphore(6)
+
+        async def _analyze_one(scrape_data: dict) -> tuple[dict, dict, Exception | None]:
+            async with analysis_sem:
+                try:
+                    sigs = await extract_signals_for_company(scrape_data)
+                    return scrape_data, sigs, None
+                except Exception as e:
+                    return scrape_data, {}, e
+
+        analysis_tasks = [
+            asyncio.create_task(_analyze_one(sd)) for sd in scraped
+        ]
+        for fut in asyncio.as_completed(analysis_tasks):
+            scrape_data, signals, exc = await fut
             company_name = scrape_data["company_name"]
             company_ticker = scrape_data.get("company_ticker")
-            try:
-                signals = await extract_signals_for_company(scrape_data)
-                all_signals.append(signals)
-
-                # Save extracted signals to cache for change detection on next scan
-                await save_extracted_signals(company_name, signals)
-
-                # H2: persist CompanyScan + materialize NewsItem rows for this company.
-                try:
-                    if db_scan_id is not None:
-                        co = await upsert_company_scan(
-                            session,
-                            scan_id=db_scan_id,
-                            company_name=company_name,
-                            company_ticker=company_ticker,
-                            raw_results=scrape_data.get("results") or [],
-                            extracted_signals=signals,
-                        )
-                        if co and co.id:
-                            company_name_to_id[company_name] = co.id
-                        await session.commit()
-                except Exception:
-                    logger.exception("Persist company_scan failed for %s", company_name)
-                    await session.rollback()
-
-                yield _sse("company_result", {
-                    **signals,
-                    "from_cache": scrape_data.get("from_cache", False),
-                })
-            except Exception as exc:
+            if exc is not None:
                 logger.exception("Signal extraction failed for %s", company_name)
-                # Add empty stub so the company isn't invisible in the final summary
                 all_signals.append({
                     "company_name": company_name,
                     "lenses": [],
@@ -199,6 +188,33 @@ async def trigger_scan(req: ScanRequest):
                     "phase": "analysis",
                     "message": f"Failed for {company_name}: {exc}",
                 })
+                continue
+
+            all_signals.append(signals)
+            await save_extracted_signals(company_name, signals)
+
+            # H2: persist CompanyScan + materialize NewsItem rows for this company.
+            try:
+                if db_scan_id is not None:
+                    co = await upsert_company_scan(
+                        session,
+                        scan_id=db_scan_id,
+                        company_name=company_name,
+                        company_ticker=company_ticker,
+                        raw_results=scrape_data.get("results") or [],
+                        extracted_signals=signals,
+                    )
+                    if co and co.id:
+                        company_name_to_id[company_name] = co.id
+                    await session.commit()
+            except Exception:
+                logger.exception("Persist company_scan failed for %s", company_name)
+                await session.rollback()
+
+            yield _sse("company_result", {
+                **signals,
+                "from_cache": scrape_data.get("from_cache", False),
+            })
 
         # ── Phase 3.25: Cross-lens Reinforcement ──
         yield _sse("phase", {
