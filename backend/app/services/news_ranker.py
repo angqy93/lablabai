@@ -380,12 +380,57 @@ def rank_news(
     return scored[:limit]
 
 
+_BULLISH_WORDS = {
+    "surge", "surges", "surging", "soar", "soars", "soaring",
+    "rally", "rallies", "rallying", "bullish", "buy", "upgrade",
+    "upgraded", "all-time high", "ath", "beat", "beats", "outperform",
+    "outperforms", "$1t", "trillion", "record high", "moon", "moonshot",
+    "breakout", "strong", "stronger", "boom", "winning", "win", "wins",
+    "skyrocket", "soared", "jump", "jumps", "surged", "rally",
+}
+_BEARISH_WORDS = {
+    "plunge", "plunges", "plunging", "crash", "crashes", "tank", "tanks",
+    "bearish", "sell", "downgrade", "downgraded", "miss", "misses",
+    "lawsuit", "probe", "investigation", "tariff", "ban", "banned",
+    "weak", "weaker", "worst", "decline", "declines", "drop", "drops",
+    "dropped", "fell", "abandoned", "retires", "loss", "losses",
+    "slump", "slumps", "tumbles", "fears", "concerns", "warning",
+    "warns", "cut", "cuts",
+}
+
+
+def _classify_social_tone(headline: str) -> str:
+    """F3: deterministic lexicon classifier for the Sentiment Pulse.
+
+    Returns "positive" | "negative" | "neutral" based on which lexicon
+    has more hits in the lowercased headline. Ties resolve to neutral.
+    """
+    if not headline:
+        return "neutral"
+    h = headline.lower()
+    pos = sum(1 for w in _BULLISH_WORDS if w in h)
+    neg = sum(1 for w in _BEARISH_WORDS if w in h)
+    if pos > neg:
+        return "positive"
+    if neg > pos:
+        return "negative"
+    return "neutral"
+
+
 def aggregate_sentiment(
     *,
     raw_results: list[dict[str, Any]],
     extracted_signals: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Compute the Sentiment Pulse: volume + tone + viral threads from social items."""
+    """Compute the Sentiment Pulse: volume + tone + viral threads from social items.
+
+    F3: tone uses _classify_social_tone (lexicon) instead of the
+    signal-link-derived direction which was suppressing nearly every
+    item to neutral.
+    F4: volume falls back to scraped_at when published_at is null, so
+    the 30-day strip isn't empty for items the SERP parser couldn't
+    date-stamp.
+    """
     from collections import Counter
     from datetime import date as date_cls, timedelta
 
@@ -397,29 +442,46 @@ def aggregate_sentiment(
         suppress_low_value=False,
     )
 
-    # 30-day volume bucketed by day.
+    # F4: build a {url -> scraped_at} fallback map from the parent ScrapeResults.
+    scraped_at_by_host_path: dict[str, str] = {}
+    for r in raw_results or []:
+        sa = r.get("scraped_at")
+        if not sa:
+            continue
+        # ScrapeResult.url often isn't an article URL; we apply the
+        # scrape timestamp to every news item parsed from it. Simpler:
+        # the rank_news output doesn't carry parent linkage, so we
+        # tag by global "fallback for any social item without date".
+        # Use the most-recent scraped_at as the global fallback.
+        if "_global_latest_scrape" not in scraped_at_by_host_path or sa > scraped_at_by_host_path["_global_latest_scrape"]:
+            scraped_at_by_host_path["_global_latest_scrape"] = sa
+    fallback_date_iso = scraped_at_by_host_path.get("_global_latest_scrape")
+
+    # 30-day volume bucketed by day, with F4 fallback.
     today = datetime.now(timezone.utc).date()
     counts: Counter[date_cls] = Counter()
     for it in items:
-        if it.get("published_at"):
-            try:
-                d = datetime.fromisoformat(it["published_at"]).date()
-                if (today - d).days <= 30:
-                    counts[d] += 1
-            except (ValueError, TypeError):
-                pass
+        date_iso = it.get("published_at") or fallback_date_iso
+        if not date_iso:
+            continue
+        try:
+            d = datetime.fromisoformat(date_iso.replace("Z", "+00:00")).date()
+            if (today - d).days <= 30:
+                counts[d] += 1
+        except (ValueError, TypeError):
+            pass
     volume_30d = [
         {"date": (today - timedelta(days=i)).isoformat(), "count": counts.get(today - timedelta(days=i), 0)}
         for i in range(29, -1, -1)
     ]
 
-    # Tone: aggregate direction across social items (keyword-overlap-driven).
+    # F3: tone via lexicon classifier on the social headlines.
     tone = {"bullish": 0, "bearish": 0, "neutral": 0}
     for it in items:
-        d = it.get("direction") or "neutral"
-        if d == "positive":
+        cls = _classify_social_tone(it.get("headline", ""))
+        if cls == "positive":
             tone["bullish"] += 1
-        elif d == "negative":
+        elif cls == "negative":
             tone["bearish"] += 1
         else:
             tone["neutral"] += 1
