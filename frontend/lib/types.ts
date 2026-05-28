@@ -193,6 +193,7 @@ export interface EcosystemResponse {
   customers: CompanyMeta[];
   suppliers: CompanyMeta[];
   adjacent: CompanyMeta[];
+  discovered_now?: boolean;
 }
 
 export type Direction = "positive" | "negative" | "neutral";
@@ -265,6 +266,13 @@ export interface NewsResponse {
   items: NewsItem[];
   has_data: boolean;
   applied_class_filter?: SourceClass[];
+}
+
+export interface SignalFirstSeenItem {
+  signal_id: string;
+  first_seen_at: string | null;
+  direction: Direction | string;
+  headline: string;
 }
 
 export interface NewsCountsResponse {

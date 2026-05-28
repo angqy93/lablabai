@@ -15,6 +15,7 @@ from app.db.repositories import (
     get_ecosystem,
     get_latest_company_scans_summary,
 )
+from app.services.ecosystem_discovery import discover_and_persist
 
 router = APIRouter(prefix="/api", tags=["ecosystem"])
 
@@ -37,6 +38,21 @@ async def get_ecosystem_for(
         raise HTTPException(status_code=404, detail=f"Company not found: {company}")
 
     groups = await get_ecosystem(session, primary.id)
+
+    # F8: if no seeded edges and we haven't tried LLM discovery yet, run
+    # ecosystem_agent synchronously, persist validated edges, then re-fetch.
+    discovered_now = False
+    total_edges = sum(len(arr) for arr in groups.values())
+    if total_edges == 0 and primary.discovery_attempted_at is None:
+        try:
+            result = await discover_and_persist(session, primary)
+            if (result.get("edges_added") or 0) > 0:
+                discovered_now = True
+                groups = await get_ecosystem(session, primary.id)
+        except Exception:
+            # Stamp anyway so we don't re-fire on every request.
+            pass
+
     all_peer_ids = [c.id for arr in groups.values() for c in arr]
     all_ids = all_peer_ids + [primary.id]
 
@@ -87,4 +103,5 @@ async def get_ecosystem_for(
         "customers":   _project(groups.get("customer", [])),
         "suppliers":   _project(groups.get("supplier", [])),
         "adjacent":    _project(groups.get("adjacent", [])),
+        "discovered_now": discovered_now,
     }

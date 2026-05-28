@@ -43,6 +43,11 @@ class Company(SQLModel, table=True):
         default_factory=_utcnow,
         sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
     )
+    # F8: stamped once when on-demand LLM ecosystem discovery has been attempted,
+    # so we don't re-invoke the agent on every /api/ecosystem load.
+    discovery_attempted_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
 
 
 class EcosystemEdge(SQLModel, table=True):

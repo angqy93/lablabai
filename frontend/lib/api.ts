@@ -9,6 +9,7 @@ import type {
   EcosystemResponse,
   NewsCountsResponse,
   NewsResponse,
+  SignalFirstSeenItem,
   QuotesResponse,
   ReadacrossResponse,
   RecommendationResponse,
@@ -86,6 +87,10 @@ export const api = {
     ),
   derived: (primary: string) =>
     getJSON<DerivedResponse>(`/api/derived/${encodeURIComponent(primary)}`),
+  signalFirstSeen: (company: string) =>
+    getJSON<SignalFirstSeenItem[]>(
+      `/api/signal_first_seen/${encodeURIComponent(company)}`
+    ),
   directory: (q: string, opts: { curatedOnly?: boolean; limit?: number } = {}) => {
     const params = new URLSearchParams();
     params.set("q", q);
