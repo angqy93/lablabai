@@ -95,9 +95,10 @@ function EcosystemContent() {
     selection.adjacent.length +
     selection.custom.length;
 
-  // G8: hydrate selected names back into CompanyMeta so ScanTrigger can
-  // pass them as additional_companies on POST /api/scan.
-  const selectedCompanies: CompanyMeta[] = useMemo(() => {
+  // G8 + H9: hydrate selected names back into CompanyMeta-shaped
+  // entries that ALSO carry relation_type so ScanTrigger can pass
+  // them to the backend (H6 uses this to skip ecosystem_agent).
+  const selectedCompanies: (CompanyMeta & { relation_type: RelationType })[] = useMemo(() => {
     if (!data) return [];
     const lookups: Array<[RelationType, CompanyMeta[]]> = [
       ["competitor", data.competitors],
@@ -105,7 +106,7 @@ function EcosystemContent() {
       ["supplier", data.suppliers],
       ["adjacent", data.adjacent],
     ];
-    const out: CompanyMeta[] = [];
+    const out: (CompanyMeta & { relation_type: RelationType })[] = [];
     const chosen: Record<RelationType, string[]> = {
       competitor: selection.competitors,
       customer: selection.customers,
@@ -115,7 +116,7 @@ function EcosystemContent() {
     for (const [rel, items] of lookups) {
       const names = new Set(chosen[rel]);
       for (const c of items) {
-        if (names.has(c.name)) out.push(c);
+        if (names.has(c.name)) out.push({ ...c, relation_type: rel });
       }
     }
     for (const c of selection.custom) {
@@ -124,6 +125,7 @@ function EcosystemContent() {
         ticker: c.ticker ?? null,
         sector: null,
         has_data: false,
+        relation_type: c.relation_type,
       });
     }
     return out;

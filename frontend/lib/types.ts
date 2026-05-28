@@ -402,7 +402,16 @@ export interface StartScanRequest {
   company_ticker?: string | null;
   intensity: "low" | "medium" | "high";
   custom_keywords?: string[];
-  additional_companies?: { name: string; ticker?: string | null }[];
+  // H9: each pick carries its relation_type so backend H6 can build the
+  // ecosystem without re-asking the LLM.
+  additional_companies?: {
+    name: string;
+    ticker?: string | null;
+    relation_type?: RelationType | null;
+  }[];
+  // H6: when true, skip ecosystem_agent on the backend and use
+  // additional_companies as the entire ecosystem.
+  use_picker_only?: boolean;
 }
 
 // G8: one SSE phase the /scanning page tracks visually.

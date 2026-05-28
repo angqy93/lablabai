@@ -4,12 +4,14 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Play, Loader2 } from "lucide-react";
 
-import type { CompanyMeta, StartScanRequest } from "@/lib/types";
+import type { CompanyMeta, RelationType, StartScanRequest } from "@/lib/types";
 
 interface Props {
   companyName: string;
   companyTicker?: string | null;
-  selectedCompanies: CompanyMeta[];
+  // H9: each entry carries its relation_type so the backend H6 can
+  // build the ecosystem without re-asking the LLM.
+  selectedCompanies: (CompanyMeta & { relation_type: RelationType })[];
 }
 
 const INTENSITY_DESCRIPTIONS: Record<StartScanRequest["intensity"], string> = {
@@ -43,10 +45,17 @@ export function ScanTrigger({
         .split(",")
         .map((k) => k.trim())
         .filter(Boolean),
+      // H9: include relation_type per pick so the backend can route
+      // each peer into its column (competitor / customer / supplier /
+      // adjacent) without re-asking the ecosystem_agent.
       additional_companies: selectedCompanies.map((c) => ({
         name: c.name,
         ticker: c.ticker ?? null,
+        relation_type: c.relation_type,
       })),
+      // H6: user came from the /ecosystem picker, so treat their
+      // selection as the entire ecosystem (skip LLM discovery).
+      use_picker_only: selectedCompanies.length > 0,
     };
     // Stash the request so /scanning can pick it up & open the SSE there.
     // (Streaming starts on the dedicated page so navigation doesn't drop it.)
