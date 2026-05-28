@@ -12,9 +12,9 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.5.0
+  version: 0.7.0
   last_updated: 2026-05-28
-  shipped_version: 0.5.0
+  shipped_version: 0.7.0
   note: |
     Sections through `testing:` describe the v0.2.0 baseline.
     `v03_shipped:` lists everything completed in the v0.3 iteration
@@ -28,8 +28,8 @@ meta:
     `v06_plan:` is the fast-persistent-demo iteration (H1-H16). The
     bulk landed on 2026-05-28; see v06_priority_order for status.
     `v07_plan:` is pre-materialized dashboard snapshots + multi-day
-    history navigation (J1-J7). NOT yet started — handover-ready
-    spec written 2026-05-28 for the next developer.
+    history navigation (J1-J7). SHIPPED 2026-05-28; see `v07_shipped:`
+    for the per-feature summary and what got tested via Playwright.
 
 # ---------------------------------------------------------------------------
 # Stack
@@ -3304,6 +3304,89 @@ v07_global_notes:
       makes the API work). Verify with curl before touching frontend.
     - [ ] THEN J5 (frontend refactor). Hold off on J4 (cache) and J6
       (cron) until the happy path is proven end-to-end.
+
+# ===========================================================================
+# v0.7 SHIPPED — implementation completed 2026-05-28
+# ===========================================================================
+v07_shipped:
+  shipped_on: 2026-05-28
+  summary: |
+    All 7 v0.7 items (J1-J7) landed across 9 commits on master, plus
+    the snapshot hook in scan.py SSE. Playwright smoke
+    (frontend/scripts/smoke_v07.mjs) passes:
+      hasPeerImpactMap=true, hasMasterBrief=true, hasAsOf=true,
+      leakedSigIds=[], /api/dashboard hits=1, warm load ~2.5-3.3s.
+    DatePicker swaps between 2026-05-28 (scan_id=4) and 2026-05-27
+    (scan_id=1) and the dashboard re-hydrates with different content
+    (May 27 has 2 bottlenecks vs May 28's 1) — proving multi-day
+    history navigation works end-to-end.
+  per_feature:
+    J1: |
+      DashboardSnapshot table + scan_calendar PG view + Company.cron_enabled
+      column. Alembic migration f3a1c4d2e9b8 applied to Neon.
+    J2: |
+      backend/app/services/dashboard_snapshot.py builds a single JSONB
+      payload covering scan/primary/ecosystem/brief/summary_cards/narrative
+      /news_top_50/stock_chart/catalysts/derived_plays/peer_exposures.
+      Schema version 1. UPSERTs via ON CONFLICT (scan_id, company_id).
+      backend/app/api/scan.py hooks build_dashboard_snapshot at the end of
+      the SSE stream so every fresh scan materialises its own snapshot.
+      Emits a new SSE event:snapshot_built carrying snapshot_id + scan_date.
+    J3: |
+      GET /api/dashboard/{company}?date=YYYY-MM-DD&scan_id=N reads one
+      DashboardSnapshot row. Returns snapshot envelope + flattened payload
+      keys. Returns fallback={true, scan_id, message} when snapshot missing
+      so frontend can degrade to legacy endpoints.
+      GET /api/scan_calendar/{company} reads the scan_calendar view for
+      the DatePicker.
+    J4: |
+      app/db/repositories.find_company_by_name_or_alias gained a 60s
+      in-process TTLCache keyed by (name, ticker). Hit path becomes a
+      session.get(Company, id) PK lookup (<1ms vs 13s cold OR scan).
+      /api/warmup extended to touch companies + dashboard_snapshots
+      tables, not just SELECT 1.
+    J5: |
+      frontend/lib/api.ts: + api.dashboard(company, {date,scanId}) +
+      api.scanCalendar(company).
+      frontend/lib/types.ts: + DashboardSnapshotResponse + ScanCalendarResponse.
+      frontend/components/DatePicker.tsx: new — compact "28 May ▾" button
+      with dropdown of available scan dates.
+      frontend/app/dashboard/page.tsx: try snapshot first; on success
+      hydrate ecosystem/brief/summary/news/quotes/catalysts/markers from
+      one round-trip and skip the 5 legacy lazy effects. snapshotResolved
+      gate guarantees no race-condition double-fetch. ?date=YYYY-MM-DD URL
+      param drives historical navigation. Header shows "as of 2026-05-28".
+    J6: |
+      scripts/daily_cron.py iterates Company.cron_enabled primaries and
+      drives POST /api/scan via SSE. The scan.py J2 hook materialises the
+      snapshot automatically at end of stream — cron doesn't call the
+      builder directly. scripts/toggle_cron.py for opting primaries in/out.
+    J7: |
+      scripts/backfill_snapshots.py iterates Scans WHERE status='completed'
+      AND NOT EXISTS (SELECT 1 FROM dashboard_snapshots ...). Idempotent.
+      Backfilled NVIDIA's pre-v0.7 scan_id=1 (2026-05-27) so the demo has
+      multi-day navigation working out of the box.
+  rescan_required_to_fully_manifest: |
+    - J1-J4, J7: read-path only. Existing data is now fast.
+    - J2 hook: only fires for FUTURE scans. Pre-v0.7 scans need J7 backfill
+      (which has already been run for NVIDIA).
+    - J5: frontend reads new endpoints; effective immediately.
+    - J6: only triggers if Company.cron_enabled=true (off by default for
+      every primary; opt in via scripts/toggle_cron.py).
+  expected_performance: |
+    Cold dashboard (Neon spin-up): ~5-10s (down from 30-90s).
+    Warm dashboard: 2-3s end-to-end (single /api/dashboard call).
+    Date navigation: same speed as warm load (separate snapshot row read).
+  migrations_applied:
+    - f3a1c4d2e9b8_dashboard_snapshots.py (J1, J6)
+  followups:
+    - Cross-day diffing ("what changed between Tuesday and Friday"). Data
+      is there in the snapshots; the UI is not. -> v0.8.
+    - Aggregate over snapshots ("show me NVIDIA's verdict across 30 days").
+      -> v0.8.
+    - Retention policy when ~50MB / primary / year becomes a Neon cost.
+    - Promote the in-process TTLCache (J4) to a per-worker LRU if we ever
+      run uvicorn with --workers > 1; today's dict-per-process is fine.
 
 v03_shipped:
   P2_5_second_order:
