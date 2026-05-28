@@ -27,18 +27,25 @@ from app.api.diff import router as diff_router
 from app.api.directory import router as directory_router
 from app.api.ecosystem import router as ecosystem_router
 from app.api.evidence import router as evidence_router
+from app.api.watchlist import router as watchlist_router
 from app.api.quotes import router as quotes_router
 from app.api.readacross import router as readacross_router
 from app.api.recommendation import router as recommendation_router
 from app.api.scan import router as scan_router
 from app.api.scans import router as scans_router
 from app.db.engine import engine
+from app.services.cron_worker import start_cron_worker, stop_cron_worker
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
-    await engine.dispose()
+    # K3: in-process cron worker. No-op when CRON_ENABLED=false.
+    start_cron_worker()
+    try:
+        yield
+    finally:
+        await stop_cron_worker()
+        await engine.dispose()
 
 
 app = FastAPI(
@@ -72,6 +79,7 @@ app.include_router(calibration_router)
 app.include_router(catalysts_router)
 app.include_router(derived_router)
 app.include_router(evidence_router)
+app.include_router(watchlist_router)
 
 
 @app.get("/health")

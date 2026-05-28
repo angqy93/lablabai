@@ -1,0 +1,147 @@
+"""K2: GET /api/watchlist — companies Peter has opted into (cron_enabled).
+
+Demo context: no auth. The single global cron_enabled set is treated as
+Peter's view. Each entry carries everything the watchlist UI needs:
+  - last scan timestamp + status
+  - scanned_today_utc flag (drives the tick mark)
+  - total scan count
+  - next cron run + frequency (drives the dual-tz time display)
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy import desc, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.engine import get_session
+from app.db.models import Company, Scan, ScheduleConfig
+from app.db.repositories import find_company_by_name_or_alias
+
+router = APIRouter(prefix="/api/watchlist", tags=["watchlist"])
+
+
+@router.get("")
+async def list_watchlist(session: AsyncSession = Depends(get_session)):
+    """Return one entry per cron-enabled company, freshest first."""
+    today_utc_start = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+
+    # All cron-enabled companies in one shot.
+    companies = (
+        await session.execute(
+            select(Company).where(Company.cron_enabled.is_(True))
+        )
+    ).scalars().all()
+    if not companies:
+        return []
+
+    primary_ids = [c.id for c in companies]
+
+    # Latest Scan per primary (any status — running scans should show too).
+    latest_subq = (
+        select(
+            Scan.primary_id,
+            func.max(Scan.started_at).label("latest_started"),
+        )
+        .where(Scan.primary_id.in_(primary_ids))
+        .group_by(Scan.primary_id)
+        .subquery()
+    )
+    latest_scan_stmt = (
+        select(Scan)
+        .join(
+            latest_subq,
+            (Scan.primary_id == latest_subq.c.primary_id)
+            & (Scan.started_at == latest_subq.c.latest_started),
+        )
+    )
+    latest_scans = {
+        s.primary_id: s
+        for s in (await session.execute(latest_scan_stmt)).scalars().all()
+    }
+
+    # Total scan count per primary.
+    count_stmt = (
+        select(Scan.primary_id, func.count())
+        .where(Scan.primary_id.in_(primary_ids))
+        .group_by(Scan.primary_id)
+    )
+    scan_counts = {pid: int(n) for pid, n in (await session.execute(count_stmt)).all()}
+
+    # Schedule configs.
+    schedule_stmt = select(ScheduleConfig).where(
+        ScheduleConfig.primary_id.in_(primary_ids)
+    )
+    schedules = {
+        s.primary_id: s
+        for s in (await session.execute(schedule_stmt)).scalars().all()
+    }
+
+    out: list[dict] = []
+    for c in companies:
+        scan = latest_scans.get(c.id)
+        sched = schedules.get(c.id)
+        scanned_today = bool(
+            scan and scan.started_at and scan.started_at >= today_utc_start
+        )
+        out.append({
+            "name": c.name,
+            "ticker": c.ticker,
+            "sector": c.sector,
+            "last_scan_at": scan.started_at.isoformat() if scan and scan.started_at else None,
+            "last_scan_completed_at": (
+                scan.completed_at.isoformat()
+                if scan and scan.completed_at else None
+            ),
+            "last_scan_status": scan.status if scan else None,
+            "scanned_today_utc": scanned_today,
+            "scan_count": scan_counts.get(c.id, 0),
+            "next_run_at_utc": (
+                sched.next_run_at.isoformat()
+                if sched and sched.next_run_at else None
+            ),
+            "frequency_hours": sched.frequency_hours if sched else 24,
+            "schedule_enabled": sched.enabled if sched else False,
+        })
+
+    # Sort: scanned_today desc, then last_scan_at desc, then name asc.
+    out.sort(
+        key=lambda r: (
+            0 if r["scanned_today_utc"] else 1,
+            r["last_scan_at"] or "",
+            r["name"],
+        )
+    )
+    # Reverse last_scan_at within each scanned_today bucket.
+    out_sorted: list[dict] = []
+    for bucket in (True, False):
+        bucket_rows = [r for r in out if r["scanned_today_utc"] is bucket]
+        bucket_rows.sort(key=lambda r: r["last_scan_at"] or "", reverse=True)
+        out_sorted.extend(bucket_rows)
+    return out_sorted
+
+
+@router.post("/{company}/remove")
+async def remove_from_watchlist(
+    company: str, session: AsyncSession = Depends(get_session)
+):
+    """Flip cron_enabled=false + disable the ScheduleConfig. Idempotent."""
+    primary = await find_company_by_name_or_alias(session, company)
+    if primary is None:
+        raise HTTPException(404, detail=f"Company not found: {company}")
+    primary.cron_enabled = False
+    session.add(primary)
+    sched = (
+        await session.execute(
+            select(ScheduleConfig).where(ScheduleConfig.primary_id == primary.id)
+        )
+    ).scalar_one_or_none()
+    if sched is not None:
+        sched.enabled = False
+        session.add(sched)
+    await session.commit()
+    return Response(status_code=204)

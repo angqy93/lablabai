@@ -20,6 +20,7 @@ from app.db.models import (
     CompanyScan,
     EcosystemEdge,
     Scan,
+    ScheduleConfig,
 )
 
 
@@ -190,6 +191,55 @@ async def list_companies_with_latest_scan(
 # ---------------------------------------------------------------------------
 # Ecosystem
 # ---------------------------------------------------------------------------
+
+
+async def upsert_schedule_config(
+    session: AsyncSession,
+    *,
+    primary_id: int,
+    frequency_hours: int = 24,
+) -> ScheduleConfig:
+    """K1: ensure a ScheduleConfig row exists for `primary_id` and bump
+    last_run_at / next_run_at to (now, now + frequency_hours).
+
+    Idempotent — preserves `frequency_hours` on existing rows so an
+    operator can change cadence without it being clobbered by a scan.
+    Always sets enabled=True (this gets called from scan launch — Peter
+    explicitly wants the company in his watchlist).
+    """
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    next_run = now + timedelta(hours=frequency_hours)
+    stmt = (
+        pg_insert(ScheduleConfig.__table__)
+        .values(
+            primary_id=primary_id,
+            frequency_hours=frequency_hours,
+            enabled=True,
+            last_run_at=now,
+            next_run_at=next_run,
+            created_at=now,
+            updated_at=now,
+        )
+        .on_conflict_do_update(
+            constraint="uq_schedule_primary",
+            set_={
+                "enabled": True,
+                "last_run_at": now,
+                "next_run_at": next_run,
+                "updated_at": now,
+            },
+        )
+        .returning(ScheduleConfig.__table__)
+    )
+    row = (await session.execute(stmt)).first()
+    # Re-fetch the ORM object so caller can read .frequency_hours etc.
+    return (
+        await session.execute(
+            select(ScheduleConfig).where(ScheduleConfig.primary_id == primary_id)
+        )
+    ).scalar_one()
 
 
 async def upsert_ecosystem_edge(

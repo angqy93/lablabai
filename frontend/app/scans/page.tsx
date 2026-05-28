@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowRight, Clock, Layers, History } from "lucide-react";
+import { ArrowRight, Clock, Layers, History, BookmarkCheck } from "lucide-react";
 
 import { api } from "@/lib/api";
 import type { CompanyMeta, ScanListResponse } from "@/lib/types";
@@ -57,12 +57,20 @@ function ScansContent() {
     <main className="max-w-6xl mx-auto px-8 py-10">
       <header className="flex items-center justify-between mb-8">
         <Brand />
-        <button
-          onClick={() => router.push("/")}
-          className="btn-ghost flex items-center gap-2"
-        >
-          <ArrowRight size={14} /> Back to picker
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => router.push("/watchlist")}
+            className="btn-ghost flex items-center gap-2 text-xs"
+          >
+            <BookmarkCheck size={12} /> Watchlist
+          </button>
+          <button
+            onClick={() => router.push("/")}
+            className="btn-ghost flex items-center gap-2"
+          >
+            <ArrowRight size={14} /> Back to picker
+          </button>
+        </div>
       </header>
 
       <section className="mb-6">
