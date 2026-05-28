@@ -259,6 +259,33 @@ function BriefBottlenecksColumn({ bottlenecks }: { bottlenecks: BriefBottleneck[
                     {b.description}
                   </div>
                 )}
+                {b.supporting_signals && b.supporting_signals.length > 0 ? (
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {b.supporting_signals.slice(0, 3).map((s) => (
+                      <span
+                        key={s.signal_id}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px]"
+                        style={{
+                          background: "rgba(255,255,255,0.10)",
+                          color: "rgba(255,255,255,0.85)",
+                        }}
+                        title={s.signal_id}
+                      >
+                        {s.lens_id && (
+                          <span className="opacity-70 uppercase tracking-wider">
+                            {s.lens_id}
+                          </span>
+                        )}
+                        <span className="truncate max-w-[200px]">{s.headline}</span>
+                      </span>
+                    ))}
+                    {b.supporting_signals.length > 3 && (
+                      <span className="text-[10px] opacity-60">
+                        +{b.supporting_signals.length - 3}
+                      </span>
+                    )}
+                  </div>
+                ) : null}
                 {b.supporting_signal_evidence &&
                 b.supporting_signal_evidence.length > 0 ? (
                   <div className="mt-1.5">
@@ -373,14 +400,45 @@ function BriefRiskOppColumn({
           <ColumnHeader icon={<Scale size={14} />} label="Contradictions" />
           <ul className="flex flex-col gap-2 text-[12px] leading-snug">
             {contradictions.slice(0, 2).map((c, i) => {
-              const sids = [c.signal_a_id, c.signal_b_id].filter(
+              // G5: prefer the resolved supporting_signals from the backend;
+              // fall back to raw signal_a/b IDs for older scans.
+              const resolved = c.supporting_signals || [];
+              const fallbackSids = [c.signal_a_id, c.signal_b_id].filter(
                 (s): s is string => !!s
               );
+              const sids =
+                resolved.length > 0
+                  ? resolved.map((r) => r.signal_id)
+                  : fallbackSids;
               return (
                 <li key={i} className="flex gap-2 items-start">
                   <span className="opacity-60">⚠</span>
                   <div className="flex-1">
                     <div>{c.description || ""}</div>
+                    {resolved.length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1.5">
+                        {resolved.slice(0, 2).map((s) => (
+                          <span
+                            key={s.signal_id}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px]"
+                            style={{
+                              background: "rgba(255,255,255,0.10)",
+                              color: "rgba(255,255,255,0.85)",
+                            }}
+                            title={s.signal_id}
+                          >
+                            {s.lens_id && (
+                              <span className="opacity-70 uppercase tracking-wider">
+                                {s.lens_id}
+                              </span>
+                            )}
+                            <span className="truncate max-w-[180px]">
+                              {s.headline}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     {sids.length > 0 && scanId != null ? (
                       <div className="mt-1">
                         <EvidenceChip

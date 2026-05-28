@@ -373,12 +373,22 @@ export interface EvidenceRecord {
   related_news: EvidenceRelatedNews[];
 }
 
+// G5: a sig_xxx code resolved to a readable record by the backend.
+export interface ResolvedSignal {
+  signal_id: string;
+  headline: string;
+  lens_id: string;
+  direction: Direction | string;
+  confidence: number;
+}
+
 export interface BriefBottleneck {
   layer: string | null;
   description: string | null;
   severity: number | null;
   trend: "worsening" | "stable" | "improving" | null;
-  supporting_signals: string[];
+  // G5: was string[]; backend now returns ResolvedSignal[].
+  supporting_signals: ResolvedSignal[];
   supporting_signal_evidence?: EvidenceRecord[];
   confidence: number | null;
 }
@@ -398,6 +408,8 @@ export interface BriefContradiction {
   lens_a?: string;
   lens_b?: string;
   description?: string;
+  // G5: same resolved-signal treatment as bottlenecks.
+  supporting_signals?: ResolvedSignal[];
 }
 
 export interface RecommendationResponse {

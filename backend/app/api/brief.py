@@ -9,9 +9,67 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.engine import get_session
-from app.db.models import Bottleneck, Company, CompanyExposure, Recommendation, Scan
+from app.db.models import (
+    Bottleneck, Company, CompanyExposure, CompanyScan, Recommendation, Scan,
+)
 from app.db.repositories import find_company_by_name_or_alias
 from app.services.evidence_resolver import resolve_signal_evidence
+
+
+async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str, dict]:
+    """G5: map sig_xxx -> {signal_id, headline, lens_id, direction, confidence}.
+
+    Reads every CompanyScan's extracted_signals JSONB and flattens it.
+    """
+    stmt = select(CompanyScan).where(CompanyScan.scan_id == scan_id)
+    company_scans = list((await session.execute(stmt)).scalars().all())
+    lookup: dict[str, dict] = {}
+    for cs in company_scans:
+        es = cs.extracted_signals or []
+        # extracted_signals is stored as either a list of {lens_id, signals}
+        # blocks or {"lenses": [...]} depending on the call site. Handle both.
+        if isinstance(es, dict):
+            lenses = es.get("lenses", [])
+        elif isinstance(es, list):
+            lenses = es
+        else:
+            lenses = []
+        for lens in lenses:
+            if not isinstance(lens, dict):
+                continue
+            lens_id = lens.get("lens_id", "")
+            for sig in lens.get("signals", []) or []:
+                if not isinstance(sig, dict):
+                    continue
+                sid = sig.get("signal_id") or sig.get("id")
+                if not sid:
+                    continue
+                lookup[sid] = {
+                    "signal_id": sid,
+                    "headline": sig.get("headline", ""),
+                    "lens_id": lens_id,
+                    "direction": sig.get("direction", "neutral"),
+                    "confidence": sig.get("confidence", 0),
+                }
+    return lookup
+
+
+def _resolve_signals(
+    ids: list[str] | None, lookup: dict[str, dict]
+) -> list[dict]:
+    """G5: turn a list of sig_xxx strings into ResolvedSignal dicts."""
+    out: list[dict] = []
+    for sid in ids or []:
+        if not sid:
+            continue
+        out.append(lookup.get(sid, {
+            "signal_id": sid,
+            "headline": sid,
+            "lens_id": "",
+            "direction": "neutral",
+            "confidence": 0,
+        }))
+    return out
 
 router = APIRouter(prefix="/api", tags=["brief"])
 
@@ -106,6 +164,9 @@ async def get_brief(
         primary_payload["verdict_drivers"] = primary_rec.key_drivers or []
         primary_payload["verdict_risks"] = primary_rec.key_risks or []
 
+    # G5: signal_id lookup once, used for both bottlenecks and contradictions.
+    signal_lookup = await _build_signal_lookup(session, scan.id)
+
     # F14 Layer 1: pre-resolve evidence for every signal referenced by a
     # bottleneck so the UI doesn't need a round trip per click.
     all_bottleneck_signal_ids: list[str] = []
@@ -117,6 +178,26 @@ async def get_brief(
         session, signal_ids=all_bottleneck_signal_ids, scan_id=scan.id
     )
     evidence_by_signal_id = {e["signal_id"]: e for e in evidence_records}
+
+    # G5: contradictions are stored as a list of dicts; some carry
+    # supporting_signal_ids or signal_a_id / signal_b_id. Resolve both shapes.
+    resolved_contradictions: list[dict] = []
+    for c in (scan.contradictions or []):
+        if not isinstance(c, dict):
+            resolved_contradictions.append({"raw": c})
+            continue
+        sids: list[str] = []
+        for key in ("supporting_signals", "supporting_signal_ids", "signal_ids"):
+            if key in c and isinstance(c[key], list):
+                sids.extend(s for s in c[key] if isinstance(s, str))
+        for key in ("signal_a_id", "signal_b_id"):
+            v = c.get(key)
+            if isinstance(v, str):
+                sids.append(v)
+        resolved_contradictions.append({
+            **c,
+            "supporting_signals": _resolve_signals(sids, signal_lookup),
+        })
 
     return {
         "scan_id": scan.id,
@@ -131,7 +212,10 @@ async def get_brief(
                 "description": b.description,
                 "severity": b.severity,
                 "trend": b.trend,
-                "supporting_signals": b.supporting_signals or [],
+                # G5: ResolvedSignal[] — frontend renders headline + lens chip.
+                "supporting_signals": _resolve_signals(
+                    b.supporting_signals or [], signal_lookup,
+                ),
                 "supporting_signal_evidence": [
                     evidence_by_signal_id[sid]
                     for sid in (b.supporting_signals or [])
@@ -144,7 +228,7 @@ async def get_brief(
         "beneficiaries": beneficiaries,
         "at_risk": at_risk,
         "neutral_exposures": neutral,
-        "contradictions": scan.contradictions or [],
+        "contradictions": resolved_contradictions,
         "corroborations": scan.corroborations or [],
         "scan_completed_at": scan.completed_at.isoformat() if scan.completed_at else None,
         "has_brief": True,
