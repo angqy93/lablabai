@@ -111,10 +111,16 @@ async def get_ecosystem_for(
     if primary is None:
         raise HTTPException(status_code=404, detail=f"Company not found: {company}")
 
-    groups = await get_ecosystem_with_edges(session, primary.id)
+    # Picker UI must surface every known peer (seed + LLM + user-added),
+    # not just edges that already carry a G6 reason — otherwise legacy
+    # seed rows look like zero edges and trigger F8 even though we have
+    # plenty of seeded peers. The dashboard's PeerImpactMap keeps the
+    # narrower (reason-only) filter via its own caller.
+    groups = await get_ecosystem_with_edges(session, primary.id, include_legacy=True)
 
-    # F8: if no seeded edges and we haven't tried LLM discovery yet, run
-    # ecosystem_agent synchronously, persist validated edges, then re-fetch.
+    # F8: if no edges (seeded OR LLM-discovered) and we haven't tried LLM
+    # discovery yet, run ecosystem_agent synchronously, persist validated
+    # edges, then re-fetch.
     discovered_now = False
     total_edges = sum(len(arr) for arr in groups.values())
     if total_edges == 0 and primary.discovery_attempted_at is None:
@@ -122,7 +128,9 @@ async def get_ecosystem_for(
             result = await discover_and_persist(session, primary)
             if (result.get("edges_added") or 0) > 0:
                 discovered_now = True
-                groups = await get_ecosystem_with_edges(session, primary.id)
+                groups = await get_ecosystem_with_edges(
+                    session, primary.id, include_legacy=True
+                )
         except Exception:
             # Stamp anyway so we don't re-fire on every request.
             pass
