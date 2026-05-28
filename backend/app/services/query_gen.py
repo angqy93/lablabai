@@ -86,13 +86,16 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
          "url": "https://www.linkedin.com/search/results/content/?keywords={q_enc}&datePosted=past24h&sortBy=date_posted"},
     ],
     # SENTIMENT: Professional analyst & institutional opinion — ratings, targets, calls.
-    # F6: added 2 open-web SERP_NEWS templates (Benzinga / Yahoo open story search).
+    # F6 + H13: news_class diversity — explicit news-domain anchors so the
+    # SERP doesn't collapse onto Seeking Alpha for every analyst query.
     LensID.SENTIMENT: [
-        {"q": '"{ticker}" analyst upgrade downgrade rating', "src": SourceType.SERP_NEWS},
-        {"q": '"{ticker}" price target raised lowered', "src": SourceType.SERP_NEWS},
+        # H13: Reuters / Bloomberg / CNBC anchored — better news_class diversity.
+        {"q": 'site:reuters.com "{company}"', "src": SourceType.SERP_NEWS},
+        {"q": 'site:cnbc.com "{ticker}"', "src": SourceType.SERP_NEWS},
+        {"q": '"{ticker}" analyst upgrade downgrade rating -site:seekingalpha.com', "src": SourceType.SERP_NEWS},
+        {"q": '"{ticker}" price target raised lowered -site:seekingalpha.com', "src": SourceType.SERP_NEWS},
         {"q": '"{company}" Wall Street outlook forecast', "src": SourceType.SERP_NEWS},
         {"q": '"{ticker}" institutional investor fund buy sell', "src": SourceType.SERP_NEWS},
-        {"q": 'site:tipranks.com "{ticker}"', "src": SourceType.SERP_WEB},
         # Comparative sentiment across ecosystem
         {"q": '"{company}" {ecosystem_ctx} analyst comparison', "src": SourceType.SERP_NEWS},
         # F6: open-web news additions
@@ -162,7 +165,8 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
     LensID.FINANCIAL: [
         {"q": '"{company}" earnings Q{quarter} {year}', "src": SourceType.SERP_NEWS, "time_range": "w"},
         {"q": '"{company}" revenue guidance outlook', "src": SourceType.SERP_NEWS, "time_range": "w"},
-        {"q": 'site:seekingalpha.com "{company}" earnings', "src": SourceType.SERP_WEB},
+        # H13: dropped SA-explicit query; use generic Wall Street earnings news.
+        {"q": '"{company}" quarterly earnings call transcript', "src": SourceType.SERP_NEWS},
         {"q": '"{company}" capex capital expenditure', "src": SourceType.SERP_NEWS, "time_range": "w"},
         {"q": '"{ticker}" 10-K 10-Q annual report filing', "src": SourceType.SERP_NEWS, "time_range": "m"},
         {"q": 'site:finance.yahoo.com "{ticker}"', "src": SourceType.SERP_WEB},

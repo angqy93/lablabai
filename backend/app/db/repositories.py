@@ -294,16 +294,24 @@ async def get_ecosystem(
 
 
 async def get_ecosystem_with_edges(
-    session: AsyncSession, primary_id: int
+    session: AsyncSession, primary_id: int,
+    *, include_legacy: bool = False,
 ) -> dict[str, list[tuple[Company, EcosystemEdge]]]:
     """G6: same as get_ecosystem but returns the edge with each peer so
-    callers can read EcosystemEdge.reason without a second query."""
+    callers can read EcosystemEdge.reason without a second query.
+
+    H14: by default drops edges with reason IS NULL — those are legacy
+    rows from before H6/G6 and pollute the PeerImpactMap. Set
+    include_legacy=True to bypass this filter (admin / debug paths).
+    """
     stmt = (
         select(EcosystemEdge, Company)
         .join(Company, Company.id == EcosystemEdge.related_id)
         .where(EcosystemEdge.primary_id == primary_id)
         .order_by(Company.name.asc())
     )
+    if not include_legacy:
+        stmt = stmt.where(EcosystemEdge.reason.is_not(None))
     result = await session.execute(stmt)
     groups: dict[str, list[tuple[Company, EcosystemEdge]]] = {
         "competitor": [],
