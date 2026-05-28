@@ -294,18 +294,25 @@ async def scrape_all_companies(
     companies: list[Company],
     intensity: str = "high",
 ) -> AsyncIterator[dict]:
-    """Scrape all companies in parallel, yielding each as it completes."""
-    peer_names = [c.name for c in companies]
+    """Scrape all companies in parallel, yielding each as it completes.
 
-    tasks = {
-        asyncio.create_task(
-            scrape_company(
+    Bounded by a semaphore so 19+ companies don't all hit Neon for the
+    cache-lookup session at once — that triggered ConnectionResetError
+    on TLS handshake against Neon's free tier (G1 follow-up).
+    """
+    peer_names = [c.name for c in companies]
+    # 4 parallel companies keeps the steady-state DB-session count <=
+    # ~6 even with per-company browser_fetch concurrency at 8.
+    sem = asyncio.Semaphore(4)
+
+    async def _bounded(c: Company) -> dict:
+        async with sem:
+            return await scrape_company(
                 c, intensity,
                 ecosystem_peers=[n for n in peer_names if n != c.name],
             )
-        ): c
-        for c in companies
-    }
+
+    tasks = {asyncio.create_task(_bounded(c)): c for c in companies}
 
     for coro in asyncio.as_completed(tasks):
         result = await coro

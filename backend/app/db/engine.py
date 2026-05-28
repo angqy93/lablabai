@@ -12,11 +12,12 @@ from app.core.config import settings
 engine = create_async_engine(
     settings.database_url_async,
     pool_pre_ping=True,
-    # G1 bumped per-company concurrency 5 -> 8, and a 19-company scan now
-    # holds 19+ sessions simultaneously during cache lookups. Pool widened
-    # to absorb that without QueuePool timeouts during /api/scan.
-    pool_size=20,
-    max_overflow=30,
+    # Pool sized for /api/scan: 19-company scans hit get_cached() in parallel.
+    # Too big -> Neon free tier resets new TLS handshakes (ConnectionResetError);
+    # too small -> QueuePool timeouts. 12+8 balances both for low intensity.
+    pool_size=12,
+    max_overflow=8,
+    pool_timeout=60,
     pool_recycle=300,
     echo=False,
 )
