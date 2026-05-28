@@ -341,9 +341,10 @@ async def scrape_all_companies(
     on TLS handshake against Neon's free tier (G1 follow-up).
     """
     peer_names = [c.name for c in companies]
-    # 4 parallel companies keeps the steady-state DB-session count <=
-    # ~6 even with per-company browser_fetch concurrency at 8.
-    sem = asyncio.Semaphore(4)
+    # L2 (v0.9): bumped 4 → 8 so a 9-company ecosystem (NVIDIA + 8
+    # picks) clears in a single batch. Stays under the Azure DeepSeek
+    # throughput we've observed; fall back to 6 if 429s surface.
+    sem = asyncio.Semaphore(8)
 
     async def _bounded(c: Company) -> dict:
         async with sem:

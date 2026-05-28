@@ -516,8 +516,10 @@ async def trigger_scan(req: ScanRequest):
                 all_company_signals=all_signals,
                 ecosystem=ecosystem_payload,
             ))
-            derived = await discover_task
-            peer_exposures = await peers_task
+            # L1: run both propagation calls in parallel.
+            derived, peer_exposures = await asyncio.gather(
+                discover_task, peers_task
+            )
             yield _sse("derived_plays", derived)
             yield _sse("peer_exposures", peer_exposures)
         except (Exception, asyncio.CancelledError) as exc:
