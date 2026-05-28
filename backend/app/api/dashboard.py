@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from datetime import date as date_cls
+
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.engine import get_session
-from app.db.models import CompanyScan, NewsItem, SignalHistory
+from app.db.models import (
+    CompanyScan,
+    DashboardSnapshot,
+    NewsItem,
+    Scan,
+    SignalHistory,
+)
 from app.db.repositories import (
     find_company_by_name_or_alias,
     get_latest_company_scan,
@@ -250,6 +258,119 @@ async def get_signal_first_seen(
         }
         for r in rows
     ]
+
+
+# ---------------------------------------------------------------------------
+# J3: pre-materialized dashboard snapshot + scan_calendar.
+# ---------------------------------------------------------------------------
+
+
+@router.get("/dashboard/{company}")
+async def get_dashboard(
+    company: str,
+    date: str | None = Query(default=None, description="YYYY-MM-DD"),
+    scan_id: int | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+):
+    """One fast read of a prebuilt DashboardSnapshot payload.
+
+    Resolution order: explicit scan_id > date > latest by scan_date desc.
+    When the requested snapshot is missing but a Scan exists, returns
+    fallback=true so the frontend can degrade to legacy endpoints.
+    """
+    primary = await find_company_by_name_or_alias(session, company)
+    if primary is None:
+        raise HTTPException(status_code=404, detail=f"Company not found: {company}")
+
+    stmt = select(DashboardSnapshot).where(
+        DashboardSnapshot.company_id == primary.id
+    )
+    parsed_date: date_cls | None = None
+    if date is not None:
+        try:
+            parsed_date = date_cls.fromisoformat(date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+
+    if scan_id is not None:
+        stmt = stmt.where(DashboardSnapshot.scan_id == scan_id)
+    elif parsed_date is not None:
+        stmt = stmt.where(DashboardSnapshot.scan_date == parsed_date)
+    else:
+        stmt = stmt.order_by(desc(DashboardSnapshot.scan_date)).limit(1)
+
+    snap = (await session.execute(stmt.limit(1))).scalar_one_or_none()
+    if snap is not None:
+        return {
+            "snapshot": {
+                "id": snap.id,
+                "scan_id": snap.scan_id,
+                "scan_date": snap.scan_date.isoformat(),
+                "built_at": snap.built_at.isoformat() if snap.built_at else None,
+                "schema_version": (snap.payload or {}).get("schema_version", 1),
+            },
+            "fallback": False,
+            **(snap.payload or {}),
+        }
+
+    # No snapshot. Check if a Scan exists so we can hint the frontend.
+    scan_q = select(Scan).where(Scan.primary_id == primary.id)
+    if scan_id is not None:
+        scan_q = scan_q.where(Scan.id == scan_id)
+    elif parsed_date is not None:
+        scan_q = scan_q.where(func.date(Scan.completed_at) == parsed_date)
+    scan_q = scan_q.order_by(desc(Scan.completed_at)).limit(1)
+    scan_row = (await session.execute(scan_q)).scalar_one_or_none()
+
+    if scan_row is None:
+        return {
+            "snapshot": None,
+            "fallback": True,
+            "scan_id": None,
+            "message": "No completed scan for this company / date.",
+        }
+
+    return {
+        "snapshot": None,
+        "fallback": True,
+        "scan_id": scan_row.id,
+        "message": "Snapshot missing; falling back to legacy endpoints.",
+    }
+
+
+@router.get("/scan_calendar/{company}")
+async def get_scan_calendar(
+    company: str, session: AsyncSession = Depends(get_session)
+):
+    """List the completed-scan dates for a company. Powers the DatePicker."""
+    primary = await find_company_by_name_or_alias(session, company)
+    if primary is None:
+        raise HTTPException(status_code=404, detail=f"Company not found: {company}")
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT scan_date, scan_id, status, intensity
+                FROM scan_calendar
+                WHERE company_id = :cid
+                ORDER BY scan_date DESC
+                """
+            ),
+            {"cid": primary.id},
+        )
+    ).all()
+    return {
+        "company_name": primary.name,
+        "dates": [
+            {
+                "scan_date": r[0].isoformat(),
+                "scan_id": r[1],
+                "status": r[2],
+                "intensity": r[3],
+            }
+            for r in rows
+        ],
+    }
 
 
 @router.get("/sentiment/{company}")
