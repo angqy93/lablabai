@@ -47,6 +47,23 @@ async function main() {
     console.log("→ Screen 1: /");
     await page.goto(BASE, { waitUntil: "networkidle" });
     await shot(page, "01_picker");
+
+    // Quick directory autocomplete check — type "appl", expect Apple Inc.
+    const search = page.locator('input[placeholder*="ticker"]').first();
+    if (await search.count()) {
+      await search.fill("appl");
+      await page
+        .waitForFunction(
+          () => /Apple Inc\.?/i.test(document.body.innerText || ""),
+          { timeout: 8000 }
+        )
+        .catch(() => console.log("  WARN: directory autocomplete didn't surface Apple"));
+      await page.waitForTimeout(400);
+      await shot(page, "01b_picker_directory_autocomplete");
+      await search.fill("");
+      await page.waitForTimeout(300);
+    }
+
     const nvidiaCard = page.locator("button", { hasText: "NVIDIA" }).first();
     await nvidiaCard.waitFor({ state: "visible", timeout: 15000 });
     console.log("  found NVIDIA card; pre-click URL:", page.url());

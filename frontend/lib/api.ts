@@ -2,6 +2,7 @@ import type {
   BriefResponse,
   CompanyListResponse,
   DiffResponse,
+  DirectoryResponse,
   EcosystemResponse,
   NewsResponse,
   QuotesResponse,
@@ -67,4 +68,11 @@ export const api = {
     getJSON<ScanListResponse>(`/api/scans?company=${encodeURIComponent(company)}`),
   diff: (company: string) =>
     getJSON<DiffResponse>(`/api/diff/${encodeURIComponent(company)}`),
+  directory: (q: string, opts: { curatedOnly?: boolean; limit?: number } = {}) => {
+    const params = new URLSearchParams();
+    params.set("q", q);
+    if (opts.curatedOnly) params.set("curated_only", "true");
+    if (opts.limit) params.set("limit", String(opts.limit));
+    return getJSON<DirectoryResponse>(`/api/directory?${params.toString()}`);
+  },
 };

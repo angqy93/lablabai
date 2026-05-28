@@ -21,6 +21,7 @@ from app.api.brief import router as brief_router
 from app.api.companies import router as companies_router
 from app.api.dashboard import router as dashboard_router
 from app.api.diff import router as diff_router
+from app.api.directory import router as directory_router
 from app.api.ecosystem import router as ecosystem_router
 from app.api.quotes import router as quotes_router
 from app.api.readacross import router as readacross_router
@@ -62,6 +63,7 @@ app.include_router(quotes_router)
 app.include_router(scans_router)
 app.include_router(diff_router)
 app.include_router(admin_router)
+app.include_router(directory_router)
 
 
 @app.get("/health")

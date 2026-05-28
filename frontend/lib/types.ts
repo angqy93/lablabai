@@ -64,6 +64,20 @@ export interface DiffSignalChange {
   company_id?: number;
 }
 
+export interface DirectoryItem {
+  ticker: string;
+  name: string;
+  cik: string | null;
+  is_curated: boolean;
+  source: string;
+}
+
+export interface DirectoryResponse {
+  query: string;
+  count: number;
+  items: DirectoryItem[];
+}
+
 export interface DiffResponse {
   company_name: string;
   ticker: string | null;

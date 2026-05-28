@@ -212,6 +212,31 @@ class NewsItem(SQLModel, table=True):
     )
 
 
+class Directory(SQLModel, table=True):
+    """Universal US ticker directory mirrored from SEC EDGAR.
+
+    Seeded by scripts/sync_sec_directory.py. Indexed by ticker for fast
+    autocomplete on the picker. is_curated=True flags the head of the
+    distribution we proactively support; everything else is long-tail.
+    """
+
+    __tablename__ = "directory"
+
+    id: int | None = Field(default=None, primary_key=True)
+    ticker: str = Field(index=True, unique=True)
+    name: str = Field(index=True)
+    cik: str | None = Field(default=None, index=True)
+    sic: str | None = None
+    exchange: str | None = None
+    sector: str | None = None
+    market_cap_tier: str | None = None  # mega | large | mid | small | micro
+    is_curated: bool = Field(default=False, index=True)
+    source: str = Field(default="sec")  # 'sec' | 'user' | 'llm'
+    synced_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
 class ScheduleConfig(SQLModel, table=True):
     """Per-primary recurring-scan schedule. One row per primary company.
 
