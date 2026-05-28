@@ -36,6 +36,8 @@ async function main() {
   await warmRoute(ctx, "/ecosystem?company=NVIDIA");
   await warmRoute(ctx, "/dashboard?company=NVIDIA");
   await warmRoute(ctx, "/news?company=NVIDIA");
+  // v0.5 — newly added route. Warm so the first nav doesn't time out on cold compile.
+  await warmRoute(ctx, "/scanning?company=NVIDIA");
 
   const page = await ctx.newPage();
   const errors = [];
@@ -93,6 +95,24 @@ async function main() {
     if (!sawBrief) console.log("  WARN: Master Brief never appeared");
     await page.waitForTimeout(1000);
     await shot(page, "03_dashboard_primary");
+
+    // v0.5 G6: PeerImpactMap replaces EcosystemMap. Check the new heading
+    // shipped and no stray sig_* codes leak into visible text.
+    const v05 = await page.evaluate(() => {
+      const txt = document.body.innerText || "";
+      return {
+        hasPeerImpactMap: /peer impact map/i.test(txt),
+        hasOldEcosystemMap: /\becosystem map\b/i.test(txt),
+        leakedSigIds: (txt.match(/sig_[a-f0-9]{6,}/gi) || []).slice(0, 3),
+      };
+    });
+    if (!v05.hasPeerImpactMap)
+      console.log("  WARN: PeerImpactMap heading missing");
+    if (v05.hasOldEcosystemMap)
+      console.log("  WARN: old EcosystemMap heading still present");
+    if (v05.leakedSigIds.length > 0)
+      console.log("  WARN: sig_* IDs leaked into DOM:", v05.leakedSigIds);
+    console.log("  v0.5 checks:", JSON.stringify(v05));
 
     const sidebarItem = page.locator("aside button", { hasText: "AMD" }).first();
     if (await sidebarItem.count()) {
