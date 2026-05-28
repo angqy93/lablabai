@@ -15,7 +15,6 @@ import type {
   CatalystsResponse,
   CompanyMeta,
   CustomCompany,
-  DerivedResponse,
   DiffResponse,
   EcosystemResponse,
   NewsResponse,
@@ -32,7 +31,7 @@ import { MasterBrief } from "@/components/MasterBrief";
 import { PriceChip } from "@/components/PriceChip";
 import { DiffBanner } from "@/components/DiffBanner";
 import { CatalystStrip } from "@/components/CatalystStrip";
-import { DerivedPlays } from "@/components/DerivedPlays";
+import { EcosystemMap } from "@/components/EcosystemMap";
 import { EmptyState } from "@/components/EmptyState";
 
 function DashboardContent() {
@@ -50,7 +49,6 @@ function DashboardContent() {
   const [diff, setDiff] = useState<DiffResponse | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [catalysts, setCatalysts] = useState<CatalystsResponse | null>(null);
-  const [derived, setDerived] = useState<DerivedResponse | null>(null);
   const [loadingActive, setLoadingActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -128,19 +126,6 @@ function DashboardContent() {
       .diff(primaryName)
       .then((d) => !cancelled && setDiff(d))
       .catch(() => !cancelled && setDiff(null));
-    return () => {
-      cancelled = true;
-    };
-  }, [primaryName]);
-
-  // Load derived plays (second-order beneficiaries) for the primary.
-  useEffect(() => {
-    if (!primaryName) return;
-    let cancelled = false;
-    api
-      .derived(primaryName)
-      .then((d) => !cancelled && setDerived(d))
-      .catch(() => !cancelled && setDerived(null));
     return () => {
       cancelled = true;
     };
@@ -379,23 +364,12 @@ function DashboardContent() {
             {catalysts && catalysts.count > 0 ? (
               <CatalystStrip data={catalysts} />
             ) : null}
-            {!isPeerView && derived?.has_data ? (
-              <DerivedPlays
-                data={derived}
-                onAdd={(p) => {
-                  const sel = getEcosystemSelection(primaryName);
-                  const custom: CustomCompany = {
-                    name: p.target_name,
-                    ticker: p.target_ticker,
-                    relation_type: "adjacent",
-                  };
-                  if (!sel.custom.some((c) => c.name.toLowerCase() === custom.name.toLowerCase())) {
-                    setEcosystemSelection(primaryName, {
-                      ...sel,
-                      custom: [...sel.custom, custom],
-                    });
-                  }
-                }}
+            {!isPeerView && ecosystem ? (
+              <EcosystemMap
+                ecosystem={ecosystem}
+                quotes={quotes}
+                activeCompany={activeName}
+                onSelect={switchTo}
               />
             ) : null}
             {!isPeerView && diff && (showDiff || !!diff.verdict_change) ? (
