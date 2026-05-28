@@ -27,7 +27,9 @@ logger = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT = 90.0
 BROWSER_TIMEOUT = 90_000  # ms for Playwright
-MAX_CONCURRENT = 5
+# G1: bumped 5 -> 8 to absorb the extra browser_fetch load from per-SERP
+# article scraping.
+MAX_CONCURRENT = 8
 MAX_RETRIES = 2
 RETRY_DELAY = 3.0
 
@@ -202,7 +204,7 @@ async def execute_query(query: ScrapeQuery) -> list[ScrapeResult]:
 
 async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
     """Inner dispatch — called by execute_query with retry wrapper."""
-    # SERP queries → Google search via REST API
+    # SERP queries → Google search via REST API + per-article browser_fetch (G1)
     if query.source_type in (SourceType.SERP_NEWS, SourceType.SERP_WEB):
         st = "news" if query.source_type == SourceType.SERP_NEWS else "web"
         items = await serp_search(
@@ -213,24 +215,57 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
             return []
         item = items[0]
         article_urls = item.get("article_urls", [])
-        # Use the first article URL if available, else fall back to query text
-        best_url = article_urls[0] if article_urls else query.query_text
-        return [
+
+        # G1: SERP snippet result #0 — cheap immediate context, kept so the
+        # analyst always has something even if every browser_fetch fails.
+        snippet_url = article_urls[0] if article_urls else query.query_text
+        results: list[ScrapeResult] = [
             ScrapeResult(
                 query_id=query.query_id,
                 company_name=query.company_name,
                 lens_id=query.lens_id,
                 tier=query.tier,
                 source_type=query.source_type,
-                url=best_url,
+                url=snippet_url,
                 title=f"SERP: {query.query_text[:100]}",
                 snippet=item["raw_text"][:500],
                 raw_content=item["raw_text"][:5000],
-                source_name=_domain(best_url) if best_url.startswith("http") else "Google",
-                source_credibility=_source_credibility(best_url),
+                source_name=_domain(snippet_url) if snippet_url.startswith("http") else "Google",
+                source_credibility=0.5,
                 article_urls=article_urls[:5],
             )
         ]
+
+        # G1: scrape top-N actual articles. Depth comes from the ScrapeQuery
+        # (set by query_gen from scan intensity: low=1, medium=2, high=3).
+        depth = max(0, int(query.serp_scrape_depth or 0))
+        for url in article_urls[:depth]:
+            try:
+                html = await browser_fetch(url)
+            except Exception as exc:
+                logger.warning("G1 article fetch failed for %s: %s", url, exc)
+                continue
+            text = re.sub(r"<[^>]+>", " ", html)
+            text = re.sub(r"\s+", " ", text).strip()
+            if not text:
+                continue
+            results.append(
+                ScrapeResult(
+                    query_id=f"{query.query_id}_art{len(results)}",
+                    company_name=query.company_name,
+                    lens_id=query.lens_id,
+                    tier=query.tier,
+                    source_type=query.source_type,
+                    url=url,
+                    title=text[:150],
+                    snippet=text[:500],
+                    raw_content=text[:5000],
+                    source_name=_domain(url),
+                    source_credibility=_source_credibility(url),
+                    article_urls=[url],
+                )
+            )
+        return results
 
     # All page scraping → Scraping Browser (handles CAPTCHAs + JS)
     elif query.source_type in (
@@ -264,12 +299,26 @@ async def execute_queries(
     queries: list[ScrapeQuery],
     concurrency: int = MAX_CONCURRENT,
 ) -> list[ScrapeResult]:
-    """Execute many queries with bounded concurrency."""
+    """Execute many queries with bounded concurrency.
+
+    G1: deduplicates ScrapeResults by URL so the same article surfacing
+    from multiple SERP queries is only scraped + emitted once.
+    """
     sem = asyncio.Semaphore(concurrency)
+    seen_urls: set[str] = set()
+    lock = asyncio.Lock()
 
     async def _bounded(q: ScrapeQuery) -> list[ScrapeResult]:
         async with sem:
-            return await execute_query(q)
+            results = await execute_query(q)
+        unique: list[ScrapeResult] = []
+        async with lock:
+            for r in results:
+                if r.url in seen_urls:
+                    continue
+                seen_urls.add(r.url)
+                unique.append(r)
+        return unique
 
     nested = await asyncio.gather(*[_bounded(q) for q in queries])
     return [r for batch in nested for r in batch]

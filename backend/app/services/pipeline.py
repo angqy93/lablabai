@@ -276,7 +276,9 @@ async def scrape_company(
         "company_ticker": company.ticker,
         "query_count": len(queries),
         "result_count": len(results),
-        "results": result_dicts[:50],
+        # G1: cap raised 50 -> 100 to accommodate per-SERP article scraping.
+        # execute_queries() already dedupes by URL so this is a post-dedup ceiling.
+        "results": result_dicts[:100],
         "from_cache": False,
     }
 
