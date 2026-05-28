@@ -66,6 +66,9 @@ class ScrapeQuery(BaseModel):
     query_text: str
     priority: int = 1
     time_range: str | None = None  # "d"=24h, "w"=week, "m"=month; None=default
+    # G1: per-SERP article-scrape depth. Set by the query generator from the
+    # scan intensity (low=1, medium=2, high=3). Ignored for non-SERP queries.
+    serp_scrape_depth: int = 3
 
 
 class ScrapeResult(BaseModel):

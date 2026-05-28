@@ -218,6 +218,8 @@ def generate_queries(
     has_ticker = bool(ticker)
     dateb = today.strftime("%Y-%m-%d")
     limit = INTENSITY_LIMITS[intensity]
+    # G1: how many article URLs to scrape per SERP query.
+    serp_depth = {"low": 1, "medium": 2, "high": 3}.get(intensity, 3)
     # Resolve search-friendly name
     sname = resolve_search_name(company_name, search_name)
     # Build a short competitor context string for the competitive lens
@@ -264,6 +266,7 @@ def generate_queries(
                 source_type=tmpl["src"],
                 query_text=text,
                 time_range=tmpl.get("time_range"),
+                serp_scrape_depth=serp_depth,
             ))
 
     for kw in custom_keywords or []:
@@ -275,6 +278,7 @@ def generate_queries(
             tier=LENS_TIER[LensID.SENTIMENT],
             source_type=SourceType.SERP_NEWS,
             query_text=f'"{sname}" {kw}',
+            serp_scrape_depth=serp_depth,
         ))
 
     return queries
