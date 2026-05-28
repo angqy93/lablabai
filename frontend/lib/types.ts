@@ -78,6 +78,35 @@ export interface DirectoryResponse {
   items: DirectoryItem[];
 }
 
+export interface CalibrationExample {
+  signal_id: string;
+  company: string;
+  ticker: string | null;
+  first_seen_at: string | null;
+  return_30d: number | null;
+  return_90d: number | null;
+  headline: string | null;
+}
+
+export interface CalibrationResponse {
+  signal: {
+    signal_id: string;
+    signal_type: string | null;
+    direction: Direction | null;
+    headline: string | null;
+  };
+  similar_count: number;
+  tight_count: number;
+  matured_count_30d: number;
+  matured_count_90d: number;
+  avg_return_30d: number | null;
+  avg_return_90d: number | null;
+  hit_rate_30d: number | null;
+  examples: CalibrationExample[];
+  has_calibration: boolean;
+  is_matured: boolean;
+}
+
 export interface DiffResponse {
   company_name: string;
   ticker: string | null;

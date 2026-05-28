@@ -1,5 +1,6 @@
 import type {
   BriefResponse,
+  CalibrationResponse,
   CompanyListResponse,
   DiffResponse,
   DirectoryResponse,
@@ -68,6 +69,10 @@ export const api = {
     getJSON<ScanListResponse>(`/api/scans?company=${encodeURIComponent(company)}`),
   diff: (company: string) =>
     getJSON<DiffResponse>(`/api/diff/${encodeURIComponent(company)}`),
+  calibration: (signalId: string) =>
+    getJSON<CalibrationResponse>(
+      `/api/calibration/${encodeURIComponent(signalId)}`
+    ),
   directory: (q: string, opts: { curatedOnly?: boolean; limit?: number } = {}) => {
     const params = new URLSearchParams();
     params.set("q", q);

@@ -1,5 +1,6 @@
 import { Sparkle, ArrowUpRight, ArrowDownRight, Minus } from "lucide-react";
 import type { ReadacrossResponse, ExposureType } from "@/lib/types";
+import { CalibrationChip } from "./CalibrationChip";
 
 interface Props {
   data: ReadacrossResponse;
@@ -138,8 +139,14 @@ export function ReadacrossPanel({ data }: Props) {
                 >
                   {s.lens_id ?? "—"}
                 </span>
-                <span className="flex-1 text-sm" style={{ color: "var(--color-ink)" }}>
-                  {s.headline}
+                <span className="flex-1 flex flex-col gap-1 min-w-0">
+                  <span
+                    className="text-sm"
+                    style={{ color: "var(--color-ink)" }}
+                  >
+                    {s.headline}
+                  </span>
+                  <CalibrationChip signalId={s.signal_id} />
                 </span>
                 {s.confidence != null && (
                   <span
