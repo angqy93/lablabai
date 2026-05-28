@@ -10,8 +10,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -47,6 +49,11 @@ class Company(SQLModel, table=True):
     # so we don't re-invoke the agent on every /api/ecosystem load.
     discovery_attempted_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    # J6: daily-cron opt-in. Cron iterates rows WHERE cron_enabled = true.
+    cron_enabled: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default="false"),
     )
 
 
@@ -378,6 +385,39 @@ class ScheduleConfig(SQLModel, table=True):
         sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
     )
     updated_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
+
+
+class DashboardSnapshot(SQLModel, table=True):
+    """J1/J2: pre-materialised dashboard payload per (scan, company)."""
+
+    __tablename__ = "dashboard_snapshots"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "company_id", name="uq_dashboard_snap"),
+        Index("ix_dash_snap_company_date", "company_id", "scan_date"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    scan_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True
+        )
+    )
+    company_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("companies.id"), nullable=False, index=True
+        )
+    )
+    scan_date: datetime = Field(
+        sa_column=Column(Date, nullable=False, index=True)
+    )
+    payload: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column(JSONB, nullable=False, server_default="{}"),
+    )
+    built_at: datetime = Field(
         default_factory=_utcnow,
         sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
     )
