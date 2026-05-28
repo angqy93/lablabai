@@ -25,8 +25,11 @@ meta:
     were shipped on 2026-05-28.
     `v05_plan:` is the Agent & Scraping Improvement Plan (G1-G8) —
     SHIPPED 2026-05-28; G2 superseded v0.4 F10 (deep-fetch).
-    `v06_plan:` is the fast-persistent-demo iteration (H1-H5). H1+H5
-    landed during diagnosis; H2-H4 are pending user sign-off.
+    `v06_plan:` is the fast-persistent-demo iteration (H1-H16). The
+    bulk landed on 2026-05-28; see v06_priority_order for status.
+    `v07_plan:` is pre-materialized dashboard snapshots + multi-day
+    history navigation (J1-J7). NOT yet started — handover-ready
+    spec written 2026-05-28 for the next developer.
 
 # ---------------------------------------------------------------------------
 # Stack
@@ -2707,6 +2710,601 @@ v06_global_notes:
       on hard vs soft cap.
     - Sentiment scraping improvements. Pending user clarification on
       what specifically feels weak today.
+
+# ===========================================================================
+# v0.7 PLAN — Pre-materialized dashboard snapshots + multi-day navigation
+#
+# Status: NOT started. Handover-ready spec for a new developer.
+# Reading order before touching code:
+#   1. GUARDRAIL.md
+#   2. This v0.7 plan
+#   3. v06_shipped (especially H2 persistence + H15/H16 perf fixes)
+#   4. backend/app/services/scan_persistence.py (existing materialization
+#      glue we are extending — read it in full before writing J2)
+#
+# Why this exists:
+#   Today's dashboard takes 30-90 seconds cold and 15-40 seconds warm.
+#   We measured the cause: the read endpoints lazily JOIN + walk JSONB
+#   that already lives in 5-6 tables. After H16 we cut the worst case
+#   ~3x but the architecture is still "compute on every read."
+#
+#   The user wants a daily-cron model: a background job runs scans once
+#   per day per primary, and analysts open the dashboard at 9am to view
+#   the result and to navigate BACK in time across previous days.
+#
+#   v0.7 separates the producer (scan + materialize) from the consumer
+#   (a single fast read of a pre-built JSONB blob). The dashboard goes
+#   from 30-90s -> <500ms, and historical navigation falls out for free
+#   because scans are already per-day.
+#
+# What v0.7 does NOT do:
+#   - Cross-day diffing / "what changed since Tuesday" — call that v0.8.
+#   - Mid-scan live preview — /scanning page (G8) already covers it.
+#   - Move JSONB to relational signal tables — keep the v0.6 contract.
+#   - Touch the scan pipeline itself — only the post-scan persistence.
+# ===========================================================================
+v07_plan:
+
+  J1_dashboard_snapshot_schema:
+    priority: P0
+    status: planned
+    estimated_hours: 0.75
+    title: dashboard_snapshots table + scan_calendar view + alembic migration
+    spec: |
+      # GOAL
+      One row per (scan, company) that holds the fully-resolved dashboard
+      payload as JSONB. Indexed by (company_id, scan_date) for the
+      historical date-picker.
+
+      # MODEL
+      Add to backend/app/db/models.py:
+
+          class DashboardSnapshot(SQLModel, table=True):
+              __tablename__ = "dashboard_snapshots"
+              __table_args__ = (
+                  UniqueConstraint("scan_id", "company_id",
+                                   name="uq_dashboard_snap"),
+                  Index("ix_dash_snap_company_date",
+                        "company_id", "scan_date"),
+              )
+              id: int | None = Field(default=None, primary_key=True)
+              scan_id: int = Field(
+                  sa_column=Column(Integer,
+                      ForeignKey("scans.id", ondelete="CASCADE"),
+                      nullable=False, index=True),
+              )
+              company_id: int = Field(
+                  sa_column=Column(Integer,
+                      ForeignKey("companies.id"),
+                      nullable=False, index=True),
+              )
+              # Denormalized for fast `date = ?` queries from the
+              # frontend date picker without a JOIN to scans.
+              scan_date: date = Field(
+                  sa_column=Column(Date, nullable=False, index=True),
+              )
+              payload: dict[str, Any] = Field(
+                  default_factory=dict,
+                  sa_column=Column(JSONB, nullable=False,
+                                   server_default="{}"),
+              )
+              built_at: datetime = Field(
+                  default_factory=_utcnow,
+                  sa_column=Column(DateTime(timezone=True),
+                      nullable=False, default=_utcnow),
+              )
+
+      # PG VIEW
+      Add a PostgreSQL view via alembic raw SQL — used by the date picker:
+
+          CREATE VIEW scan_calendar AS
+          SELECT
+              s.primary_id          AS company_id,
+              c.name                AS company_name,
+              date(s.completed_at)  AS scan_date,
+              s.id                  AS scan_id,
+              s.status              AS status,
+              s.intensity           AS intensity
+          FROM scans s
+          JOIN companies c ON c.id = s.primary_id
+          WHERE s.status = 'completed' AND s.completed_at IS NOT NULL
+          ORDER BY s.primary_id, scan_date DESC;
+
+      # ALEMBIC
+      New migration file:
+          backend/migrations/versions/{rev}_dashboard_snapshots.py
+      upgrade():
+          1. op.create_table("dashboard_snapshots", ...)
+          2. op.create_index("ix_dash_snap_company_date",
+                             "dashboard_snapshots",
+                             ["company_id", "scan_date"])
+          3. op.execute("CREATE VIEW scan_calendar AS ...")
+      downgrade():
+          1. op.execute("DROP VIEW IF EXISTS scan_calendar")
+          2. op.drop_index + op.drop_table
+
+      # FILES AFFECTED
+      - backend/app/db/models.py: + DashboardSnapshot
+      - backend/migrations/versions/{new_rev}_dashboard_snapshots.py: new
+      - SPEC.yaml: bump migrations_planned
+
+      # ACCEPTANCE
+      - `alembic upgrade head` succeeds against Neon.
+      - `alembic downgrade -1` then `upgrade head` round-trips cleanly.
+      - SELECT * FROM scan_calendar WHERE company_name='NVIDIA' returns
+        the existing scan_id=4 row.
+      - Existing dashboard endpoints unchanged (no behaviour shift yet).
+
+  J2_build_dashboard_snapshot_service:
+    priority: P0
+    status: planned
+    estimated_hours: 3.0
+    title: materialize every endpoint into one prebuilt payload
+    spec: |
+      # GOAL
+      A pure function that takes (session, scan_id, company_id) and
+      writes one DashboardSnapshot row whose payload contains EVERYTHING
+      the dashboard renders today, fully resolved.
+
+      # SHAPE OF THE PAYLOAD
+      The frontend already consumes the existing endpoint responses, so
+      we mirror those shapes inside one envelope. Aim for "if I serialise
+      this into a flat tree, every dashboard component can drink from
+      `payload.X`":
+
+          {
+            "scan": {
+              "id": int,
+              "primary_id": int,
+              "scan_date": "YYYY-MM-DD",
+              "intensity": "low|medium|high",
+              "completed_at": iso8601
+            },
+            "primary": {                          # was /api/companies/X
+              "name": str, "ticker": str, "sector": str
+            },
+            "ecosystem": {                        # was /api/ecosystem
+              "primary": { ... },
+              "competitors":[{name, ticker, sector, reason, exposure}],
+              "customers":  [...],
+              "suppliers":  [...],
+              "adjacent":   [...]
+            },
+            "brief": {                            # was /api/brief
+              "headline": str,
+              "overall_direction": str,
+              "key_risks": [...],
+              "key_opportunities": [...],
+              "bottlenecks": [
+                {
+                  layer, description, severity, trend, confidence,
+                  supporting_signals: [ResolvedSignal, ...],
+                  supporting_signal_evidence: [EvidenceRecord, ...]
+                }
+              ],
+              "contradictions": [{..., supporting_signals: [...]}],
+              "beneficiaries": [...],
+              "at_risk": [...],
+              "neutral_exposures": [...]
+            },
+            "summary_cards": {                    # was /api/summary
+              "news_summary": [str, str, str],
+              "opportunity": {...} | null,
+              "risk":        {...} | null
+            },
+            "narrative": {                        # G4 narrative_agent per company
+              # one block per company in the ecosystem; key is company name
+              "<company name>": { news_summary, opportunity, risk }
+            },
+            "news_top_50": [                      # was /api/news?limit=50
+              {url, headline, source, source_class, lens_id,
+               direction, importance_score, published_at}
+            ],
+            "stock_chart": {                      # was /api/quotes + /api/signal_first_seen
+              "tickers": ["NVDA", ...],
+              "quotes": {NVDA: {price, change, ohlc_30d}, ...},
+              "signal_markers": [{date, ticker, signal_id,
+                                  direction, headline}]
+            },
+            "catalysts": [...],                   # was /api/catalysts
+            "derived_plays": [...],               # was /api/derived (still hidden but stored)
+            "peer_exposures": {TICKER: {exposure_type, severity,
+                                        confidence, blurb,
+                                        supporting_signals[]}},
+            "built_at": iso8601,
+            "schema_version": 1                   # bump on payload shape changes
+          }
+
+      # IMPLEMENTATION OUTLINE
+      New file backend/app/services/dashboard_snapshot.py:
+
+          async def build_dashboard_snapshot(
+              session: AsyncSession,
+              *,
+              scan_id: int,
+              primary_id: int,
+          ) -> DashboardSnapshot:
+              # 1. Load Scan row + sanity-check status=completed.
+              # 2. Load ecosystem via repositories.get_ecosystem_with_edges
+              #    so reasons are included. Then take a SNAPSHOT of the
+              #    edges as they were at this scan's completion time so
+              #    historical view doesn't drift when edges change later.
+              # 3. Build signal_lookup ONCE for this scan (H15/H16 pattern,
+              #    project only extracted_signals) — feed into everything
+              #    below.
+              # 4. Resolve evidence ONCE for every signal that any
+              #    bottleneck / contradiction / peer_exposure references.
+              #    Reuse services/evidence_resolver.py.
+              # 5. Load Bottleneck + CompanyExposure + DerivedExposure
+              #    rows for this scan_id; merge into the payload shape
+              #    with already-resolved supporting_signals.
+              # 6. Load news_items for the primary, ranked via
+              #    news_ranker.rank_news, top 50.
+              # 7. Load Quote / ohlc_30d for every ticker in the
+              #    ecosystem + the primary. Inline them.
+              # 8. Load Catalyst rows for the primary's next 120 days.
+              # 9. Pull Scan.narratives / derived_plays / peer_exposures
+              #    JSONB directly into the payload (already shipped by H2).
+              # 10. Assemble final dict; UPSERT into dashboard_snapshots
+              #     on conflict (scan_id, company_id) DO UPDATE SET
+              #     payload=excluded.payload, built_at=excluded.built_at.
+
+      Helper functions live in the same file. NO existing endpoint code
+      changes here — pure read + write.
+
+      # IDEMPOTENCE + RETRIES
+      The UPSERT must be safe to run any number of times. If anything
+      below step 10 fails, do NOT write a partial payload. Wrap the
+      whole build in try/except and log; let the caller (J6 cron)
+      retry the next day.
+
+      # PERFORMANCE TARGET
+      For an 18-company scan, build_dashboard_snapshot should complete in
+      <30s on warm Neon. This is single-digit-percent of a scan's runtime
+      so it doesn't move the scan_time budget.
+
+      # FILES AFFECTED
+      - new: backend/app/services/dashboard_snapshot.py
+      - backend/app/api/scan.py: call build_dashboard_snapshot at the
+        very end of the SSE stream, right before yielding "complete",
+        for the primary company. (Snapshots for peers are nice-to-have
+        but not required for v0.7 — dashboard only renders the primary.)
+
+      # ACCEPTANCE
+      - Running `await build_dashboard_snapshot(s, scan_id=4,
+        primary_id=NVIDIA.id)` writes one DashboardSnapshot row.
+      - The payload has every top-level key listed above. Missing data
+        (e.g. no bottlenecks for that scan) returns [] not null, so the
+        frontend renders without crashes.
+      - Re-running the build for the same (scan, company) UPDATES the
+        row, doesn't INSERT a duplicate.
+      - No supporting_signals in the payload contain raw "sig_xxxxx"
+        codes — they are all resolved to ResolvedSignal dicts.
+
+  J3_dashboard_endpoint:
+    priority: P0
+    status: planned
+    estimated_hours: 0.75
+    title: GET /api/dashboard/{company} reads one snapshot row
+    spec: |
+      # GOAL
+      Single new endpoint that takes a company name and optionally a
+      date or scan_id, returns the prebuilt payload from
+      dashboard_snapshots in <500ms.
+
+      # CONTRACT
+      GET /api/dashboard/{company}                  # latest snapshot
+      GET /api/dashboard/{company}?date=2026-05-28  # that day's snapshot
+      GET /api/dashboard/{company}?scan_id=4        # explicit scan
+
+      Response: the DashboardSnapshot.payload (literally JSON-encoded
+      JSONB column). Adds an envelope so the frontend can tell which
+      snapshot it got:
+
+          {
+            "snapshot": {
+              "scan_id": int, "scan_date": "YYYY-MM-DD",
+              "built_at": iso8601, "schema_version": 1
+            },
+            ... rest of the payload ...
+          }
+
+      # RESOLUTION RULES
+      1. find_company_by_name_or_alias -> primary_id (cached: see J4).
+      2. If `scan_id` provided: load that specific snapshot for
+         (scan_id, primary_id). 404 if missing.
+      3. Else if `date` provided: load WHERE company_id=primary_id AND
+         scan_date=date. 404 if missing.
+      4. Else: load latest by scan_date DESC. 404 if no snapshots at
+         all.
+
+      # FALLBACK FOR MISSING SNAPSHOTS
+      If a request hits a (company, date) that has a completed Scan but
+      no DashboardSnapshot yet (e.g. snapshot builder failed, or running
+      v0.7 against pre-existing scans before backfill J7), return:
+          { "snapshot": null,
+            "fallback": true,
+            "scan_id": int,
+            "message": "Snapshot missing; rebuild via
+                        scripts.backfill_snapshots {scan_id}"
+          }
+      Status 200. Frontend renders a "Rebuilding…" placeholder and
+      shows the legacy endpoints in the meantime.
+
+      # FILES AFFECTED
+      - new: backend/app/api/dashboard.py (or extend existing dashboard.py)
+      - backend/main.py: wire app.include_router(dashboard_router)
+
+      # ACCEPTANCE
+      - After J2 has built a snapshot for scan_id=4:
+          curl http://127.0.0.1:8000/api/dashboard/NVIDIA
+          returns the payload in <500ms.
+      - curl ".../api/dashboard/NVIDIA?date=2026-05-28" returns the
+        same payload.
+      - curl ".../api/dashboard/NVIDIA?date=2025-01-01" returns
+        snapshot=null with fallback=true (no scan that day).
+
+  J4_request_scoped_company_cache:
+    priority: P1
+    estimated_hours: 0.5
+    title: avoid 13s find_company calls — request cache + warmup ping
+    spec: |
+      # PROBLEM (measured 2026-05-28)
+      find_company_by_name_or_alias takes 13.35s cold on Neon free tier
+      because (a) auto-suspend, (b) the 4-clause OR with an array @>
+      probe. Every dashboard endpoint calls it -> ~80s of duplicated
+      wait across one page load.
+
+      # DECISION
+      1. Request-scope a tiny in-process cache (per-process dict keyed
+         by lowercase name) with 60-second TTL. NOT a global LRU — just
+         a TTLCache so concurrent dashboard requests during the same
+         minute don't repeatedly hit Neon for the same name.
+      2. Keep the H12 warmup ping but extend it to ALSO touch the
+         companies table:
+              await session.execute(
+                  text("SELECT 1 FROM companies LIMIT 1")
+              )
+         so the first real query doesn't pay the table cold-cache cost.
+
+      # FILES AFFECTED
+      - backend/app/db/repositories.py: wrap find_company with the
+        TTLCache (use `cachetools.TTLCache` or a hand-rolled dict +
+        time check — both fine).
+      - backend/app/api/companies.py: extend /api/warmup query.
+
+      # ACCEPTANCE
+      - After warmup, find_company_by_name_or_alias("NVIDIA") returns
+        in <100ms on the second call.
+      - No correctness change: if a Company is renamed mid-cache-TTL
+        the worst case is 60s of stale lookup — acceptable.
+
+  J5_frontend_dashboard_refactor:
+    priority: P0
+    estimated_hours: 3.0
+    title: dashboard page reads ONE snapshot + date picker UI
+    spec: |
+      # GOAL
+      Replace today's 6-endpoint waterfall with a single
+      `api.dashboard(company, date)` call. Add a date picker in the
+      header so users can navigate back in time.
+
+      # FRONTEND CHANGES
+      1. NEW: frontend/lib/dashboardSnapshot.ts — types for the
+         payload shape from J3. Mirror the TS types we already have
+         for BriefResponse / EcosystemResponse / etc. but as a
+         flat envelope.
+      2. frontend/lib/api.ts:
+            dashboard: (company: string, opts?: { date?: string;
+                                                  scanId?: number })
+              -> Promise<DashboardSnapshotResponse>
+            scanCalendar: (company: string)
+              -> Promise<Array<{ scan_date, scan_id, status }>>
+      3. NEW: frontend/components/DatePicker.tsx — a 7-day or 30-day
+         calendar that highlights available dates from
+         api.scanCalendar(). Default to "today" when there's a
+         snapshot for today, else the latest available date.
+      4. frontend/app/dashboard/page.tsx: REWRITE.
+         - Remove all the parallel useEffect+api.* fetches.
+         - One useEffect that calls api.dashboard(company, { date })
+           and stuffs the response into state.
+         - Pass slices of payload into the existing child components
+           (MasterBrief, PeerImpactMap, StockChart, NewsTable,
+           CatalystStrip, SummaryCards) — they keep working unchanged
+           because the payload shape mirrors their current props.
+         - Add the DatePicker into the header next to the company
+           title. When the user picks a date, push a new URL
+           ?date=YYYY-MM-DD and re-fetch.
+         - When response.fallback === true, render the existing
+           legacy endpoints as a degraded path so the user is never
+           blocked.
+
+      # URL CONTRACT
+      /dashboard?company=NVIDIA              -> latest
+      /dashboard?company=NVIDIA&date=...     -> historical
+      /dashboard?company=NVIDIA&scan_id=...  -> explicit (for diffs)
+
+      # FILES AFFECTED
+      - new: frontend/components/DatePicker.tsx
+      - new: frontend/lib/dashboardSnapshot.ts
+      - frontend/lib/api.ts: + dashboard + scanCalendar
+      - frontend/app/dashboard/page.tsx: rewrite
+
+      # ACCEPTANCE
+      - First-paint of /dashboard?company=NVIDIA is < 1s once the
+        snapshot exists. Verified by Network tab: ONE request to
+        /api/dashboard, < 500ms.
+      - The DatePicker shows highlighted dates only for scan dates
+        that exist in scan_calendar.
+      - Picking a date navigates instantly (same speed as the latest
+        page) and loads that day's data.
+      - Legacy endpoints (/api/brief, /api/ecosystem) still respond
+        for backward compatibility but the dashboard does not call
+        them on the happy path.
+
+  J6_daily_cron_routine:
+    priority: P1
+    estimated_hours: 1.0
+    title: cron / scheduled scan that wakes daily and materializes
+    spec: |
+      # GOAL
+      A scheduled job that runs at 6am server time per day, for every
+      "active" primary company, runs the full scan pipeline, and
+      materializes the snapshot. Users opening the dashboard at 9am see
+      <500ms loads with fresh data.
+
+      # MECHANISM
+      Two options — pick A unless ops requires B.
+
+      ## A. Claude Code CronCreate routine (simplest)
+      `/schedule create "daily NVIDIA scan" 0 6 * * *`
+      The routine body POSTs /api/scan for each primary in
+      `companies` where a new `companies.cron_enabled` boolean is true.
+
+      ## B. Real cron on the host
+      A small Python script (backend/scripts/daily_cron.py) that:
+        1. SELECT id, name, ticker FROM companies WHERE cron_enabled.
+        2. For each, POST /api/scan with intensity=low + use_picker_only=false
+           (the cron WANTS the LLM-discovered ecosystem, not a fixed pick).
+        3. After the SSE stream completes, the scan.py end-of-stream
+           hook (added in J2) writes the snapshot. Cron doesn't need
+           to call materialize directly.
+      Add a row to crontab.
+
+      # NEW SCHEMA TOUCH
+      Add `Company.cron_enabled: bool = False` so we don't auto-scan
+      every company in the DB. Alembic migration:
+          op.add_column("companies",
+              sa.Column("cron_enabled", sa.Boolean(),
+                        nullable=False, server_default="false"))
+
+      # OPS NOTE
+      On Neon free tier, expect ~10 min per company for a high-intensity
+      scan. A 5-primary fleet on a 24h cron leaves plenty of headroom.
+
+      # FILES AFFECTED
+      - new: backend/scripts/daily_cron.py
+      - backend/app/db/models.py: + cron_enabled
+      - new alembic migration: companies_cron_enabled.py
+
+      # ACCEPTANCE
+      - `python -m scripts.daily_cron --dry-run` lists every
+        cron_enabled primary without actually scanning.
+      - Running with --primary=NVIDIA actually scans NVIDIA, persists,
+        and materializes a DashboardSnapshot for today's date.
+      - The next /api/dashboard/NVIDIA call hits today's snapshot.
+
+  J7_backfill_existing_scans:
+    priority: P0
+    estimated_hours: 0.5
+    title: one-shot script to materialize snapshots for pre-v0.7 scans
+    spec: |
+      # GOAL
+      v0.6 left ~3 completed Scan rows in the DB (e.g. scan_id=2, 4).
+      They have no DashboardSnapshot yet. Until backfill runs, the
+      dashboard will hit J3's fallback path. Run the backfill once after
+      J2 ships.
+
+      # SCRIPT
+          backend/scripts/backfill_snapshots.py
+
+          Usage:
+              uv run python -m scripts.backfill_snapshots             # all
+              uv run python -m scripts.backfill_snapshots --scan-id 4 # one
+              uv run python -m scripts.backfill_snapshots --since 2026-05-01
+
+      # IMPLEMENTATION
+      SELECT scan_id, primary_id FROM scans WHERE status='completed'
+      AND (...optional filters...) AND NOT EXISTS (
+          SELECT 1 FROM dashboard_snapshots ds
+          WHERE ds.scan_id = scans.id AND ds.company_id = scans.primary_id
+      );
+      For each row -> await build_dashboard_snapshot(...).
+      Log progress; safe to interrupt and resume.
+
+      # ACCEPTANCE
+      - After running with no args, SELECT count(*) FROM
+        dashboard_snapshots equals SELECT count(*) FROM scans WHERE
+        status='completed'.
+      - Re-running is a no-op (the WHERE NOT EXISTS skips).
+
+# Priority order for v0.7 execution.
+v07_priority_order:
+  P0_required_for_speed_and_history:
+    - J1 dashboard_snapshot schema (0.75h)
+    - J2 build_dashboard_snapshot service (3.0h)
+    - J3 dashboard endpoint (0.75h)
+    - J5 frontend dashboard refactor (3.0h)
+    - J7 backfill existing scans (0.5h)
+  P1_ops_layer:
+    - J4 request-scoped company cache (0.5h)
+    - J6 daily cron routine (1.0h)
+  total_estimated: 9.5h (~1 focused day)
+
+# Notes that apply to v0.7 overall — read before executing.
+v07_global_notes:
+  expected_performance_after_v07: |
+    Cold dashboard load: 30-90s -> <500ms (single PG read).
+    Warm dashboard load: 15-40s -> <200ms.
+    Date navigation: instant (no extra computation).
+    Scan run-time: unchanged at ~8-10 min for a 5-company scan
+    (+ ~10-30s for materialization at the end). Cron runs this in
+    the background so the user never waits on it.
+
+  payload_size_estimate: |
+    A typical 5-company scan's prebuilt payload is ~50-150KB JSONB.
+    For 1 primary * 365 days = ~25-50MB / year. Neon free tier (0.5GB
+    storage) holds ~10 primaries * 1 year. Promote to Neon paid OR
+    add a retention policy (keep last 90 days hot, archive older)
+    when this becomes the bottleneck.
+
+  schema_version: |
+    Always set "schema_version": 1 in the payload. If the dashboard's
+    expected shape ever changes (e.g. a new component needs a field),
+    bump the version and either rebuild old snapshots or version the
+    reader. NEVER change the shape silently — every dashboard renders
+    months of historical snapshots.
+
+  ecosystem_drift_is_intentional: |
+    The ecosystem inside each snapshot is FROZEN as it was on that
+    scan day. If NVIDIA acquires a company in June, the May 28
+    snapshot still shows the May 28 ecosystem. This is correct —
+    historical views should reflect historical reality. Surface this
+    in the UI as a small "as of 2026-05-28" label on the
+    PeerImpactMap header.
+
+  out_of_scope_for_v07: |
+    - Diffing two snapshots ("what changed between Tuesday and
+      Friday"). The data is there; the UI is not. -> v0.8.
+    - Aggregating across snapshots ("show me NVIDIA's verdict over
+      30 days"). -> v0.8.
+    - Realtime push updates. The user explicitly chose a
+      "background cron + open at 9am" model. Pushes are not needed.
+    - Replacing JSONB with a relational signal table. JSONB stays
+      the source of truth; snapshots are the read cache.
+    - Multi-tenant / auth. Out of scope.
+
+  migrations_planned:
+    - {rev}_dashboard_snapshots.py (J1): table + scan_calendar view.
+    - {rev}_companies_cron_enabled.py (J6): bool column.
+
+  handover_checklist:
+    - [ ] Read GUARDRAIL.md.
+    - [ ] Read v06_shipped sections H2, H7, H15, H16 — they
+      document the persistence + perf decisions that v0.7 extends.
+    - [ ] Skim backend/app/services/scan_persistence.py (the
+      existing materialization glue; J2 follows the same patterns).
+    - [ ] Skim backend/app/services/evidence_resolver.py — J2 reuses
+      its API for resolving signal evidence inside snapshots.
+    - [ ] Read this v07_plan top to bottom before writing any code.
+    - [ ] Run the existing pipeline against NVIDIA + 4 picks once
+      with use_picker_only=true so you have a fresh Scan row to
+      build a snapshot against (saves time vs full LLM scan).
+    - [ ] Implement J1 → J2 → J3 → J7 first (backend slice that
+      makes the API work). Verify with curl before touching frontend.
+    - [ ] THEN J5 (frontend refactor). Hold off on J4 (cache) and J6
+      (cron) until the happy path is proven end-to-end.
+
 v03_shipped:
   P2_5_second_order:
     shipped_on: 2026-05-28
