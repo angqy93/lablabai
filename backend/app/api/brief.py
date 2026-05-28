@@ -19,19 +19,34 @@ from app.services.evidence_resolver import resolve_signal_evidence
 async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str, dict]:
     """G5: map sig_xxx -> {signal_id, headline, lens_id, direction, confidence}.
 
-    Reads every CompanyScan's extracted_signals JSONB and flattens it.
+    H2 writes extracted_signals as a FLAT list of signal dicts (each carries
+    its lens_id). Older writers used nested {"lenses": [{"signals": [...]}]}.
+    Support both shapes — the flat path is the perf-critical one.
     """
     stmt = select(CompanyScan).where(CompanyScan.scan_id == scan_id)
     company_scans = list((await session.execute(stmt)).scalars().all())
     lookup: dict[str, dict] = {}
     for cs in company_scans:
         es = cs.extracted_signals or []
-        # extracted_signals is stored as either a list of {lens_id, signals}
-        # blocks or {"lenses": [...]} depending on the call site. Handle both.
+        # H2 path: flat list of signal dicts.
+        if isinstance(es, list) and es and isinstance(es[0], dict) and "lens_id" in es[0]:
+            for sig in es:
+                if not isinstance(sig, dict):
+                    continue
+                sid = sig.get("signal_id") or sig.get("id")
+                if not sid:
+                    continue
+                lookup[sid] = {
+                    "signal_id": sid,
+                    "headline": sig.get("headline", ""),
+                    "lens_id": sig.get("lens_id", ""),
+                    "direction": sig.get("direction", "neutral"),
+                    "confidence": sig.get("confidence", 0),
+                }
+            continue
+        # Legacy nested shape.
         if isinstance(es, dict):
             lenses = es.get("lenses", [])
-        elif isinstance(es, list):
-            lenses = es
         else:
             lenses = []
         for lens in lenses:

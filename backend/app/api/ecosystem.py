@@ -31,16 +31,36 @@ def _company_dict(c) -> dict:
 
 async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str, dict]:
     """G6: same shape as brief._build_signal_lookup so peer_exposures'
-    supporting_signals resolve to headline + lens chips on the frontend."""
+    supporting_signals resolve to headline + lens chips on the frontend.
+
+    H2 writes extracted_signals as a FLAT list of {signal_id, lens_id,
+    headline, ...} dicts. Older /api/scan paths wrote the nested
+    {"lenses": [{"signals": [...]}]} shape. Support both.
+    """
     stmt = select(CompanyScan).where(CompanyScan.scan_id == scan_id)
     company_scans = list((await session.execute(stmt)).scalars().all())
     lookup: dict[str, dict] = {}
     for cs in company_scans:
         es = cs.extracted_signals or []
+        # H2 path: flat list of signal dicts.
+        if isinstance(es, list) and es and isinstance(es[0], dict) and "lens_id" in es[0]:
+            for sig in es:
+                if not isinstance(sig, dict):
+                    continue
+                sid = sig.get("signal_id") or sig.get("id")
+                if not sid:
+                    continue
+                lookup[sid] = {
+                    "signal_id": sid,
+                    "headline": sig.get("headline", ""),
+                    "lens_id": sig.get("lens_id", ""),
+                    "direction": sig.get("direction", "neutral"),
+                    "confidence": sig.get("confidence", 0),
+                }
+            continue
+        # Legacy nested shape.
         if isinstance(es, dict):
             lenses = es.get("lenses", [])
-        elif isinstance(es, list):
-            lenses = es
         else:
             lenses = []
         for lens in lenses:
