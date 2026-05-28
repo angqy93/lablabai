@@ -241,8 +241,14 @@ async def trigger_scan(req: ScanRequest):
         known_names = [c.name for c in all_companies]
         mentioned = extract_mentioned_companies(all_signals, known_names)
 
+        # H10: skip the agentic follow-up loop when the user curated the
+        # ecosystem on the /ecosystem picker. They explicitly told us what
+        # to scan — don't second-guess by adding more companies. Keep it
+        # on for the no-picker path (typing a name + Start scan).
+        skip_followup = req.use_picker_only
+
         # ── Phase 3.5: Multi-round Agentic Follow-up ──
-        for round_num in range(1, MAX_FOLLOWUP_ROUNDS + 1):
+        for round_num in range(1, 1 if skip_followup else MAX_FOLLOWUP_ROUNDS + 1):
             yield _sse("phase", {
                 "phase": "followup",
                 "message": f"Follow-up round {round_num}/{MAX_FOLLOWUP_ROUNDS}...",
