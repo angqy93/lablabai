@@ -391,6 +391,43 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P2_4_catalyst_calendar:
+    shipped_on: 2026-05-28
+    summary: |
+      90-day forward catalyst timeline (earnings / product / regulator /
+      investor_day / filing) per company. Rendered as a horizontal strip
+      beneath the Master Brief on the dashboard.
+    backend_changes:
+      - new SQLModel Catalyst (company_id, event_date, kind, summary,
+        source_url, confidence). Unique on (company_id, event_date,
+        kind, summary). Alembic migration d52b34fc9d5a.
+      - new backend/scripts/sync_catalysts.py — pulls earnings dates
+        via yfinance.Ticker.get_earnings_dates (best-effort, swallows
+        per-ticker failures) and merges a hand-curated CURATED dict
+        of thematic events (NVIDIA Blackwell B300, ASML CMD, Microsoft
+        Ignite, etc.). Idempotent via ON CONFLICT DO NOTHING.
+      - new app/api/catalysts.py — GET /api/catalysts/{company}?window_days=90.
+      - main.py mounts catalysts_router.
+    frontend_changes:
+      - lib/types.ts: CatalystKind, CatalystItem, CatalystsResponse.
+      - lib/api.ts: catalysts(company, windowDays).
+      - new components/CatalystStrip.tsx — horizontal scrollable strip
+        of CatalystCard tiles. Each tile has a kind chip (Earnings /
+        Regulator / Product / Investor / Filing), event date + D-N
+        badge, summary, confidence %, and an optional source link.
+        Tiles within 7 days get a tinted background.
+      - dashboard/page.tsx loads catalysts for the active company and
+        renders the strip beneath the Master Brief band.
+    initial_data: |
+      Synced once: 29 candidate catalysts inserted. NVIDIA shows 3
+      (Blackwell B300 product in 13 days, regulator review in 44 days,
+      NVDA earnings release in 90 days). Most other ecosystem companies
+      have at least their yfinance earnings date.
+    notes: |
+      SEC EDGAR 8-K parsing + press-release scraping from the SPEC plan
+      are deferred. Curated set is the demo backbone; yfinance fills
+      earnings dates for the rest.
+
   P2_3_calibration:
     shipped_on: 2026-05-28
     summary: |

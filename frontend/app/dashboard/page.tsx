@@ -11,6 +11,7 @@ import {
 } from "@/lib/storage";
 import type {
   BriefResponse,
+  CatalystsResponse,
   CompanyMeta,
   DiffResponse,
   EcosystemResponse,
@@ -27,6 +28,7 @@ import { ReadacrossPanel } from "@/components/ReadacrossPanel";
 import { MasterBrief } from "@/components/MasterBrief";
 import { PriceChip } from "@/components/PriceChip";
 import { DiffBanner } from "@/components/DiffBanner";
+import { CatalystStrip } from "@/components/CatalystStrip";
 import { EmptyState } from "@/components/EmptyState";
 
 function DashboardContent() {
@@ -43,6 +45,7 @@ function DashboardContent() {
   const [quotes, setQuotes] = useState<Record<string, Quote>>({});
   const [diff, setDiff] = useState<DiffResponse | null>(null);
   const [showDiff, setShowDiff] = useState(false);
+  const [catalysts, setCatalysts] = useState<CatalystsResponse | null>(null);
   const [loadingActive, setLoadingActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -124,6 +127,19 @@ function DashboardContent() {
       cancelled = true;
     };
   }, [primaryName]);
+
+  // Load the catalyst calendar for whichever company is in focus.
+  useEffect(() => {
+    if (!activeName) return;
+    let cancelled = false;
+    api
+      .catalysts(activeName, 120)
+      .then((c) => !cancelled && setCatalysts(c))
+      .catch(() => !cancelled && setCatalysts(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [activeName]);
 
   // Load read-across whenever the user pivots to a peer.
   useEffect(() => {
@@ -341,6 +357,9 @@ function DashboardContent() {
                 onSelectCompany={switchTo}
                 initiallyExpanded={!isPeerView}
               />
+            ) : null}
+            {catalysts && catalysts.count > 0 ? (
+              <CatalystStrip data={catalysts} />
             ) : null}
             {!isPeerView && diff && (showDiff || !!diff.verdict_change) ? (
               <DiffBanner data={diff} />

@@ -212,6 +212,32 @@ class NewsItem(SQLModel, table=True):
     )
 
 
+class Catalyst(SQLModel, table=True):
+    """Upcoming catalysts that subscribers should be aware of: earnings,
+    product launches, regulator decisions, investor days, scheduled filings."""
+
+    __tablename__ = "catalysts"
+    __table_args__ = (
+        UniqueConstraint("company_id", "event_date", "kind", "summary", name="uq_catalyst_dedupe"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    company_id: int = Field(
+        sa_column=Column(Integer, ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True)
+    )
+    event_date: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False, index=True)
+    )
+    kind: str  # earnings | regulator | product | investor_day | filing
+    summary: str
+    source_url: str | None = None
+    confidence: float | None = None
+    created_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
+
+
 class SignalHistory(SQLModel, table=True):
     """Append-only log of every signal we've ever emitted, plus the forward
     price reaction of the company. Powers the Calibration widget (P2.3)."""
