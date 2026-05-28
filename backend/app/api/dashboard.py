@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.engine import get_session
@@ -190,6 +190,36 @@ def _age_from_published(published_at):
     if months < 12:
         return f"{months}mo ago"
     return f"{days // 365}y ago"
+
+
+@router.get("/news/{company}/counts")
+async def get_news_counts(
+    company: str,
+    scan_id: int | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+):
+    """F9: per-source_class counts so NewsTable tabs can display item counts."""
+    primary, latest = await _load_latest(session, company, scan_id=scan_id)
+    counts: dict[str, int] = {
+        "news": 0, "analyst": 0, "filing": 0,
+        "social": 0, "jobs": 0, "other": 0,
+    }
+    if latest is None:
+        return {**counts, "total": 0}
+
+    stmt = (
+        select(NewsItem.source_class, func.count(NewsItem.id))
+        .where(NewsItem.company_id == primary.id)
+        .group_by(NewsItem.source_class)
+    )
+    if scan_id is not None:
+        stmt = stmt.where(NewsItem.scan_id == scan_id)
+    rows = (await session.execute(stmt)).all()
+    for cls, n in rows:
+        if cls in counts:
+            counts[cls] = int(n or 0)
+    counts["total"] = sum(counts.values())
+    return counts
 
 
 @router.get("/sentiment/{company}")

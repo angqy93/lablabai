@@ -144,16 +144,22 @@ _SOURCE_WEIGHTS = {
 
 
 # Domain → source_class mapping. Order matters: longer host-suffix wins.
+# F6: expanded to capture SERP results that previously fell through to "other"
+# (MSN, Globe&Mail, EconomicTimes, AnalyticsInsight, ZeroHedge, etc.). Yahoo
+# Finance moved from analyst→news (it's journalism more than sell-side analyst).
 _NEWS_HOSTS = {
     "reuters.com", "apnews.com", "bloomberg.com", "wsj.com", "ft.com",
     "cnbc.com", "marketwatch.com", "barrons.com", "investing.com",
     "theglobeandmail.com", "economictimes.com", "msn.com",
     "businessinsider.com", "forbes.com", "nytimes.com", "fortune.com",
     "axios.com", "techcrunch.com", "theinformation.com",
+    # F6 additions
+    "analyticsinsight.net", "zerohedge.com", "streetinsider.com",
+    "benzinga.com", "foxbusiness.com", "businesswire.com",
+    "prnewswire.com", "globenewswire.com", "finance.yahoo.com",
 }
 _ANALYST_HOSTS = {
     "seekingalpha.com", "tipranks.com", "semianalysis.com", "trendforce.com",
-    "analyticsinsight.net", "finance.yahoo.com",
 }
 _FILING_HOSTS = {"sec.gov"}
 _SOCIAL_HOSTS = {

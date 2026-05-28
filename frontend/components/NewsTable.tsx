@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   FileDown,
   SlidersHorizontal,
@@ -10,7 +11,7 @@ import {
 import { api } from "@/lib/api";
 import type {
   Direction,
-  NewsItem,
+  NewsCountsResponse,
   NewsResponse,
   SentimentResponse,
   SourceClass,
@@ -39,15 +40,29 @@ interface Props {
 }
 
 export function NewsTable({ companyName, ticker }: Props) {
+  const router = useRouter();
   const [tab, setTab] = useState<Tab>("news");
   const [data, setData] = useState<NewsResponse | null>(null);
   const [sentiment, setSentiment] = useState<SentimentResponse | null>(null);
+  const [counts, setCounts] = useState<NewsCountsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [directionFilter, setDirectionFilter] = useState<Direction | "all">("all");
 
   useEffect(() => {
     setDirectionFilter("all");
   }, [tab, companyName]);
+
+  // F9: fetch tab counts once per company.
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .newsCounts(companyName)
+      .then((c) => !cancelled && setCounts(c))
+      .catch(() => !cancelled && setCounts(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [companyName]);
 
   useEffect(() => {
     let cancelled = false;
@@ -132,27 +147,43 @@ export function NewsTable({ companyName, ticker }: Props) {
         className="flex items-center gap-1 mb-5 -mx-1 border-b"
         style={{ borderColor: "var(--color-border-soft)" }}
       >
-        {TAB_DEFS.map((t) => (
-          <button
-            key={t.key}
-            onClick={() => setTab(t.key)}
-            className="px-3 py-2 text-sm flex items-center gap-2 -mb-px transition"
-            style={{
-              color:
-                tab === t.key
-                  ? "var(--color-primary)"
-                  : "var(--color-ink-muted)",
-              borderBottom:
-                tab === t.key
-                  ? "2px solid var(--color-primary)"
-                  : "2px solid transparent",
-              fontWeight: tab === t.key ? 600 : 500,
-            }}
-          >
-            {t.icon}
-            {t.label}
-          </button>
-        ))}
+        {TAB_DEFS.map((t) => {
+          const count =
+            t.key === "news"
+              ? (counts?.news ?? 0) + (counts?.analyst ?? 0)
+              : t.key === "sentiment"
+              ? counts?.social ?? 0
+              : null;
+          return (
+            <button
+              key={t.key}
+              onClick={() => setTab(t.key)}
+              className="px-3 py-2 text-sm flex items-center gap-2 -mb-px transition"
+              style={{
+                color:
+                  tab === t.key
+                    ? "var(--color-primary)"
+                    : "var(--color-ink-muted)",
+                borderBottom:
+                  tab === t.key
+                    ? "2px solid var(--color-primary)"
+                    : "2px solid transparent",
+                fontWeight: tab === t.key ? 600 : 500,
+              }}
+            >
+              {t.icon}
+              {t.label}
+              {counts && count !== null ? (
+                <span
+                  className="text-xs tabular-nums"
+                  style={{ color: "var(--color-ink-muted)" }}
+                >
+                  ({count})
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
       </div>
 
       {loading ? (
@@ -208,13 +239,15 @@ export function NewsTable({ companyName, ticker }: Props) {
       )}
 
       <div className="mt-5 flex justify-center">
-        <a
+        <button
           className="text-sm font-medium hover:underline"
           style={{ color: "var(--color-primary)" }}
-          href="#"
+          onClick={() =>
+            router.push(`/news?company=${encodeURIComponent(companyName)}`)
+          }
         >
           View All Intelligence Reports
-        </a>
+        </button>
       </div>
     </div>
   );
