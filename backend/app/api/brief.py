@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.engine import get_session
 from app.db.models import Bottleneck, Company, CompanyExposure, Recommendation, Scan
 from app.db.repositories import find_company_by_name_or_alias
+from app.services.evidence_resolver import resolve_signal_evidence
 
 router = APIRouter(prefix="/api", tags=["brief"])
 
@@ -105,6 +106,18 @@ async def get_brief(
         primary_payload["verdict_drivers"] = primary_rec.key_drivers or []
         primary_payload["verdict_risks"] = primary_rec.key_risks or []
 
+    # F14 Layer 1: pre-resolve evidence for every signal referenced by a
+    # bottleneck so the UI doesn't need a round trip per click.
+    all_bottleneck_signal_ids: list[str] = []
+    for b in bottlenecks:
+        for sid in (b.supporting_signals or []):
+            if sid and sid not in all_bottleneck_signal_ids:
+                all_bottleneck_signal_ids.append(sid)
+    evidence_records = await resolve_signal_evidence(
+        session, signal_ids=all_bottleneck_signal_ids, scan_id=scan.id
+    )
+    evidence_by_signal_id = {e["signal_id"]: e for e in evidence_records}
+
     return {
         "scan_id": scan.id,
         "primary": primary_payload,
@@ -119,6 +132,11 @@ async def get_brief(
                 "severity": b.severity,
                 "trend": b.trend,
                 "supporting_signals": b.supporting_signals or [],
+                "supporting_signal_evidence": [
+                    evidence_by_signal_id[sid]
+                    for sid in (b.supporting_signals or [])
+                    if sid in evidence_by_signal_id
+                ],
                 "confidence": b.confidence,
             }
             for b in bottlenecks

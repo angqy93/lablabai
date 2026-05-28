@@ -21,6 +21,7 @@ import type {
   BriefResponse,
 } from "@/lib/types";
 import { VerdictBadge } from "./VerdictBadge";
+import { EvidenceChip } from "./EvidenceChip";
 
 interface Props {
   data: BriefResponse;
@@ -131,6 +132,7 @@ export function MasterBrief({ data, onSelectCompany, initiallyExpanded = true }:
               risks={data.key_risks}
               opps={data.key_opportunities}
               contradictions={data.contradictions}
+              scanId={data.scan_id}
             />
           </div>
         </div>
@@ -257,6 +259,12 @@ function BriefBottlenecksColumn({ bottlenecks }: { bottlenecks: BriefBottleneck[
                     {b.description}
                   </div>
                 )}
+                {b.supporting_signal_evidence &&
+                b.supporting_signal_evidence.length > 0 ? (
+                  <div className="mt-1.5">
+                    <EvidenceChip evidence={b.supporting_signal_evidence} />
+                  </div>
+                ) : null}
               </li>
             );
           })}
@@ -325,10 +333,12 @@ function BriefRiskOppColumn({
   risks,
   opps,
   contradictions,
+  scanId,
 }: {
   risks: string[];
   opps: string[];
   contradictions: BriefContradiction[];
+  scanId: number | null;
 }) {
   return (
     <div className="flex flex-col gap-4">
@@ -361,13 +371,29 @@ function BriefRiskOppColumn({
       {contradictions.length > 0 && (
         <div>
           <ColumnHeader icon={<Scale size={14} />} label="Contradictions" />
-          <ul className="flex flex-col gap-1.5 text-[12px] leading-snug">
-            {contradictions.slice(0, 2).map((c, i) => (
-              <li key={i} className="flex gap-2">
-                <span className="opacity-60">⚠</span>
-                <span>{c.description || ""}</span>
-              </li>
-            ))}
+          <ul className="flex flex-col gap-2 text-[12px] leading-snug">
+            {contradictions.slice(0, 2).map((c, i) => {
+              const sids = [c.signal_a_id, c.signal_b_id].filter(
+                (s): s is string => !!s
+              );
+              return (
+                <li key={i} className="flex gap-2 items-start">
+                  <span className="opacity-60">⚠</span>
+                  <div className="flex-1">
+                    <div>{c.description || ""}</div>
+                    {sids.length > 0 && scanId != null ? (
+                      <div className="mt-1">
+                        <EvidenceChip
+                          scanId={scanId}
+                          signalIds={sids}
+                          label={`Sources (${sids.length})`}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}

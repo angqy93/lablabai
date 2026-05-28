@@ -7,6 +7,7 @@ import type {
   DiffResponse,
   DirectoryResponse,
   EcosystemResponse,
+  EvidenceRecord,
   NewsCountsResponse,
   NewsResponse,
   SignalFirstSeenItem,
@@ -87,6 +88,10 @@ export const api = {
     ),
   derived: (primary: string) =>
     getJSON<DerivedResponse>(`/api/derived/${encodeURIComponent(primary)}`),
+  evidence: (scanId: number, signalId: string) =>
+    getJSON<EvidenceRecord>(
+      `/api/evidence/${scanId}/${encodeURIComponent(signalId)}`
+    ),
   signalFirstSeen: (company: string) =>
     getJSON<SignalFirstSeenItem[]>(
       `/api/signal_first_seen/${encodeURIComponent(company)}`
