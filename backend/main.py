@@ -84,4 +84,23 @@ app.include_router(watchlist_router)
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    """L7: verify the database is reachable before reporting healthy.
+
+    Returns 200 in both healthy and degraded modes so deploy probes don't
+    cycle the pod on a transient DB hiccup. The "status" key flips to
+    "degraded" when the DB ping fails; "checks" carries the per-dependency
+    result for observability.
+    """
+    from sqlalchemy import text
+
+    from app.db.engine import SessionLocal
+
+    checks: dict[str, str] = {}
+    try:
+        async with SessionLocal() as session:
+            await session.execute(text("SELECT 1"))
+        checks["database"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        checks["database"] = f"error: {str(exc)[:200]}"
+    status_label = "ok" if all(v == "ok" for v in checks.values()) else "degraded"
+    return {"status": status_label, "checks": checks}

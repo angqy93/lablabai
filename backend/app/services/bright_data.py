@@ -175,11 +175,22 @@ async def execute_query(query: ScrapeQuery) -> list[ScrapeResult]:
         try:
             return await _execute_query_inner(query)
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code >= 500 and attempt < MAX_RETRIES:
-                logger.warning("Retry %s (HTTP %s)", query.query_id, exc.response.status_code)
+            code = exc.response.status_code
+            # L5f: auth errors (401/403) mean the API key is bad — retrying
+            # burns time and serp_zone quota for no gain. Raise immediately
+            # so the scan aborts at the first query instead of after
+            # MAX_RETRIES * delay per query.
+            if code in (401, 403):
+                logger.error(
+                    "Bright Data auth error %s for %s — aborting (check BRIGHT_DATA_API_KEY)",
+                    code, query.query_id,
+                )
+                raise
+            if code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
+                logger.warning("Retry %s (HTTP %s)", query.query_id, code)
                 await asyncio.sleep(RETRY_DELAY)
                 continue
-            logger.error("HTTP %s for %s", exc.response.status_code, query.query_id)
+            logger.error("HTTP %s for %s", code, query.query_id)
         except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
             if attempt < MAX_RETRIES:
                 logger.warning("Retry %s (timeout, attempt %d)", query.query_id, attempt + 1)

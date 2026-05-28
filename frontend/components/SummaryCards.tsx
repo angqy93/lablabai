@@ -27,7 +27,8 @@ export function SummaryCards({ data }: Props) {
   return (
     <div className="grid grid-cols-12 gap-5">
       {/* News Summary — 2 columns wide */}
-      <div className="card p-6 col-span-6 flex flex-col">
+      {/* L4e: responsive col-spans — full-width on small, half-width on md, 6/12 on lg+. */}
+      <div className="card p-6 col-span-12 md:col-span-12 lg:col-span-6 flex flex-col">
         <div
           className="flex items-center gap-2 mb-4"
           style={{ color: "var(--color-ink)" }}
@@ -130,7 +131,7 @@ function NarrativeCard({
   emptyText,
 }: NarrativeCardProps) {
   return (
-    <div className={`${bgClass} p-6 col-span-3 flex flex-col`}>
+    <div className={`${bgClass} p-6 col-span-12 md:col-span-6 lg:col-span-3 flex flex-col`}>
       <div className="flex items-center gap-3 mb-3">
         <span
           className="inline-flex items-center justify-center w-10 h-10 rounded-full shrink-0"

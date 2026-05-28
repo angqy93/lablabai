@@ -174,6 +174,10 @@ class CompanyScan(SQLModel, table=True):
 
 class Bottleneck(SQLModel, table=True):
     __tablename__ = "bottlenecks"
+    # L3: covering index for /api/brief: scan_id filter + severity sort.
+    __table_args__ = (
+        Index("ix_bottleneck_scan_severity", "scan_id", "severity"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     scan_id: int = Field(
@@ -193,6 +197,10 @@ class Bottleneck(SQLModel, table=True):
 
 class CompanyExposure(SQLModel, table=True):
     __tablename__ = "company_exposures"
+    # L3: covering index for /api/brief beneficiaries/at_risk ordering.
+    __table_args__ = (
+        Index("ix_exposure_scan_severity", "scan_id", "severity"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     scan_id: int = Field(
@@ -214,6 +222,10 @@ class NewsItem(SQLModel, table=True):
     __tablename__ = "news_items"
     __table_args__ = (
         UniqueConstraint("scan_id", "company_id", "dedupe_key", name="uq_news_dedupe"),
+        # L3: covering index for GET /api/news/{company} — WHERE company_id
+        # = ? ORDER BY importance_score DESC. Significant on the /news bulk
+        # fetch (limit=200) and the dashboard's top-10 by-company pulls.
+        Index("ix_news_company_score", "company_id", "importance_score"),
     )
 
     id: int | None = Field(default=None, primary_key=True)

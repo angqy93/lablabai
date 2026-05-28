@@ -109,15 +109,8 @@ export function Sidebar({ primary, groups, activeCompany, onSelect, quotes = {} 
         ))}
       </div>
 
-      <div className="px-2 pt-4">
-        <button
-          className="btn-primary w-full flex items-center justify-center gap-2"
-          disabled
-          title="Cache-only mode in v0"
-        >
-          <Sparkles size={14} /> AI Scrape Toggle
-        </button>
-      </div>
+      {/* L4d: removed decorative "AI Scrape Toggle" pill — daily scrape is
+          now wired up for real via the Watchlist (K3 cron worker). */}
     </aside>
   );
 }

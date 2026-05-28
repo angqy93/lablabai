@@ -80,7 +80,8 @@ export function PeerImpactMap({
         </span>
       </div>
 
-      <div className="grid grid-cols-4 gap-4">
+      {/* L4e: responsive — stack on mobile, 2-col on small screens, 4-col on lg. */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {COLUMN_DEFS.map((col) => {
           const peers = sortPeers(columns[col.type]);
           return (

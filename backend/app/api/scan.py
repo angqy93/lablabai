@@ -81,10 +81,17 @@ async def trigger_scan(req: ScanRequest):
       error           — {phase, message}
     """
 
+    # L5a: lift the session out of stream() so safe_stream's finally
+    # block can close it even when the inner generator is cancelled mid
+    # flight (timeout, client disconnect). Without this, gen.aclose()
+    # would tear down stream() at its current yield with no chance to
+    # close session.
+    session = SessionLocal()
+
     async def stream():
-        # H2: open a long-lived session for the whole scan stream.
-        # Commit at each phase boundary so partial progress survives.
-        session = SessionLocal()
+        # H2: long-lived session for the whole scan stream. Commit at each
+        # phase boundary so partial progress survives.
+        nonlocal session
         sse_scan_id = str(uuid.uuid4())[:8]
         db_scan_id: int | None = None
 
@@ -212,7 +219,9 @@ async def trigger_scan(req: ScanRequest):
         # the shared session isn't contested.
         all_signals: list[dict] = []
         company_name_to_id: dict[str, int] = {}
-        analysis_sem = asyncio.Semaphore(6)
+        # L2 (v0.9): bumped 6 → 8. A 9-company ecosystem (NVIDIA + 8
+        # picks) now clears in a single analyst batch instead of two.
+        analysis_sem = asyncio.Semaphore(8)
 
         async def _analyze_one(scrape_data: dict) -> tuple[dict, dict, Exception | None]:
             async with analysis_sem:
@@ -231,11 +240,35 @@ async def trigger_scan(req: ScanRequest):
             company_ticker = scrape_data.get("company_ticker")
             if exc is not None:
                 logger.exception("Signal extraction failed for %s", company_name)
-                all_signals.append({
+                placeholder_signals = {
                     "company_name": company_name,
                     "lenses": [],
                     "extraction_failed": True,
-                })
+                    "error": str(exc)[:500],
+                }
+                all_signals.append(placeholder_signals)
+                # L5d: persist a CompanyScan row even on failure so the
+                # scan history reflects the gap and the next run can do
+                # change-detection against a real previous-state row.
+                try:
+                    if db_scan_id is not None:
+                        co = await upsert_company_scan(
+                            session,
+                            scan_id=db_scan_id,
+                            company_name=company_name,
+                            company_ticker=company_ticker,
+                            raw_results=scrape_data.get("results") or [],
+                            extracted_signals=placeholder_signals,
+                        )
+                        if co and co.id:
+                            company_name_to_id[company_name] = co.id
+                        await session.commit()
+                except (Exception, asyncio.CancelledError):
+                    logger.exception(
+                        "Persist failed-extraction company_scan failed for %s",
+                        company_name,
+                    )
+                    await session.rollback()
                 yield _sse("error", {
                     "phase": "analysis",
                     "message": f"Failed for {company_name}: {exc}",
@@ -366,7 +399,19 @@ async def trigger_scan(req: ScanRequest):
 
                 # Handle newly discovered companies
                 if followup_results["new_companies"]:
+                    # L5c: dedupe case-insensitively against what we've
+                    # already scanned (followup_agent can emit "Apple" and
+                    # "APPLE" in the same plan, doubling scrape cost).
+                    existing_names = {c.name.lower() for c in all_companies}
+                    deduped: list = []
                     for new_co in followup_results["new_companies"]:
+                        key = (new_co.name or "").lower()
+                        if not key or key in existing_names:
+                            continue
+                        existing_names.add(key)
+                        deduped.append(new_co)
+                    followup_results["new_companies"] = deduped
+                    for new_co in deduped:
                         yield _sse("phase", {
                             "phase": "followup_scrape",
                             "message": f"Scraping discovered: {new_co.name}...",
@@ -582,11 +627,36 @@ async def trigger_scan(req: ScanRequest):
             "contradictions_found": len(contradictions),
             "corroborations_found": len(corroborations),
         })
-        # H2: close the session held across the whole scan.
-        await session.close()
+        # L5a: session close moved to safe_stream's finally so we get
+        # it on both happy path and timeout / cancellation paths.
+
+    async def safe_stream():
+        """L5a + L5b: outer try/finally guarantees the DB session is closed
+        even if an exception escapes the inner phase try/excepts. The
+        30-minute asyncio.timeout caps runaway scans (default LLM_TIMEOUT
+        alone could let a 20+ company scan run for hours).
+        """
+        gen = stream()
+        try:
+            async with asyncio.timeout(1800):
+                async for chunk in gen:
+                    yield chunk
+        except asyncio.TimeoutError:
+            logger.error("scan exceeded 30 minute timeout — aborting")
+            yield _sse("error", {"phase": "overall", "message": "Scan exceeded 30-minute timeout"})
+            yield _sse("complete", {"status": "timeout"})
+        finally:
+            try:
+                await gen.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await session.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     return StreamingResponse(
-        stream(),
+        safe_stream(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -594,3 +664,49 @@ async def trigger_scan(req: ScanRequest):
 
 # Old /api/cache endpoints removed — superseded by /api/companies,
 # /api/summary/{company}, and /api/news/{company}.
+
+
+@router.delete("/scan/{scan_id}")
+async def delete_scan(scan_id: int):
+    """L5e: hard-delete a scan + all rows that reference it.
+
+    Cascades:
+      - Bottleneck, CompanyExposure, Recommendation, DerivedExposure,
+        NewsItem, CompanyScan, SignalHistory (all keyed by scan_id)
+      - DashboardSnapshot (keyed by scan_id)
+
+    Used by operators to prune failed / partial scans without dropping
+    into a Python REPL. Returns 404 when the scan_id is unknown.
+    """
+    from fastapi import HTTPException
+    from sqlalchemy import delete, select
+
+    from app.db.models import (
+        Bottleneck,
+        CompanyExposure,
+        CompanyScan,
+        DashboardSnapshot,
+        DerivedExposure,
+        NewsItem,
+        Recommendation,
+        Scan,
+        SignalHistory,
+    )
+
+    async with SessionLocal() as session:
+        scan = (
+            await session.execute(select(Scan).where(Scan.id == scan_id))
+        ).scalar_one_or_none()
+        if scan is None:
+            raise HTTPException(404, detail=f"Scan {scan_id} not found")
+        # Dependency-ordered cascade — some FKs are ON DELETE CASCADE
+        # already, but doing it explicitly avoids surprises with legacy
+        # rows that pre-date that constraint.
+        for model in (
+            Bottleneck, CompanyExposure, Recommendation, DerivedExposure,
+            NewsItem, CompanyScan, SignalHistory, DashboardSnapshot,
+        ):
+            await session.execute(delete(model).where(model.scan_id == scan_id))
+        await session.execute(delete(Scan).where(Scan.id == scan_id))
+        await session.commit()
+        return {"status": "deleted", "scan_id": scan_id}

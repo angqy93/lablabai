@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Bell, Settings, ChevronDown, BookmarkCheck } from "lucide-react";
+import { ChevronDown, BookmarkCheck } from "lucide-react";
 
 import { api } from "@/lib/api";
 import {
@@ -29,6 +29,7 @@ import { SummaryCards } from "@/components/SummaryCards";
 import { NewsTable } from "@/components/NewsTable";
 import { ReadacrossPanel } from "@/components/ReadacrossPanel";
 import { MasterBrief } from "@/components/MasterBrief";
+import { MasterBriefSkeleton } from "@/components/MasterBriefSkeleton";
 import { PriceChip } from "@/components/PriceChip";
 import { DiffBanner } from "@/components/DiffBanner";
 import { CatalystStrip } from "@/components/CatalystStrip";
@@ -488,24 +489,15 @@ function DashboardContent() {
               selectedDate={dateParam}
               onChange={changeDate}
             />
-            <div
-              className="flex items-center gap-2 px-3 py-2 rounded-full text-xs"
-              style={{ background: "var(--color-bg-card)", border: "1px solid var(--color-border-soft)" }}
-              title="Daily AI Scrape is decorative in v0"
-            >
-              Daily AI Scrape
-              <span className="inline-block w-7 h-4 rounded-full relative" style={{ background: "var(--color-primary)" }}>
-                <span className="absolute top-0.5 right-0.5 w-3 h-3 rounded-full bg-white" />
-              </span>
-            </div>
+            {/* L4d: dropped the decorative "Daily AI Scrape" toggle and Bell /
+                Settings icon buttons. The real daily-scrape functionality
+                lives behind the Watchlist nav (K3 cron worker). */}
             <button
               onClick={() => router.push("/watchlist")}
               className="btn-ghost flex items-center gap-2 text-xs"
             >
               <BookmarkCheck size={12} /> Watchlist
             </button>
-            <IconButton><Bell size={16} /></IconButton>
-            <IconButton><Settings size={16} /></IconButton>
             <div
               className="w-9 h-9 rounded-full flex items-center justify-center text-xs font-semibold"
               style={{ background: "var(--color-primary)", color: "#fff" }}
@@ -525,11 +517,15 @@ function DashboardContent() {
         ) : !summary.has_data && !news.has_data ? (
           <EmptyState
             title={`No scan data for ${activeName} yet`}
-            detail="Run a scan via POST /api/scan or pick another company in the sidebar."
+            detail="Start a scan from the ecosystem page or select another company in the sidebar."
           />
         ) : (
           <>
-            {brief?.has_brief ? (
+            {/* L4a: show skeleton while brief is in flight so the band's
+                position is reserved and the page doesn't visibly reflow. */}
+            {brief === null ? (
+              <MasterBriefSkeleton />
+            ) : brief.has_brief ? (
               <MasterBrief
                 data={brief}
                 onSelectCompany={switchTo}
@@ -601,16 +597,6 @@ function DashboardContent() {
   );
 }
 
-function IconButton({ children }: { children: React.ReactNode }) {
-  return (
-    <button
-      className="w-9 h-9 rounded-full flex items-center justify-center"
-      style={{ background: "var(--color-bg-card)", border: "1px solid var(--color-border-soft)", color: "var(--color-ink-muted)" }}
-    >
-      {children}
-    </button>
-  );
-}
 
 function CenteredMessage({ text }: { text: string }) {
   return (
