@@ -902,6 +902,325 @@ v04_plan:
       each deep_fetch in try/except; on failure persist
       full_text_source='snippet_only' so we can see the gap.
 
+  F11_remove_filings_and_workforce_tabs:
+    priority: P2
+    estimated_hours: 0.25
+    title: remove Filings + Workforce tabs from NewsTable entirely
+    spec: |
+      # PROBLEM (verified against news_items)
+      Distribution of news_items.source_class across all 19 companies:
+        filing: 0 rows  (no company has any item classified as filing)
+        jobs:   90 rows (9 of 19 companies; ~10 LinkedIn / Glassdoor
+                         job-listing pages each)
+      The Filings tab is structurally always empty given the current
+      QUERY_TEMPLATES and _FILING_HOSTS. The Workforce tab shows LinkedIn
+      and Glassdoor pages — informational but never the deciding evidence
+      for a verdict. User feedback: do not need these tabs at all.
+
+      # DECISION
+      Remove BOTH tabs from NewsTable. Reduce the tab strip to just two
+      tabs: "News & Analyst" and "Sentiment".
+
+      Backend keeps the source_class enum and continues classifying jobs
+      and filing items in news_items (no migration needed) — but the UI
+      stops showing them. We can resurrect either tab later by uncommenting
+      one line in TAB_DEFS.
+
+      # FILES AFFECTED
+      - frontend/components/NewsTable.tsx
+        - TAB_DEFS: remove the "filings" and "workforce" entries.
+        - Default tab remains "news".
+        - The Sentiment tab's data path stays unchanged.
+
+      # ACCEPTANCE
+      - NewsTable renders exactly two tabs.
+      - Playwright smoke still passes.
+      - No backend or data changes.
+
+  F12_stock_chart_below_master_brief:
+    priority: P1
+    estimated_hours: 1.75
+    title: stock price chart below MasterBrief, anchored on signal first-seen
+    spec: |
+      # PROBLEM (gap)
+      The dashboard surfaces price as a small chip (current + day %) in
+      the header. We already fetch /api/quotes which returns 30 days of
+      OHLC per ticker, but nothing renders it. Users expect a chart.
+
+      # DECISION
+      Add a StockChart component sitting between the MasterBrief and the
+      CatalystStrip. Renders a 30-day price line from
+      Quote.ohlc_30d[].close. Overlays markers at signal first-seen
+      dates (from /api/signal_first_seen/{ticker} — new tiny endpoint
+      that reads SignalHistory) so the user can see which days the
+      agent flipped beliefs.
+
+      # CHART LIBRARY DECISION
+      Hand-roll an SVG path. It's 30 numbers. Adding a chart library
+      (recharts ~80kB gz) for one chart is wasteful. We'll inline the
+      SVG construction in StockChart.tsx (~80 lines).
+
+      # NEW BACKEND ENDPOINT
+      GET /api/signal_first_seen/{ticker}
+        Returns:
+          [{ "signal_id": str, "first_seen_at": iso, "direction": str,
+             "headline": str }]
+        Implementation: read SignalHistory rows for the company resolved
+        by ticker, project the four fields, order by first_seen_at.
+
+      # NEW COMPONENT
+      frontend/components/StockChart.tsx
+        Props: { ticker: string, ohlc: OHLCBar[], markers: [...] }
+        Renders an SVG of width 800-ish, height 180. Y range from
+        min(low) to max(high) of the 30-day window. X range across the
+        30 dates. A polyline through closes. Marker dots on the dates
+        where a signal first appeared (color by direction).
+
+      # DASHBOARD WIRING
+      app/dashboard/page.tsx:
+        - When activeName resolves, fetch the markers via
+          api.signalFirstSeen(activeName).
+        - Find the matching quote in the already-fetched quotes map.
+        - Render <StockChart> between MasterBrief and CatalystStrip.
+
+      # FILES AFFECTED
+      - backend/app/api/dashboard.py (new endpoint)
+      - frontend/lib/api.ts + types.ts (signal_first_seen)
+      - frontend/components/StockChart.tsx (new)
+      - frontend/app/dashboard/page.tsx (placement + data wiring)
+
+      # ACCEPTANCE
+      - NVIDIA dashboard shows a 30-day price line just below the
+        MasterBrief band.
+      - At least 3 markers appear on the chart for NVIDIA (since 13
+        signals were first-seen today, they'd all stack on today's
+        column — acceptable but visible).
+      - Switching to AMD via the sidebar swaps the chart.
+      - Chart degrades gracefully when no quote is available
+        (renders an empty placeholder, not an error).
+
+  F13_ecosystem_map_replaces_derived_plays:
+    priority: P1
+    estimated_hours: 2.0
+    title: replace DerivedPlays card with an EcosystemMap of the primary
+    spec: |
+      # PROBLEM (decision)
+      User feedback: do not explain the difference between MasterBrief
+      and DerivedPlays beneficiaries. Instead, that screen real estate
+      should show the primary company's ECOSYSTEM visually — the 1-hop
+      neighbourhood we already know (competitors / customers / suppliers
+      / adjacent), with each peer carrying its verdict and read-across
+      chip. The sidebar already lists this, but it lists; we need a
+      visual overview the user can glance at.
+
+      # DECISION
+      Remove the DerivedPlays component from the dashboard. Replace
+      its slot with a new EcosystemMap component that visually shows
+      the four 1-hop quadrants of the primary.
+
+      The DerivedPlay backend data (derived_exposures table, /api/derived
+      endpoint, propagation_agent, scripts/propagate.py) STAYS in place
+      — we'll use it later via the Cognee memory layer if/when that
+      ships. It just stops being rendered in v0.4.
+
+      # LAYOUT
+      A single card, 4-column grid:
+        [ COMPETITORS ] [ CUSTOMERS ] [ SUPPLIERS ] [ ADJACENT ]
+      Each column has the primary in a row at the top (small chip) so
+      the user sees the directionality "X is NVIDIA's competitor", and
+      then the peer cards beneath, each showing:
+        - Ticker (bold) + name
+        - Verdict badge (sm) from /api/ecosystem peer.verdict
+        - Read-across chip (Bullish-for-PRIMARY / Bearish-for /
+          Neutral-on) from peer.readacross_direction
+        - Live PriceChip (price + day %)
+        - Clickable; click switches active company (same behavior as
+          sidebar)
+      Peers within each column sorted by:
+        1. Read-across-aligned-with-primary first (beneficiaries for
+           a bullish primary, at-risks for a bearish primary)
+        2. Verdict conviction descending
+        3. Severity descending
+
+      # NO NEW BACKEND
+      All data comes from /api/ecosystem/{primary} which already
+      returns readacross_direction + verdict + verdict_conviction +
+      has_data per peer, plus we batch-fetch quotes already.
+
+      # FILES AFFECTED
+      - frontend/components/EcosystemMap.tsx (new)
+      - frontend/app/dashboard/page.tsx:
+        - import EcosystemMap, remove DerivedPlays import + JSX
+        - keep the existing derived state fetch but stop rendering it
+          (or remove the state entirely; lean toward removing for
+          cleanliness)
+      - frontend/components/DerivedPlays.tsx: keep the file (used by
+        future memory-layer surfaces) but stop importing it from
+        dashboard
+
+      # ACCEPTANCE
+      - The "Derived plays" card is no longer visible on the dashboard.
+      - A new 4-column EcosystemMap renders in that slot.
+      - Each peer card shows ticker, name, verdict badge,
+        read-across chip, and live price.
+      - Clicking any peer switches the active company.
+      - On a peer's dashboard view, the EcosystemMap continues to
+        render (still shows the PRIMARY's ecosystem, not the peer's),
+        making the primary always discoverable.
+
+  F14_master_brief_evidence_links:
+    priority: P1
+    estimated_hours: 3.0
+    title: every MasterBrief claim is clickable to its evidence
+    spec: |
+      # PROBLEM (verified gap)
+      None of the MasterBrief items link to evidence today. Specifically:
+
+        Item                            structured data exists?  has link?
+        key_opportunities[]             NO (free-text strings)   NO
+        key_risks[]                     NO (free-text strings)   NO
+        bottlenecks[].description       YES (supporting_signals  NO
+                                             is text[] of IDs)
+        verdict_drivers[]               NO (free-text strings)   NO
+        verdict_risks[]                 NO (free-text strings)   NO
+        contradictions[]                YES (signal_a_id +       NO
+                                             signal_b_id persisted)
+
+      Coordinator + recommendation prompts emit free-text bullets for
+      risks/opps/drivers without pointing at specific signals. Even
+      where we DO have the IDs (bottlenecks, contradictions), the UI
+      doesn't render them as links.
+
+      # DECISION — two-layer fix, ship together
+      LAYER 1: surface evidence from what we ALREADY have.
+        - Bottleneck: render a "Sources (N)" chip next to each
+          bottleneck description; click pops a list of the underlying
+          signals (signal_history join), each with their source_urls
+          (from extracted_signals[].source_urls if non-empty) plus the
+          related news_items (matched by signal headline keyword overlap
+          to news_items.headline within the same scan).
+        - Contradiction: render the two signal IDs as clickable chips
+          (Signal A / Signal B); each opens a small dialog with the
+          signal headline + sources.
+
+      LAYER 2: extend coordinator + recommendation outputs to carry
+      structured supporting_signal_ids alongside the bullets.
+        - coordinator_agent prompt: change `key_opportunities` and
+          `key_risks` from a string[] to an array of
+            { "text": str, "supporting_signal_ids": [str, str?] }
+        - recommendation_agent prompt: same for `key_drivers` and
+          `key_risks`.
+        - In both cases, validator drops any signal_id not present in
+          the input signal set (same pattern as F2). If the LLM emits
+          a bullet with empty supporting_signal_ids, the bullet is
+          accepted but rendered without the "Sources" chip.
+
+      # SCHEMA HANDLING
+      - scans.summary is JSONB so changing the shape is a soft change.
+        Old scans persist the string[] form; the resolver function in
+        the brief endpoint normalises both shapes to the new
+        {text, supporting_signal_ids} shape, supplying empty lists
+        for legacy rows.
+      - recommendations.key_drivers and recommendations.key_risks are
+        text[]. Migrate to jsonb to hold the object form. Alembic
+        migration. Old rows: each existing text string becomes
+        {"text": s, "supporting_signal_ids": []}.
+
+      # NEW BACKEND HELPER
+      backend/app/services/evidence_resolver.py
+        resolve_signal_evidence(session, signal_ids: list[str], scan_id)
+          -> list[{
+              "signal_id": str,
+              "company": str,
+              "lens_id": str,
+              "headline": str,
+              "direction": str,
+              "source_urls": [str],         # from extracted_signals
+              "related_news": [             # via news_items keyword overlap
+                { "url", "headline", "source", "source_class" }
+              ]
+          }]
+        Used by both the brief endpoint and a new
+        /api/evidence/{scan_id}/{signal_id} endpoint for lazy popovers.
+
+      # API CHANGES
+      - /api/brief/{primary}: response shape for key_opportunities,
+        key_risks, verdict_drivers, verdict_risks switches to the
+        object form. Bottlenecks' supporting_signals stay as IDs but
+        the endpoint now also includes a parallel
+        supporting_signal_evidence (resolved by evidence_resolver) so
+        the UI doesn't need a second round trip per bottleneck.
+      - New /api/evidence/{scan_id}/{signal_id}: returns a single
+        resolved evidence record for popover lazy-loading where the
+        brief response didn't pre-include it (e.g. contradictions).
+
+      # FRONTEND CHANGES
+      - lib/types.ts:
+        - BriefBullet = { text: string, supporting_signal_ids: string[] }
+        - BriefResponse.key_opportunities / key_risks / verdict_drivers /
+          verdict_risks switch to BriefBullet[]
+        - EvidenceRecord type for popovers
+      - lib/api.ts: evidence(scanId, signalId)
+      - new components/EvidenceChip.tsx — renders "Sources (N)" chip
+        that triggers a Popover (use Radix headless or hand-rolled
+        absolute-positioned div) listing the resolved evidence with
+        external-link icons.
+      - components/MasterBrief.tsx:
+        - Each opportunity / risk bullet: append <EvidenceChip /> when
+          supporting_signal_ids is non-empty.
+        - Each bottleneck row: <EvidenceChip /> beside the severity bar.
+        - Each contradiction row: render signal_a_id + signal_b_id as
+          two small clickable chips that open EvidenceChip popovers.
+        - The verdict thesis row (drivers / risks lists): each bullet
+          gets <EvidenceChip /> when sourced.
+
+      # FILES AFFECTED
+      - backend/app/agents/agent.py
+        - coordinator_agent prompt (object shape for opps/risks)
+        - recommendation_agent prompt (object shape for drivers/risks)
+      - backend/app/services/evidence_resolver.py (new)
+      - backend/app/services/pipeline.py (validate the new shapes
+        before persisting; legacy fallback path)
+      - backend/app/api/brief.py (return object form + supporting
+        evidence pre-resolved)
+      - backend/app/api/evidence.py (new endpoint)
+      - backend/scripts/recommend.py (validate new shape)
+      - backend/app/db/models.py + alembic migration (jsonb migration
+        for recommendations key_drivers / key_risks)
+      - frontend/components/EvidenceChip.tsx (new)
+      - frontend/components/MasterBrief.tsx
+      - frontend/lib/types.ts + lib/api.ts
+
+      # MIGRATION OF EXISTING DATA
+      Add a one-off script
+      backend/scripts/migrate_summary_shape.py that walks every
+      existing scans.summary and recommendations row and:
+        - For each string in key_opportunities / key_risks /
+          key_drivers / key_risks, converts to
+          {"text": s, "supporting_signal_ids": []}.
+      Idempotent. Run once after the migration lands.
+
+      # ACCEPTANCE
+      - On NVIDIA dashboard, every bottleneck row has a "Sources (N)"
+        chip. Clicking opens a popover with the underlying signals and
+        their source URLs.
+      - Every contradiction shows two clickable signal chips that open
+        evidence popovers.
+      - After a fresh scan (or after running migrate_summary_shape.py
+        on existing data + re-running coordinator on the latest scan),
+        most key_opportunities / key_risks / drivers / risks bullets
+        carry a sources chip. Bullets with empty source lists render
+        without the chip — no crash, no fake link.
+
+      # RISK
+      - Two prompts change shape. Any agent output that doesn't
+        conform must be silently coerced (legacy fallback) or
+        re-prompted once. Treat first-pass failures as warnings, not
+        scan failures.
+      - The migration for recommendations.key_drivers/_risks columns
+        is destructive in the sense that legacy text[] data needs to
+        be reshaped. Test on a copy first, then run.
+
   F_pending_more_analysis:
     priority: BLOCKED - clarification needed
     title: '"More analysis" in Master Brief - what element?'
@@ -921,7 +1240,8 @@ v04_plan:
 v04_priority_order:
   P0_cheap_high_impact:
     - F1 ecosystem JSONB perf (0.5h)
-    - F2 derived plays signal_id validator (0.75h)
+    - F2 derived plays signal_id validator (0.75h, data hygiene; derived
+      stops being rendered per F13 but stays in DB)
     - F3 sentiment tone classifier (0.75h)
     - F4 sentiment volume fallback (0.5h)
   P1_visible_polish:
@@ -929,9 +1249,14 @@ v04_priority_order:
     - F6 news whitelist + query rebalance (2.0h)
     - F7 sector chips + filter on picker (0.5h)
     - F8 custom company LLM ecosystem discovery (2.5h)
+    - F12 stock chart below MasterBrief (1.75h)
+    - F13 EcosystemMap replaces DerivedPlays (2.0h)
+    - F14 MasterBrief evidence links — every claim is clickable (3.0h)
   P2_richer_signals:
-    - F9 NewsTable tab counters (0.3h)
+    - F9 NewsTable tab counters (0.3h) — note F11 removes 2 tabs, so
+      F9 now only counts News & Analyst vs Sentiment
     - F10 deep-fetch top news per company (2.0h)
+    - F11 remove Filings + Workforce tabs (0.25h)
   blocked:
     - F_pending_more_analysis (needs clarification)
 
@@ -941,17 +1266,31 @@ v04_global_notes:
     F6 fully manifests only after the next /api/scan run.
     F10 only fires on new scans (top-1 deep fetch).
     F4 backfills published_at on demand; no re-scan needed.
-    F1, F2, F3, F5, F7, F8, F9 are pure code; no re-scan needed.
+    F12 reads existing /api/quotes data; no re-scan needed.
+    F13 reads existing /api/ecosystem data; no re-scan needed.
+    F14 partial — Layer 1 (bottleneck/contradiction evidence) reads
+    existing data. Layer 2 (typed opps/risks/drivers) takes effect
+    only on the next coordinator + recommendation run.
+    F1, F2, F3, F5, F7, F8, F9, F11 are pure code; no re-scan needed.
   no_breaking_api_changes: |
     All endpoint changes are additive (extra fields, new endpoints).
     F2 rewrites the derived_exposures rows for scan #1 via a one-shot
-    scripts/propagate.py re-run.
+    scripts/propagate.py re-run (data stays in DB, just stops being
+    rendered per F13).
     F8 adds a column to `companies` (discovery_attempted_at) — single
     alembic migration.
+    F13 stops importing DerivedPlays from dashboard but keeps the
+    backend table + endpoint + script intact for future surfaces.
+    F14 changes scans.summary JSONB shape for key_opps/risks fields
+    AND migrates recommendations.key_drivers/key_risks from text[] to
+    jsonb — alembic migration plus a one-off migrate_summary_shape.py
+    script for existing rows.
   out_of_scope_for_v04: |
     - Cognee memory layer (covered in COGNEE_MEMORY.md, awaiting OK).
     - Auth / multi-tenant.
     - Pre-scrape query priming (proposed in COGNEE_MEMORY.md).
+    - Resurrecting DerivedPlays as a visible UI section (data layer
+      remains in place but UI removed per F13).
 
 # ===========================================================================
 # v0.3 SHIPPED — items completed during the current v0.3 execution
