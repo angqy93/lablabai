@@ -130,19 +130,38 @@ async def upsert_company_scan(
     else:
         flat_signals = []
 
-    # Insert CompanyScan row.
-    cs = CompanyScan(
-        scan_id=scan_id,
-        company_id=company.id,
-        raw_results=raw_results or [],
-        extracted_signals=flat_signals,
-        result_count=len(raw_results or []),
-        query_count=0,
+    # H7: real upsert — on (scan_id, company_id) conflict, REPLACE the
+    # row's payload columns. Lets follow-up deep-dives enrich an
+    # already-analyzed company without raising UniqueViolationError.
+    cs_values = {
+        "scan_id": scan_id,
+        "company_id": company.id,
+        "raw_results": raw_results or [],
+        "extracted_signals": flat_signals,
+        "result_count": len(raw_results or []),
+        "query_count": 0,
+        "cached_at": datetime.now(timezone.utc),
+    }
+    cs_stmt = pg_insert(CompanyScan.__table__).values(cs_values)
+    cs_stmt = cs_stmt.on_conflict_do_update(
+        constraint="uq_scan_company",
+        set_={
+            "raw_results": cs_stmt.excluded.raw_results,
+            "extracted_signals": cs_stmt.excluded.extracted_signals,
+            "result_count": cs_stmt.excluded.result_count,
+            "cached_at": cs_stmt.excluded.cached_at,
+        },
     )
-    session.add(cs)
-    await session.flush()
+    await session.execute(cs_stmt)
 
-    # Materialize news_items for this scan+company.
+    # H7: wipe + re-materialize news_items for this (scan, company) so the
+    # deeper enrichment fully replaces the earlier shallow rows.
+    await session.execute(
+        delete(NewsItem).where(
+            NewsItem.scan_id == scan_id,
+            NewsItem.company_id == company.id,
+        )
+    )
     items = rank_news(
         raw_results=raw_results or [],
         extracted_signals=flat_signals,
@@ -161,7 +180,8 @@ async def upsert_company_scan(
         )
         await session.execute(stmt)
 
-    # Materialize summary_cards (facts-only summary).
+    # Materialize summary_cards (facts-only summary). Refetch the row
+    # we just upserted to write the summary back.
     fact_signals = [
         s for s in flat_signals
         if (s.get("lens_id") or "").lower() != "social"
@@ -171,8 +191,17 @@ async def upsert_company_scan(
         ticker=company.ticker,
         extracted_signals=fact_signals,
     )
-    cs.summary_cards = summary
-    session.add(cs)
+    cs_row = (
+        await session.execute(
+            select(CompanyScan).where(
+                CompanyScan.scan_id == scan_id,
+                CompanyScan.company_id == company.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if cs_row is not None:
+        cs_row.summary_cards = summary
+        session.add(cs_row)
     await session.flush()
     return company
 
