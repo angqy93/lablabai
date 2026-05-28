@@ -161,7 +161,11 @@ async def main(primary_name: str) -> None:
     candidates = parsed["derived"]
     print(f"  agent returned {len(candidates)} candidates")
 
+    # F2: signal-id whitelist for hallucination rejection.
+    input_signal_ids = {s.get("signal_id") for s in signals if s.get("signal_id")}
+
     accepted: list[dict] = []
+    accepted_tickers: set[str] = set()
     known_set = {n.lower() for n in known}
     for cand in candidates:
         ticker = (cand.get("target_ticker") or "").upper()
@@ -171,6 +175,10 @@ async def main(primary_name: str) -> None:
             continue
         if (name or "").lower() in known_set:
             print(f"    drop {ticker}: already in ecosystem")
+            continue
+        # F2: dedupe by target_ticker — keep the first occurrence.
+        if ticker in accepted_tickers:
+            print(f"    drop {ticker}: duplicate target_ticker (already accepted)")
             continue
         etype = cand.get("exposure_type")
         if etype not in ("beneficiary", "at_risk"):
@@ -184,6 +192,11 @@ async def main(primary_name: str) -> None:
         conf = cand.get("confidence")
         if not isinstance(conf, (int, float)):
             conf = 0.5
+        # F2: source_signal_id MUST be in the input set; otherwise null.
+        raw_sid = cand.get("source_signal_id")
+        if raw_sid and raw_sid not in input_signal_ids:
+            print(f"    {ticker}: rejecting fabricated source_signal_id={raw_sid!r}")
+            raw_sid = None
         accepted.append({
             "ticker": ticker,
             "name": name or whitelist_map.get(ticker, ticker),
@@ -192,8 +205,9 @@ async def main(primary_name: str) -> None:
             "severity": float(max(0, min(1, sev))),
             "confidence": float(max(0, min(1, conf))),
             "reasoning": (cand.get("reasoning") or "")[:1000],
-            "source_signal_id": cand.get("source_signal_id"),
+            "source_signal_id": raw_sid,
         })
+        accepted_tickers.add(ticker)
 
     async with SessionLocal() as session:
         # Replace existing rows for this scan.

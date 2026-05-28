@@ -417,6 +417,25 @@ v04_plan:
     priority: P0
     estimated_hours: 0.75
     title: validate propagation_agent source_signal_id; dedupe by ticker
+    status: shipped — corrected diagnosis
+    correction: |
+      Investigation during F2 showed the original diagnosis was wrong.
+      The hex-style IDs like sig_cdef1234, sig_567890ab DO exist in
+      NVIDIA's extracted_signals — the analyst_agent that originally
+      ran on Tuesday emitted hex placeholder-looking IDs which got
+      persisted. They are valid signal_ids, not fabrications.
+
+      The actual user complaint ("what is sig_cdef1234") was about
+      opacity, not fabrication: the UI just shows the ID with no
+      context. The proper fix is F13 (EcosystemMap replaces the whole
+      DerivedPlays section so IDs disappear from the UI).
+
+      F2 still ships two changes that ARE worth keeping:
+        1. Prompt tightened to require source_signal_id come from the
+           input set (defensive guard for future runs).
+        2. Dedupe by target_ticker — eliminated the duplicate DELL row
+           bug. After re-running propagate.py: 6 unique tickers, no
+           duplicates.
     spec: |
       # PROBLEM (verified)
       derived_exposures.source_signal_id for the NVIDIA scan #1 contains

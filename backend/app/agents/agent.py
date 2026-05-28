@@ -327,18 +327,25 @@ propagation_agent = Agent(
         '      "confidence":     0.0-1.0,\n'
         '      "reasoning":      "1-2 sentences citing the mechanism. Must\n'
         "        reference the propagation chain explicitly.\",\n"
-        '      "source_signal_id": "sig_xxxxxxxx (one of the inputs)"\n'
+        '      "source_signal_id": null OR an EXACT signal_id from the input\n'
         "    }\n"
         "  ]\n"
         "}\n\n"
         "RULES:\n"
         "- Exclude companies already in the known ecosystem (primary's\n"
         "  direct competitors/customers/suppliers/adjacent).\n"
-        "- 3-8 derived plays total.\n"
+        "- 3-8 derived plays total. No duplicates by target_ticker — only\n"
+        "  one row per company.\n"
         "- target_ticker MUST be in the whitelist. Reject your own\n"
         "  suggestion if it's not.\n"
+        "- source_signal_id MUST be COPIED VERBATIM from one of the\n"
+        "  signal_id strings shown in the 'Top signals on primary' block.\n"
+        "  If you cannot tie the propagation chain to a specific input\n"
+        "  signal_id, return null. NEVER invent or fabricate an ID — any\n"
+        "  ID not present in the input set will be rejected by the\n"
+        "  downstream validator.\n"
         "- The reasoning must trace the propagation: e.g. 'NVIDIA H100\n"
-        "  pricing surge → Supermicro server orders → Vertiv cooling\n"
+        "  pricing surge -> Supermicro server orders -> Vertiv cooling\n"
         "  demand benefits.'\n"
         "- No commentary outside JSON."
     ),
