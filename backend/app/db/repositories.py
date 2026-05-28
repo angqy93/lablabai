@@ -101,7 +101,12 @@ async def find_company_by_name_or_alias(
 async def list_companies_with_latest_scan(
     session: AsyncSession,
 ) -> list[dict[str, Any]]:
-    """Return every company with its latest CompanyScan summary (if any)."""
+    """Return every company with its latest CompanyScan summary (if any).
+
+    F1: lean projection — pulls signal_count via
+    jsonb_array_length(extracted_signals) instead of dragging the whole
+    JSONB blob across the wire.
+    """
     latest_subq = (
         select(
             CompanyScan.company_id,
@@ -111,7 +116,14 @@ async def list_companies_with_latest_scan(
         .subquery()
     )
     stmt = (
-        select(Company, CompanyScan)
+        select(
+            Company.name,
+            Company.ticker,
+            Company.sector,
+            Company.search_name,
+            CompanyScan.cached_at,
+            func.jsonb_array_length(CompanyScan.extracted_signals).label("signal_count"),
+        )
         .outerjoin(latest_subq, latest_subq.c.company_id == Company.id)
         .outerjoin(
             CompanyScan,
@@ -124,17 +136,17 @@ async def list_companies_with_latest_scan(
     )
     result = await session.execute(stmt)
     out: list[dict[str, Any]] = []
-    for company, scan in result.all():
-        signal_count = len(scan.extracted_signals) if scan else 0
+    for row in result.all():
+        cached_at = row.cached_at
         out.append(
             {
-                "name": company.name,
-                "ticker": company.ticker,
-                "sector": company.sector,
-                "search_name": company.search_name,
-                "has_data": scan is not None,
-                "signal_count": signal_count,
-                "last_scan_at": scan.cached_at.isoformat() if scan else None,
+                "name": row.name,
+                "ticker": row.ticker,
+                "sector": row.sector,
+                "search_name": row.search_name,
+                "has_data": cached_at is not None,
+                "signal_count": row.signal_count or 0,
+                "last_scan_at": cached_at.isoformat() if cached_at else None,
             }
         )
     return out
@@ -171,7 +183,10 @@ async def get_latest_company_scans_batch(
 ) -> dict[int, CompanyScan]:
     """Return {company_id: latest CompanyScan} for many companies in ONE query.
 
-    Replaces the N+1 loop in /api/ecosystem (P1.1).
+    HEAVY — pulls the whole row including raw_results + extracted_signals
+    JSONB. Use only when the caller actually needs those columns (analyst
+    extraction, news ranker). For "has_data + count" lookups prefer
+    get_latest_company_scans_summary (F1).
     """
     if not company_ids:
         return {}
@@ -196,6 +211,53 @@ async def get_latest_company_scans_batch(
     )
     rows = (await session.execute(stmt)).scalars().all()
     return {r.company_id: r for r in rows}
+
+
+async def get_latest_company_scans_summary(
+    session: AsyncSession, company_ids: list[int]
+) -> dict[int, dict[str, Any]]:
+    """Lean projection: {company_id: {id, scan_id, cached_at, signal_count}}.
+
+    F1: replaces the heavy _batch helper for has_data + signal_count
+    lookups. Avoids transferring the ~1MB-per-row JSONB blobs.
+    """
+    if not company_ids:
+        return {}
+    latest_subq = (
+        select(
+            CompanyScan.company_id,
+            func.max(CompanyScan.cached_at).label("latest"),
+        )
+        .where(CompanyScan.company_id.in_(company_ids))
+        .group_by(CompanyScan.company_id)
+        .subquery()
+    )
+    stmt = (
+        select(
+            CompanyScan.id,
+            CompanyScan.scan_id,
+            CompanyScan.company_id,
+            CompanyScan.cached_at,
+            func.jsonb_array_length(CompanyScan.extracted_signals).label("signal_count"),
+        )
+        .join(
+            latest_subq,
+            and_(
+                CompanyScan.company_id == latest_subq.c.company_id,
+                CompanyScan.cached_at == latest_subq.c.latest,
+            ),
+        )
+    )
+    rows = (await session.execute(stmt)).all()
+    return {
+        r.company_id: {
+            "id": r.id,
+            "scan_id": r.scan_id,
+            "cached_at": r.cached_at,
+            "signal_count": r.signal_count or 0,
+        }
+        for r in rows
+    }
 
 
 async def get_ecosystem(

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.readacross import fetch_readacross_directions
 from app.api.recommendation import fetch_verdicts_for_scan
@@ -14,7 +13,7 @@ from app.db.models import Scan
 from app.db.repositories import (
     find_company_by_name_or_alias,
     get_ecosystem,
-    get_latest_company_scans_batch,
+    get_latest_company_scans_summary,
 )
 
 router = APIRouter(prefix="/api", tags=["ecosystem"])
@@ -41,13 +40,13 @@ async def get_ecosystem_for(
     all_peer_ids = [c.id for arr in groups.values() for c in arr]
     all_ids = all_peer_ids + [primary.id]
 
-    # P1.1: single-query has_data lookup for the primary + every peer.
-    scans_by_id = await get_latest_company_scans_batch(session, all_ids)
+    # F1: lean projection — selects only id/scan_id/cached_at/signal_count
+    # instead of the full ORM row (which would pull ~1MB JSONB per row).
+    scans_by_id = await get_latest_company_scans_summary(session, all_ids)
     direction_by_id = await fetch_readacross_directions(
         session, primary.id, all_peer_ids
     )
 
-    # Verdicts from the primary's latest completed scan.
     latest_scan = (
         await session.execute(
             select(Scan)
