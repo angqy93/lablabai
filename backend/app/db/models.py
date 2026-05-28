@@ -212,6 +212,42 @@ class NewsItem(SQLModel, table=True):
     )
 
 
+class ScheduleConfig(SQLModel, table=True):
+    """Per-primary recurring-scan schedule. One row per primary company.
+
+    The runtime cron lives external to the API process; it polls
+    next_run_at <= now() and posts to /api/admin/scan/{primary}.
+    """
+
+    __tablename__ = "schedule_configs"
+    __table_args__ = (
+        UniqueConstraint("primary_id", name="uq_schedule_primary"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    primary_id: int = Field(
+        sa_column=Column(
+            Integer, ForeignKey("companies.id", ondelete="CASCADE"), nullable=False
+        )
+    )
+    frequency_hours: int = Field(default=24)
+    enabled: bool = Field(default=True)
+    last_run_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    next_run_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    created_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
+    updated_at: datetime = Field(
+        default_factory=_utcnow,
+        sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
+    )
+
+
 class Recommendation(SQLModel, table=True):
     __tablename__ = "recommendations"
     __table_args__ = (

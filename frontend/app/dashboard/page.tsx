@@ -12,6 +12,7 @@ import {
 import type {
   BriefResponse,
   CompanyMeta,
+  DiffResponse,
   EcosystemResponse,
   NewsResponse,
   Quote,
@@ -25,6 +26,7 @@ import { NewsTable } from "@/components/NewsTable";
 import { ReadacrossPanel } from "@/components/ReadacrossPanel";
 import { MasterBrief } from "@/components/MasterBrief";
 import { PriceChip } from "@/components/PriceChip";
+import { DiffBanner } from "@/components/DiffBanner";
 import { EmptyState } from "@/components/EmptyState";
 
 function DashboardContent() {
@@ -39,6 +41,8 @@ function DashboardContent() {
   const [readacross, setReadacross] = useState<ReadacrossResponse | null>(null);
   const [brief, setBrief] = useState<BriefResponse | null>(null);
   const [quotes, setQuotes] = useState<Record<string, Quote>>({});
+  const [diff, setDiff] = useState<DiffResponse | null>(null);
+  const [showDiff, setShowDiff] = useState(false);
   const [loadingActive, setLoadingActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -103,6 +107,19 @@ function DashboardContent() {
       .brief(primaryName)
       .then((b) => !cancelled && setBrief(b))
       .catch(() => !cancelled && setBrief(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [primaryName]);
+
+  // Load the diff (latest vs penultimate scan) for the primary.
+  useEffect(() => {
+    if (!primaryName) return;
+    let cancelled = false;
+    api
+      .diff(primaryName)
+      .then((d) => !cancelled && setDiff(d))
+      .catch(() => !cancelled && setDiff(null));
     return () => {
       cancelled = true;
     };
@@ -324,6 +341,21 @@ function DashboardContent() {
                 onSelectCompany={switchTo}
                 initiallyExpanded={!isPeerView}
               />
+            ) : null}
+            {!isPeerView && diff && (showDiff || !!diff.verdict_change) ? (
+              <DiffBanner data={diff} />
+            ) : !isPeerView && diff ? (
+              <button
+                onClick={() => setShowDiff(true)}
+                className="text-xs mb-4 px-3 py-1.5 rounded-lg"
+                style={{
+                  background: "var(--color-bg-card)",
+                  border: "1px solid var(--color-border-soft)",
+                  color: "var(--color-primary)",
+                }}
+              >
+                Show what changed since the previous scan
+              </button>
             ) : null}
             {isPeerView && readacross ? (
               <div className="mb-6">

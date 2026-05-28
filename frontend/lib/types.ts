@@ -26,6 +26,62 @@ export interface QuotesResponse {
   count: number;
 }
 
+export interface ScanListItem {
+  scan_id: number;
+  intensity: string;
+  status: string;
+  started_at: string | null;
+  completed_at: string | null;
+  headline: string;
+  overall_direction: string | null;
+  bottleneck_count: number;
+  exposure_counts: Record<string, number>;
+  verdict_counts: Record<string, number>;
+}
+
+export interface ScanListResponse {
+  company_name: string;
+  ticker: string | null;
+  scans: ScanListItem[];
+}
+
+export type DiffChangeType =
+  | "new"
+  | "disappeared"
+  | "direction_change"
+  | "confidence_shift"
+  | "unchanged";
+
+export interface DiffSignalChange {
+  signal_id: string | null;
+  headline: string | null;
+  change_type: DiffChangeType;
+  prev_direction: Direction | null;
+  new_direction: Direction | null;
+  prev_confidence: number | null;
+  new_confidence: number | null;
+  delta_confidence: number | null;
+  company_id?: number;
+}
+
+export interface DiffResponse {
+  company_name: string;
+  ticker: string | null;
+  to_scan: number | null;
+  to_scan_at?: string | null;
+  from_scan: number | null;
+  from_scan_at?: string | null;
+  signal_changes: DiffSignalChange[];
+  verdict_change: {
+    prev: Verdict;
+    new: Verdict;
+    prev_conviction?: number;
+    new_conviction?: number;
+  } | null;
+  has_diff: boolean;
+  reason?: string;
+}
+
 export interface CompanyMeta {
   name: string;
   ticker: string | null;
