@@ -155,6 +155,23 @@ async function main() {
     await page.waitForTimeout(800);
     await shot(page, "03b_nvidia_news_tab");
 
+    console.log("→ Scans history page");
+    await page.goto(`${BASE}/scans?company=NVIDIA`, {
+      waitUntil: "domcontentloaded",
+    });
+    // Wait for an actual Scan #N tile OR a definitive empty state.
+    await page
+      .waitForFunction(
+        () =>
+          /Scan #\d|No scans recorded yet|Could not load scans/i.test(
+            document.body.innerText || ""
+          ),
+        { timeout: 25000 }
+      )
+      .catch(() => console.log("  WARN: /scans never settled"));
+    await page.waitForTimeout(1200);
+    await shot(page, "06_scans_history");
+
     console.log("→ Empty state for an uncached company");
     await page.goto(`${BASE}/dashboard?company=Apple`, {
       waitUntil: "domcontentloaded",

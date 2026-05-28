@@ -1,11 +1,13 @@
 import type {
   BriefResponse,
   CompanyListResponse,
+  DiffResponse,
   EcosystemResponse,
   NewsResponse,
   QuotesResponse,
   ReadacrossResponse,
   RecommendationResponse,
+  ScanListResponse,
   SentimentResponse,
   SourceClass,
   SummaryResponse,
@@ -61,4 +63,8 @@ export const api = {
       `/api/quotes?tickers=${encodeURIComponent(list)}`
     );
   },
+  scans: (company: string) =>
+    getJSON<ScanListResponse>(`/api/scans?company=${encodeURIComponent(company)}`),
+  diff: (company: string) =>
+    getJSON<DiffResponse>(`/api/diff/${encodeURIComponent(company)}`),
 };

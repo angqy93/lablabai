@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     azure_deployment_name: str = "DeepSeek-R1"
     database_url: str = ""
     cors_origins: str = "http://localhost:3000"
+    admin_token: str = "dev-admin-token"  # override in .env for non-dev
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

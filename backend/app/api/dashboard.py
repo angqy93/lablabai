@@ -7,7 +7,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.engine import get_session
-from app.db.models import NewsItem
+from app.db.models import CompanyScan, NewsItem
 from app.db.repositories import (
     find_company_by_name_or_alias,
     get_latest_company_scan,
@@ -34,19 +34,31 @@ def _parse_classes(class_csv: str | None) -> tuple[str, ...] | None:
     return tuple(p for p in parts if p in _VALID_CLASSES) or None
 
 
-async def _load_latest(session: AsyncSession, company: str):
+async def _load_latest(session: AsyncSession, company: str, scan_id: int | None = None):
     primary = await find_company_by_name_or_alias(session, company)
     if not primary:
         raise HTTPException(status_code=404, detail=f"Company not found: {company}")
-    latest = await get_latest_company_scan(session, primary.id)
-    return primary, latest
+    if scan_id is not None:
+        stmt = (
+            select(CompanyScan)
+            .where(
+                CompanyScan.company_id == primary.id,
+                CompanyScan.scan_id == scan_id,
+            )
+            .limit(1)
+        )
+        cs = (await session.execute(stmt)).scalar_one_or_none()
+        return primary, cs
+    return primary, await get_latest_company_scan(session, primary.id)
 
 
 @router.get("/summary/{company}")
 async def get_summary(
-    company: str, session: AsyncSession = Depends(get_session)
+    company: str,
+    scan_id: int | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
 ):
-    primary, latest = await _load_latest(session, company)
+    primary, latest = await _load_latest(session, company, scan_id=scan_id)
     if latest is None:
         return {
             "company_name": primary.name,
@@ -83,9 +95,10 @@ async def get_news(
         default=None,
         description="Comma-separated source_class filter (news,analyst,filing,social,jobs,other). Default: news,analyst,filing.",
     ),
+    scan_id: int | None = Query(default=None),
     session: AsyncSession = Depends(get_session),
 ):
-    primary, latest = await _load_latest(session, company)
+    primary, latest = await _load_latest(session, company, scan_id=scan_id)
     if latest is None:
         return {
             "company_name": primary.name,
@@ -96,8 +109,8 @@ async def get_news(
 
     class_filter = _parse_classes(classes) or FACT_CLASSES
 
-    # P1.2: read persisted news_items table when available, fall back to
-    # live raw_results parsing for companies not yet materialized.
+    # P1.2: read persisted news_items when available; P2.1: scope to scan_id
+    # when caller asked for a specific historical snapshot.
     stmt = (
         select(NewsItem)
         .where(
@@ -107,6 +120,8 @@ async def get_news(
         .order_by(desc(NewsItem.importance_score))
         .limit(limit)
     )
+    if scan_id is not None:
+        stmt = stmt.where(NewsItem.scan_id == scan_id)
     if direction is not None:
         stmt = stmt.where(NewsItem.direction == direction)
     if lens is not None:
