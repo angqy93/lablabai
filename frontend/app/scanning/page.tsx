@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { CheckCircle2, Loader2, AlertTriangle, Circle } from "lucide-react";
 
@@ -9,6 +9,11 @@ import { readSSE } from "@/lib/sse";
 import type { ScanPhaseId, StartScanRequest } from "@/lib/types";
 import { Brand } from "@/components/Brand";
 import { EmptyState } from "@/components/EmptyState";
+
+// Module-scoped flag survives React StrictMode's double-mount in dev
+// so the second effect run doesn't see the cleared sessionStorage and
+// flash a "No scan request found" error.
+let scanLaunched = false;
 
 // G8: ordered phase list rendered as a checklist while the scan runs.
 const PHASES: { id: ScanPhaseId; label: string }[] = [
@@ -40,6 +45,8 @@ function ScanningContent() {
       router.replace("/");
       return;
     }
+    // StrictMode double-fire guard: only one effect run launches the scan.
+    if (scanLaunched) return;
     const raw = sessionStorage.getItem("scan_request");
     if (!raw) {
       setError(
@@ -54,7 +61,9 @@ function ScanningContent() {
       setError("Stored scan request was invalid.");
       return;
     }
-    // Clear so refreshing this page doesn't refire the scan accidentally.
+    // Mark launched + clear stored request so a refresh of this page
+    // doesn't refire the scan accidentally.
+    scanLaunched = true;
     sessionStorage.removeItem("scan_request");
 
     let cancelled = false;
@@ -107,6 +116,8 @@ function ScanningContent() {
           return next;
         });
         setDone(true);
+        // Reset guard so a future scan can launch again from /ecosystem.
+        scanLaunched = false;
         // Auto-redirect after a beat.
         setTimeout(() => {
           if (!cancelled) {
