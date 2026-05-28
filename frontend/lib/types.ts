@@ -267,6 +267,16 @@ export interface NewsResponse {
   applied_class_filter?: SourceClass[];
 }
 
+export interface NewsCountsResponse {
+  news: number;
+  analyst: number;
+  filing: number;
+  social: number;
+  jobs: number;
+  other: number;
+  total: number;
+}
+
 export interface SentimentTone {
   bullish: number;
   bearish: number;

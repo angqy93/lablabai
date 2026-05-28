@@ -86,6 +86,7 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
          "url": "https://www.linkedin.com/search/results/content/?keywords={q_enc}&datePosted=past24h&sortBy=date_posted"},
     ],
     # SENTIMENT: Professional analyst & institutional opinion — ratings, targets, calls.
+    # F6: added 2 open-web SERP_NEWS templates (Benzinga / Yahoo open story search).
     LensID.SENTIMENT: [
         {"q": '"{ticker}" analyst upgrade downgrade rating', "src": SourceType.SERP_NEWS},
         {"q": '"{ticker}" price target raised lowered', "src": SourceType.SERP_NEWS},
@@ -94,6 +95,9 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
         {"q": 'site:tipranks.com "{ticker}"', "src": SourceType.SERP_WEB},
         # Comparative sentiment across ecosystem
         {"q": '"{company}" {ecosystem_ctx} analyst comparison', "src": SourceType.SERP_NEWS},
+        # F6: open-web news additions
+        {"q": '"{company}" stock news today', "src": SourceType.SERP_NEWS},
+        {"q": '"{ticker}" hedge fund position change', "src": SourceType.SERP_NEWS},
     ],
     # INSIDER: Corporate insiders & smart money — Form 4, 13F, unusual options flow.
     LensID.INSIDER: [
@@ -103,12 +107,15 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
         {"q": '"{ticker}" 13F institutional holdings change', "src": SourceType.SERP_NEWS},
     ],
     # ── Tier 2: Confirmation ──
+    # F6: each lens gains one open-web SERP_NEWS template.
     LensID.TECHNICAL: [
         {"q": '"{company}" production capacity expansion', "src": SourceType.SERP_NEWS},
         {"q": '"{company}" yield rate issues', "src": SourceType.SERP_NEWS},
         {"q": '"{company}" fab factory construction', "src": SourceType.SERP_NEWS},
         {"q": '"{company}" technology roadmap', "src": SourceType.SERP_WEB},
         {"q": '"{company}" site:semianalysis.com', "src": SourceType.SERP_WEB},
+        # F6: open-web news
+        {"q": '"{company}" manufacturing milestone news', "src": SourceType.SERP_NEWS},
     ],
     LensID.PRICING: [
         {"q": '"{company}" price ASP trend', "src": SourceType.SERP_NEWS},
@@ -116,6 +123,8 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
         {"q": '"{company}" contract deal agreement', "src": SourceType.SERP_NEWS},
         {"q": '"{company}" site:trendforce.com', "src": SourceType.SERP_WEB},
         {"q": '"{company}" memory chip pricing', "src": SourceType.SERP_NEWS},
+        # F6: open-web news
+        {"q": '"{company}" wholesale pricing announcement', "src": SourceType.SERP_NEWS},
     ],
     # COMPETITIVE: This company's position vs rivals — wins, losses, share shifts.
     # {ecosystem_ctx} is injected at generation time with known competitor names.
@@ -124,6 +133,8 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
         {"q": '"{company}" design win customer contract', "src": SourceType.SERP_NEWS},
         {"q": '"{company}" partnership collaboration deal', "src": SourceType.SERP_NEWS},
         {"q": '"{company}" vs {ecosystem_ctx}', "src": SourceType.SERP_WEB},
+        # F6: open-web news
+        {"q": '"{company}" competitive landscape report', "src": SourceType.SERP_NEWS},
     ],
     # WORKFORCE: Hiring signals, exec moves, job postings, employer reputation.
     # Glassdoor/Blind/JobStreet = slow-moving baselines, scraped with no time filter.
@@ -142,6 +153,8 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
         {"q": 'site:teamblind.com "{company}"', "src": SourceType.SERP_WEB},
         # JobStreet (APAC job market) via SERP
         {"q": 'site:jobstreet.com "{company}"', "src": SourceType.SERP_WEB},
+        # F6: open-web news
+        {"q": '"{company}" executive announcement press release', "src": SourceType.SERP_NEWS},
     ],
     # ── Tier 3: Structural ──
     # FINANCIAL: Quarterly earnings, guidance, filings — uses WEEK window (not 24h).
@@ -156,6 +169,8 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
         # Browser: Yahoo Finance quote page — live price, volume, key stats
         {"q": "{ticker}", "src": SourceType.BROWSER,
          "url": "https://finance.yahoo.com/quote/{ticker}/"},
+        # F6: press-release wires
+        {"q": 'site:businesswire.com "{company}"', "src": SourceType.SERP_NEWS, "time_range": "m"},
     ],
     # MACRO: Regulation, geopolitics, trade — uses WEEK window.
     LensID.MACRO: [
@@ -164,6 +179,8 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
         {"q": '"{company}" tariff import duty trade', "src": SourceType.SERP_NEWS, "time_range": "w"},
         {"q": '"{company}" supply chain disruption logistics', "src": SourceType.SERP_NEWS, "time_range": "w"},
         {"q": '"{company}" geopolitical regulation policy', "src": SourceType.SERP_NEWS, "time_range": "w"},
+        # F6: press-release wires
+        {"q": 'site:prnewswire.com "{company}"', "src": SourceType.SERP_NEWS, "time_range": "m"},
     ],
 }
 

@@ -7,6 +7,7 @@ import type {
   DiffResponse,
   DirectoryResponse,
   EcosystemResponse,
+  NewsCountsResponse,
   NewsResponse,
   QuotesResponse,
   ReadacrossResponse,
@@ -49,6 +50,10 @@ export const api = {
   },
   sentiment: (company: string) =>
     getJSON<SentimentResponse>(`/api/sentiment/${encodeURIComponent(company)}`),
+  newsCounts: (company: string) =>
+    getJSON<NewsCountsResponse>(
+      `/api/news/${encodeURIComponent(company)}/counts`
+    ),
   readacross: (primary: string, peer: string) =>
     getJSON<ReadacrossResponse>(
       `/api/readacross/${encodeURIComponent(primary)}/${encodeURIComponent(peer)}`
