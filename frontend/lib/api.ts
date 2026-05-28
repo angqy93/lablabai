@@ -31,10 +31,28 @@ async function getJSON<T>(path: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+async function postJSON<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body == null ? "{}" : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`API ${res.status} ${path}: ${text.slice(0, 200)}`);
+  }
+  return (await res.json()) as T;
+}
+
 export const api = {
   companies: () => getJSON<CompanyListResponse>("/api/companies"),
   ecosystem: (company: string) =>
     getJSON<EcosystemResponse>(`/api/ecosystem/${encodeURIComponent(company)}`),
+  // G7: force ecosystem_agent to re-run and replace prior edges.
+  rediscoverEcosystem: (company: string) =>
+    postJSON<EcosystemResponse>(
+      `/api/ecosystem/${encodeURIComponent(company)}/discover`
+    ),
   summary: (company: string) =>
     getJSON<SummaryResponse>(`/api/summary/${encodeURIComponent(company)}`),
   news: (
