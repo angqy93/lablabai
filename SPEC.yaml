@@ -12,18 +12,19 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.4.0-plan
+  version: 0.4.0
   last_updated: 2026-05-28
-  shipped_version: 0.3.5
+  shipped_version: 0.4.0
   note: |
     Sections through `testing:` describe the v0.2.0 baseline.
     `v03_shipped:` lists everything completed in the v0.3 iteration
     (all 13 items P0.1 through P2.5).
     `v03_plan:` is the original v0.3 brief (kept for reference).
-    `v04_plan:` is the demo-feedback bug-fix iteration — every item is
-    verified against the actual code or DB; root cause is documented;
-    implementation has NOT started. Execute F1 to F10 in order unless
-    the user reorders.
+    `v04_plan:` is the demo-feedback bug-fix iteration. All 13 items
+    (F1-F14, minus F_pending_more_analysis blocked on clarification)
+    were shipped on 2026-05-28; see `v04_shipped:` for the per-item
+    summary of what landed and what requires the next /api/scan to
+    fully manifest.
 
 # ---------------------------------------------------------------------------
 # Stack
@@ -1310,6 +1311,106 @@ v04_global_notes:
     - Pre-scrape query priming (proposed in COGNEE_MEMORY.md).
     - Resurrecting DerivedPlays as a visible UI section (data layer
       remains in place but UI removed per F13).
+
+# ===========================================================================
+# v0.4 SHIPPED — implementation completed 2026-05-28
+# ===========================================================================
+v04_shipped:
+  shipped_on: 2026-05-28
+  summary: |
+    All 13 v0.4 items landed across 7 commits on master. Smoke
+    (frontend/scripts/smoke.mjs) passes with zero console / page errors
+    against http://127.0.0.1:3001. The dashboard renders MasterBrief →
+    StockChart (F12) → EcosystemMap (F13) → CatalystStrip → SummaryCards
+    → NewsTable for the primary view; sidebar pivots cleanly to peer
+    views. The picker now shows F7 sector pills + chips. The /news page
+    (F5) renders 18 NVIDIA items across all source classes.
+  per_feature:
+    F1: shipped pre-iteration (perf rewrite to projected columns).
+    F2: shipped pre-iteration (dedupe + signal_id whitelist).
+    F3: shipped pre-iteration (sentiment lexicon tone classifier).
+    F4: shipped pre-iteration (sentiment volume fallback to scraped_at).
+    F5: |
+      /news?company=X page with class multi-select, direction filter,
+      sort by importance/date, debounced search, 50-per-page pagination.
+      NewsTable "View All Intelligence Reports" footer now uses
+      router.push to that route. Backend /api/news limit cap bumped
+      from 50 to 500 to support the page's bulk fetch.
+    F6: |
+      _NEWS_HOSTS expanded by 11 hosts (MSN, theglobeandmail.com,
+      economictimes.com, analyticsinsight.net, zerohedge.com,
+      streetinsider.com, benzinga.com, foxbusiness.com, businesswire.com,
+      prnewswire.com, globenewswire.com). finance.yahoo.com moved from
+      _ANALYST_HOSTS to _NEWS_HOSTS. QUERY_TEMPLATES rebalanced — every
+      lens gains one open-web SERP_NEWS template; FINANCIAL/MACRO add
+      press-release wires (businesswire / prnewswire). materialize_views
+      re-run reclassified existing rows; full effect on news count
+      requires next scan.
+    F7: shipped pre-iteration (picker sector pills + per-card chip).
+    F8: |
+      Company.discovery_attempted_at column added (alembic
+      a1c9f3e8b201). New app/services/ecosystem_discovery.py runs the
+      existing ecosystem_agent for uncached primaries, validates each
+      suggested ticker against the SEC directory, upserts Company rows
+      (source='llm'), persists EcosystemEdges (source='llm'), and
+      stamps discovery_attempted_at so a failure doesn't re-fire on
+      every page load. /api/ecosystem returns discovered_now=true on
+      the first hit; frontend ecosystem page shows a banner +
+      "Discovering…" placeholder.
+    F9: |
+      New GET /api/news/{company}/counts endpoint returns per-source_class
+      counts. NewsTable tab labels now show "News & Analyst (N) ·
+      Sentiment (N)" (F11 already removed Filings + Workforce tabs).
+    F10: |
+      news_items.full_text / full_text_fetched_at / full_text_source
+      columns added (alembic b2e4f7a91c45). New
+      app/services/deep_fetch.py picks the top-credibility news URL per
+      company, runs browser_fetch(), strips to text, and returns a
+      side-channel dict. pipeline.extract_signals_for_company calls
+      it before analyst extraction and prepends a "DEEP-FETCHED
+      EVIDENCE" block to the analyst prompt. Failures fall back to
+      source='snippet_only' (per F10 spec). Only fires on new
+      /api/scan runs — persistence side ready for the next scan.
+    F11: shipped pre-iteration (Filings + Workforce tabs removed).
+    F12: |
+      New GET /api/signal_first_seen/{ticker} endpoint reads
+      SignalHistory and returns signal_id / first_seen_at / direction /
+      headline records. New components/StockChart.tsx hand-rolls an SVG
+      polyline over Quote.ohlc_30d closes, overlays direction-coloured
+      markers at signal first-seen dates (counting badge when multiple
+      stack on one day). Wired into the dashboard between MasterBrief
+      and CatalystStrip; degrades to "Awaiting price data" when no
+      quote.
+    F13: |
+      DerivedPlays removed from the dashboard. New components/
+      EcosystemMap.tsx renders a 4-column grid (Competitors / Customers
+      / Suppliers / Adjacent) of the primary's 1-hop peers, each peer
+      card showing ticker, name, verdict badge, read-across color dot,
+      and live PriceChip. Peers within each column sorted by
+      read-across alignment then verdict conviction. Clicking switches
+      active company. DerivedPlays.tsx and the derived endpoint stay
+      intact for future memory-layer surfaces.
+    F14: |
+      Layer 1 shipped. New app/services/evidence_resolver.py walks
+      extracted_signals + news_items for a given scan_id and produces
+      structured EvidenceRecord lists (source_urls + related_news via
+      headline keyword overlap). New GET /api/evidence/{scan_id}/
+      {signal_id} for popover lazy-loads. /api/brief now pre-resolves
+      bottleneck.supporting_signal_evidence so the popover has no
+      round-trip. New components/EvidenceChip.tsx renders the "Sources
+      (N)" chip with a click-away popover listing companies, lens,
+      direction, source URLs, and related coverage. MasterBrief
+      bottleneck rows + contradiction rows now carry chips. Layer 2
+      (typed opps/risks/drivers JSONB shape) deferred — requires
+      coordinator + recommendation re-run on the next scan.
+  rescan_required_to_fully_manifest: |
+    - F6 query rebalance: more open-web news only on the NEXT scan.
+    - F10: deep-fetch only runs during /api/scan.
+    - F14 Layer 2: structured opps/risks shape requires re-running
+      coordinator + recommendation on a fresh scan.
+  migrations_applied:
+    - a1c9f3e8b201_company_discovery_attempted_at.py (F8)
+    - b2e4f7a91c45_news_items_full_text.py (F10)
 
 # ===========================================================================
 # v0.3 SHIPPED — items completed during the current v0.3 execution
