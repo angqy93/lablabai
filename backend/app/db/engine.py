@@ -12,8 +12,12 @@ from app.core.config import settings
 engine = create_async_engine(
     settings.database_url_async,
     pool_pre_ping=True,
-    pool_size=5,
-    max_overflow=10,
+    # G1 bumped per-company concurrency 5 -> 8, and a 19-company scan now
+    # holds 19+ sessions simultaneously during cache lookups. Pool widened
+    # to absorb that without QueuePool timeouts during /api/scan.
+    pool_size=20,
+    max_overflow=30,
+    pool_recycle=300,
     echo=False,
 )
 
