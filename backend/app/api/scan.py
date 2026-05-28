@@ -22,6 +22,8 @@ from fastapi.responses import StreamingResponse
 
 from app.models.schemas import ScanRequest
 from app.services.cache import save_extracted_signals
+from app.db.engine import SessionLocal
+from app.db.repositories import find_company_by_name_or_alias
 from app.services.pipeline import (
     MAX_FOLLOWUP_ROUNDS,
     decide_followups,
@@ -37,6 +39,14 @@ from app.services.pipeline import (
     scrape_company,
     synthesize_summary,
     verify_summary,
+)
+from app.services.scan_persistence import (
+    create_scan_row,
+    finalize_scan_row,
+    persist_narratives,
+    persist_propagation,
+    persist_synthesis,
+    upsert_company_scan,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,14 +76,11 @@ async def trigger_scan(req: ScanRequest):
     """
 
     async def stream():
-        scan_id = str(uuid.uuid4())[:8]
-        # G8: emit scan_started up-front so the /scanning page can latch on.
-        yield _sse("scan_started", {
-            "scan_id": scan_id,
-            "company_name": req.company_name,
-            "company_ticker": req.company_ticker,
-            "intensity": req.intensity,
-        })
+        # H2: open a long-lived session for the whole scan stream.
+        # Commit at each phase boundary so partial progress survives.
+        session = SessionLocal()
+        sse_scan_id = str(uuid.uuid4())[:8]
+        db_scan_id: int | None = None
 
         # ── Phase 1: Ecosystem ──
         yield _sse("phase", {"phase": "ecosystem", "message": "Discovering ecosystem..."})
@@ -83,6 +90,25 @@ async def trigger_scan(req: ScanRequest):
                 company_ticker=req.company_ticker,
                 additional_companies=req.additional_companies or None,
             )
+            # H2: now that we know the primary, look it up + create the Scan row.
+            primary_co = await find_company_by_name_or_alias(
+                session, req.company_name
+            )
+            primary_id = primary_co.id if primary_co else None
+            scan_row = await create_scan_row(
+                session, primary_id=primary_id, intensity=req.intensity
+            )
+            db_scan_id = scan_row.id
+            await session.commit()
+
+            # G8: emit scan_started AFTER db row exists so dashboard can deep-link.
+            yield _sse("scan_started", {
+                "scan_id": sse_scan_id,
+                "db_scan_id": db_scan_id,
+                "company_name": req.company_name,
+                "company_ticker": req.company_ticker,
+                "intensity": req.intensity,
+            })
             yield _sse("ecosystem", {
                 "primary_company": ecosystem.primary_company.model_dump(),
                 "competitors": [c.model_dump() for c in ecosystem.competitors],
@@ -94,7 +120,13 @@ async def trigger_scan(req: ScanRequest):
         except Exception as exc:
             logger.exception("Ecosystem discovery failed")
             yield _sse("error", {"phase": "ecosystem", "message": str(exc)})
-            yield _sse("complete", {"scan_id": scan_id, "status": "failed"})
+            yield _sse("complete", {"scan_id": sse_scan_id, "status": "failed"})
+            try:
+                if db_scan_id is not None:
+                    await finalize_scan_row(session, scan_id=db_scan_id, status="failed")
+                    await session.commit()
+            finally:
+                await session.close()
             return
 
         all_companies = ecosystem.all_companies()
@@ -122,14 +154,34 @@ async def trigger_scan(req: ScanRequest):
         })
 
         all_signals: list[dict] = []
+        company_name_to_id: dict[str, int] = {}
         for scrape_data in scraped:
             company_name = scrape_data["company_name"]
+            company_ticker = scrape_data.get("company_ticker")
             try:
                 signals = await extract_signals_for_company(scrape_data)
                 all_signals.append(signals)
 
                 # Save extracted signals to cache for change detection on next scan
                 await save_extracted_signals(company_name, signals)
+
+                # H2: persist CompanyScan + materialize NewsItem rows for this company.
+                try:
+                    if db_scan_id is not None:
+                        co = await upsert_company_scan(
+                            session,
+                            scan_id=db_scan_id,
+                            company_name=company_name,
+                            company_ticker=company_ticker,
+                            raw_results=scrape_data.get("results") or [],
+                            extracted_signals=signals,
+                        )
+                        if co and co.id:
+                            company_name_to_id[company_name] = co.id
+                        await session.commit()
+                except Exception:
+                    logger.exception("Persist company_scan failed for %s", company_name)
+                    await session.rollback()
 
                 yield _sse("company_result", {
                     **signals,
@@ -322,7 +374,24 @@ async def trigger_scan(req: ScanRequest):
                 logger.exception("Verification failed")
                 yield _sse("error", {"phase": "verification", "message": str(exc)})
 
+        # H2: persist synthesis (Scan.summary + Bottleneck + CompanyExposure).
+        if db_scan_id is not None and summary:
+            try:
+                await persist_synthesis(
+                    session,
+                    scan_id=db_scan_id,
+                    summary=summary,
+                    contradictions=contradictions,
+                    corroborations=corroborations,
+                    company_name_to_id=company_name_to_id,
+                )
+                await session.commit()
+            except Exception:
+                logger.exception("Persist synthesis failed")
+                await session.rollback()
+
         # ── Phase 4.75: Narrative cards per company (G4) ──
+        narratives: dict[str, dict] = {}
         yield _sse("phase", {"phase": "narrative", "message": "Writing narrative cards..."})
         try:
             narratives = await generate_narratives(all_signals)
@@ -332,6 +401,17 @@ async def trigger_scan(req: ScanRequest):
             logger.exception("Narrative generation failed")
             yield _sse("error", {"phase": "narrative", "message": str(exc)})
 
+        # H2: persist narratives onto Scan row.
+        if db_scan_id is not None and narratives:
+            try:
+                await persist_narratives(
+                    session, scan_id=db_scan_id, narratives=narratives
+                )
+                await session.commit()
+            except Exception:
+                logger.exception("Persist narratives failed")
+                await session.rollback()
+
         # ── Phase 4.8: Propagation in parallel — discover + peers (G4 + G6) ──
         yield _sse("phase", {"phase": "propagation", "message": "Tracing supply-chain propagation..."})
         ecosystem_payload = {
@@ -340,14 +420,8 @@ async def trigger_scan(req: ScanRequest):
             "suppliers": [c.model_dump() for c in ecosystem.suppliers],
             "adjacent": [c.model_dump() for c in ecosystem.adjacent],
         }
-        # G4 Pass A whitelist: top US tickers from all_companies, minus the primary
-        # and ecosystem peers. Keep it minimal here — a fuller whitelist can be
-        # plumbed later. Reuse known tickers from all_companies.
-        ecosystem_tickers = {
-            t.upper() for t in (
-                [c.ticker for c in ecosystem.all_companies() if c.ticker]
-            )
-        }
+        derived: dict | None = None
+        peer_exposures: dict[str, dict] = {}
         try:
             import asyncio as _aio
             discover_task = _aio.create_task(find_derived_plays(
@@ -371,19 +445,48 @@ async def trigger_scan(req: ScanRequest):
             logger.exception("Propagation failed")
             yield _sse("error", {"phase": "propagation", "message": str(exc)})
 
+        # H2: persist propagation (Scan.derived_plays + peer_exposures + DerivedExposure rows).
+        if db_scan_id is not None and (derived or peer_exposures):
+            try:
+                await persist_propagation(
+                    session,
+                    scan_id=db_scan_id,
+                    derived_plays=derived,
+                    peer_exposures=peer_exposures,
+                    company_name_to_id=company_name_to_id,
+                )
+                await session.commit()
+            except Exception:
+                logger.exception("Persist propagation failed")
+                await session.rollback()
+
+        # H2: mark Scan completed before the SSE complete event.
+        if db_scan_id is not None:
+            try:
+                await finalize_scan_row(
+                    session, scan_id=db_scan_id, status="completed"
+                )
+                await session.commit()
+            except Exception:
+                logger.exception("Finalize scan failed")
+                await session.rollback()
+
         # ── Done ──
         total_signals = sum(
             sum(len(l.get("signals", [])) for l in cs.get("lenses", []))
             for cs in all_signals
         )
         yield _sse("complete", {
-            "scan_id": scan_id,
+            "scan_id": sse_scan_id,
+            "db_scan_id": db_scan_id,
             "status": "completed",
             "total_signals": total_signals,
             "total_companies": len(all_signals),
             "contradictions_found": len(contradictions),
             "corroborations_found": len(corroborations),
         })
+        # H2: close the session held across the whole scan.
+        await session.close()
 
     return StreamingResponse(
         stream(),
