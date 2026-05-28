@@ -4,7 +4,7 @@ import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { CheckCircle2, Loader2, AlertTriangle, Circle } from "lucide-react";
 
-import { startScanStream } from "@/lib/api";
+import { api, startScanStream } from "@/lib/api";
 import { readSSE } from "@/lib/sse";
 import type { ScanPhaseId, StartScanRequest } from "@/lib/types";
 import { Brand } from "@/components/Brand";
@@ -39,6 +39,16 @@ function ScanningContent() {
   const [eventsSeen, setEventsSeen] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
+
+  // H12: keep Neon's connection pool warm during the scan so the
+  // post-scan dashboard load doesn't hit a 30-60s cold connect.
+  useEffect(() => {
+    const id = setInterval(() => {
+      api.warmup().catch(() => {});
+    }, 30_000);
+    api.warmup().catch(() => {});
+    return () => clearInterval(id);
+  }, []);
 
   useEffect(() => {
     if (!company) {

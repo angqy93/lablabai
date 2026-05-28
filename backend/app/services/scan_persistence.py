@@ -76,6 +76,71 @@ def _to_news_row(
     }
 
 
+async def persist_picker_ecosystem(
+    session: AsyncSession,
+    *,
+    primary_id: int,
+    additional_companies: list,
+) -> int:
+    """H11/H6: when user chose use_picker_only, the picks become the
+    authoritative ecosystem. Write/refresh EcosystemEdges with source=
+    'picker' so /api/ecosystem still has rows to render.
+
+    Synthesizes a placeholder reason if the pick doesn't carry one.
+    """
+    from app.db.models import Company as CompanyRow, EcosystemEdge
+    from app.db.repositories import upsert_company as _upsert_co
+
+    edges_written = 0
+    for c in additional_companies or []:
+        if not c.ticker and not c.name:
+            continue
+        peer = await _upsert_co(
+            session,
+            name=c.name,
+            ticker=c.ticker,
+            sector=getattr(c, "sector", None),
+            search_name=getattr(c, "search_name", None),
+        )
+        rel = (c.relation_type or "adjacent").lower()
+        if rel not in {"competitor", "customer", "supplier", "adjacent"}:
+            rel = "adjacent"
+        # Synthesize a minimal reason so the PeerImpactMap card has a
+        # subtitle. Real reasons come from ecosystem_agent's discovery
+        # path; picker rows just label the relationship.
+        synthetic_reason = {
+            "competitor": "User-picked competitor.",
+            "customer": "User-picked customer.",
+            "supplier": "User-picked supplier.",
+            "adjacent": "User-picked adjacent peer.",
+        }[rel]
+        existing = (
+            await session.execute(
+                select(EcosystemEdge).where(
+                    EcosystemEdge.primary_id == primary_id,
+                    EcosystemEdge.related_id == peer.id,
+                    EcosystemEdge.relation_type == rel,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            session.add(
+                EcosystemEdge(
+                    primary_id=primary_id,
+                    related_id=peer.id,
+                    relation_type=rel,
+                    source="picker",
+                    reason=synthetic_reason,
+                )
+            )
+            edges_written += 1
+        elif not existing.reason:
+            existing.reason = synthetic_reason
+            existing.source = "picker"
+            session.add(existing)
+    return edges_written
+
+
 async def create_scan_row(
     session: AsyncSession, *, primary_id: int | None, intensity: str
 ) -> Scan:

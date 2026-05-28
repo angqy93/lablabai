@@ -71,6 +71,9 @@ export const api = {
   companies: () => getJSON<CompanyListResponse>("/api/companies"),
   ecosystem: (company: string) =>
     getJSON<EcosystemResponse>(`/api/ecosystem/${encodeURIComponent(company)}`),
+  // H12: cheap ping that warms Neon's connection pool. Fire on hover/
+  // mount of pages that are about to do heavier queries.
+  warmup: () => getJSON<{ ok: boolean }>("/api/warmup"),
   // G7: force ecosystem_agent to re-run and replace prior edges.
   rediscoverEcosystem: (company: string) =>
     postJSON<EcosystemResponse>(
