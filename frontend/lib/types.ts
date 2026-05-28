@@ -356,12 +356,30 @@ export interface ReadacrossResponse {
   has_exposure: boolean;
 }
 
+export interface EvidenceRelatedNews {
+  url: string;
+  headline: string;
+  source: string;
+  source_class: SourceClass | string;
+}
+
+export interface EvidenceRecord {
+  signal_id: string;
+  company: string;
+  lens_id: string | null;
+  headline: string;
+  direction: Direction | string;
+  source_urls: string[];
+  related_news: EvidenceRelatedNews[];
+}
+
 export interface BriefBottleneck {
   layer: string | null;
   description: string | null;
   severity: number | null;
   trend: "worsening" | "stable" | "improving" | null;
   supporting_signals: string[];
+  supporting_signal_evidence?: EvidenceRecord[];
   confidence: number | null;
 }
 

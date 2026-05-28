@@ -26,6 +26,7 @@ from app.api.derived import router as derived_router
 from app.api.diff import router as diff_router
 from app.api.directory import router as directory_router
 from app.api.ecosystem import router as ecosystem_router
+from app.api.evidence import router as evidence_router
 from app.api.quotes import router as quotes_router
 from app.api.readacross import router as readacross_router
 from app.api.recommendation import router as recommendation_router
@@ -70,6 +71,7 @@ app.include_router(directory_router)
 app.include_router(calibration_router)
 app.include_router(catalysts_router)
 app.include_router(derived_router)
+app.include_router(evidence_router)
 
 
 @app.get("/health")
