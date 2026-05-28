@@ -319,36 +319,25 @@ async def extract_signals_for_company(scrape_data: dict) -> dict:
 
     Includes source credibility scores and previous signals for change detection.
 
-    F10: ahead of analyst extraction, deep-fetch the top-1 highest-credibility
-    news article and append its rendered full text to the analyst prompt as
-    "DEEP-FETCHED EVIDENCE". The deep-fetch result is also stowed on
-    scrape_data['deep_fetch'] for the persistence side of the pipeline.
+    G2: F10's deep_fetch_top_news has been removed. With G1, EVERY SERP
+    query already drives per-article browser_fetch, so raw_content on each
+    ScrapeResult is the real article body (not a Google snippet).
     """
-    from app.services.deep_fetch import deep_fetch_top_news
-
     company_name = scrape_data.get("company_name", "Unknown")
     results = scrape_data.get("results", [])
 
-    # F10: best-effort deep fetch. Failures don't block analyst extraction.
-    deep = None
-    try:
-        deep = await deep_fetch_top_news(scrape_data)
-        if deep is not None:
-            scrape_data["deep_fetch"] = deep
-    except Exception:
-        deep = None
-
     # Build snippets with credibility scores and article URLs
     snippets = []
-    for r in results[:50]:
+    # G1: bumped 50 -> 100 to match the post-dedup result cap in scrape_company.
+    for r in results[:100]:
         lens = r.get("lens_id", "unknown")
         title = r.get("title", "")[:100]
         snippet = r.get("snippet", "")[:300]
         url = r.get("url", "")
         cred = r.get("source_credibility", 0.5)
-        # Include extracted article URLs so the analyst can populate source_urls
-        article_urls = r.get("article_urls", [])
-        url_line = ", ".join(article_urls[:3]) if article_urls else url
+        # G3: prefer the result's own URL — with G1 this is the real article
+        # URL for scraped articles (and the top SERP URL for snippet rows).
+        url_line = url or ", ".join((r.get("article_urls") or [])[:3])
         snippets.append(
             f"[{lens}] (credibility:{cred:.2f}) {title}\n{snippet}\nSOURCE_URLS: {url_line}"
         )
@@ -359,18 +348,6 @@ async def extract_signals_for_company(scrape_data: dict) -> dict:
         f"Total results: {len(results)}\n\n"
         + "\n---\n".join(snippets)
     )
-
-    # F10: prepend the deep-fetched article text so the analyst can cite
-    # specific numbers and quotes that the SERP snippet missed.
-    if deep and deep.get("source") == "browser" and deep.get("full_text"):
-        message += (
-            "\n\n--- DEEP-FETCHED EVIDENCE — full article text below ---\n"
-            f"URL: {deep.get('url')}\n"
-            f"TITLE: {deep.get('title')}\n\n"
-            f"{deep.get('full_text')[:15_000]}\n\n"
-            "Prioritise concrete numbers / quotes from this article when "
-            "scoring confidence and writing detail fields."
-        )
 
     # Change detection: load previous signals from cache
     cached = await get_cached(company_name)
