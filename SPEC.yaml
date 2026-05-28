@@ -12,14 +12,18 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.3.5
+  version: 0.4.0-plan
   last_updated: 2026-05-28
   shipped_version: 0.3.5
   note: |
     Sections through `testing:` describe the v0.2.0 baseline.
     `v03_shipped:` lists everything completed in the v0.3 iteration
-    (all 8 P0+P1 items). `v03_plan:` is the original brief; v03_shipped
-    captures the actual deliverables.
+    (all 13 items P0.1 through P2.5).
+    `v03_plan:` is the original v0.3 brief (kept for reference).
+    `v04_plan:` is the demo-feedback bug-fix iteration — every item is
+    verified against the actual code or DB; root cause is documented;
+    implementation has NOT started. Execute F1 to F10 in order unless
+    the user reorders.
 
 # ---------------------------------------------------------------------------
 # Stack
@@ -255,60 +259,17 @@ screens:
 # Backend endpoints (v0.2 shipped)
 # ---------------------------------------------------------------------------
 endpoints_v02:
-  - method: GET
-    path: /api/companies
-    summary: Canonical list of known companies with metadata.
-    returns: |
-      { "companies": [
-          { "name": str, "ticker": str|null, "sector": str|null,
-            "last_scan_at": iso8601|null, "signal_count": int, "has_data": bool } ] }
+  - 'method: GET path: /api/companies summary: Canonical list of known companies with metadata. returns: | { "companies": [ { "name": str, "ticker": str|null, "sector": str|null, "last_scan_at": iso8601|null, "signal_count": int, "has_data": bool } ] }'
 
-  - method: GET
-    path: /api/ecosystem/{company}
-    summary: Primary + competitors/customers/suppliers/adjacent.
-    returns: |
-      { "primary": Company,
-        "competitors": [Company...], "customers": [Company...],
-        "suppliers": [Company...],  "adjacent":  [Company...] }
-    notes: |
-      Resolves primary case-insensitively against name / search_name /
-      ticker / aliases. 404 if not found.
+  - 'method: GET path: /api/ecosystem/{company} summary: Primary + competitors/customers/suppliers/adjacent. returns: | { "primary": Company, "competitors": [Company...], "customers": [Company...], "suppliers": [Company...],  "adjacent":  [Company...] } notes: | Resolves primary case-insensitively against name / search_name / ticker / aliases. 404 if not found.'
 
-  - method: GET
-    path: /api/summary/{company}
-    summary: News Summary bullets + Opportunity + Risk for the dashboard.
-    returns: |
-      { "company_name": str, "ticker": str|null,
-        "news_summary": [str, str, str],
-        "opportunity": SummaryCard|null,
-        "risk":        SummaryCard|null,
-        "has_data":    bool }
-    derivation: |
-      news_summary = top 3 signals by (confidence * source_credibility).
-      opportunity  = highest-confidence positive signal.
-      risk         = highest-confidence negative signal.
+  - 'method: GET path: /api/summary/{company} summary: News Summary bullets + Opportunity + Risk for the dashboard. returns: | { "company_name": str, "ticker": str|null, "news_summary": [str, str, str], "opportunity": SummaryCard|null, "risk":        SummaryCard|null, "has_data":    bool } derivation: | news_summary = top 3 signals by (confidence * source_credibility). opportunity  = highest-confidence positive signal. risk         = highest-confidence negative signal.'
 
-  - method: GET
-    path: /api/news/{company}
-    query_params: [limit, direction, lens]
-    summary: Top N news items ranked by importance.
-    returns: |
-      { "company_name": str, "ticker": str|null,
-        "items": [ NewsItem... ], "has_data": bool }
-    derivation: |
-      Parse company_scans.raw_results raw_content JSON
-      (SERP envelope with organic + news + videos buckets).
-      Score = source_credibility * recency_weight * signal_link_bonus.
-      Dedupe by URL host+path. Sort desc by score, return top limit.
+  - 'method: GET path: /api/news/{company} query_params: [limit, direction, lens] summary: Top N news items ranked by importance. returns: | { "company_name": str, "ticker": str|null, "items": [ NewsItem... ], "has_data": bool } derivation: | Parse company_scans.raw_results raw_content JSON (SERP envelope with organic + news + videos buckets). Score = source_credibility * recency_weight * signal_link_bonus. Dedupe by URL host+path. Sort desc by score, return top limit.'
 
-  - method: POST
-    path: /api/scan
-    summary: SSE-streaming pipeline run (ecosystem -> scrape -> signals -> synthesis).
-    notes: Endpoint works; UI trigger not yet wired in v0.
+  - 'method: POST path: /api/scan summary: SSE-streaming pipeline run (ecosystem -> scrape -> signals -> synthesis). notes: Endpoint works; UI trigger not yet wired in v0.'
 
-  - method: GET
-    path: /health
-    returns: { "status": "ok" }
+  - 'method: GET path: /health returns: { "status": "ok" }'
 
 # ---------------------------------------------------------------------------
 # Bugs fixed in v0.2 (full detail in BUGFIXES.md)
@@ -388,6 +349,611 @@ testing:
     - sidebar click swaps active company in dashboard
 
 # ===========================================================================
+# v0.4 PLAN — demo-feedback bug-fix iteration
+# Every item below was verified against the live code/DB on 2026-05-28.
+# Implementation has NOT started. Execute F1 → F10 in order unless the user
+# reorders. Each item's `spec:` is a full design note — read it before you
+# touch any code for that fix.
+# ===========================================================================
+v04_plan:
+
+  F1_ecosystem_jsonb_perf:
+    priority: P0
+    estimated_hours: 0.5
+    title: ecosystem 7s to ~300ms by projecting only needed columns
+    spec: |
+      # PROBLEM (verified)
+      GET /api/ecosystem/NVIDIA currently takes ~7.5 seconds end-to-end
+      (measured three consecutive calls: 7700ms, 7540ms, 7960ms).
+      GET /api/companies takes ~3.1 seconds.
+
+      # ROOT CAUSE
+      The P1.1 "fix" added get_latest_company_scans_batch() to replace the
+      old N+1 loop. It does run a single SQL query — but the query selects
+      the WHOLE CompanyScan ORM row including the JSONB columns
+      `raw_results` (~500KB-1MB per row) and `extracted_signals`. For 19
+      ecosystem companies that's ~10-20 MB of payload transferred from
+      Neon US-East to the API process per request, all of which gets
+      discarded because the endpoint only uses `id IS NOT NULL` to set
+      `has_data`. Same shape problem in list_companies_with_latest_scan
+      which powers /api/companies.
+
+      # DECISION
+      Rewrite both helpers to project only the columns we need. Return a
+      thin dict, not the ORM row.
+
+      # NEW REPOSITORY SIGNATURE
+      get_latest_company_scans_summary(session, company_ids: list[int])
+        returns dict[int, dict] keyed by company_id, where the value
+        contains: id, scan_id, cached_at, signal_count.
+
+      Build via:
+          SELECT cs.id, cs.scan_id, cs.company_id, cs.cached_at,
+                 jsonb_array_length(cs.extracted_signals) AS signal_count
+          FROM company_scans cs
+          JOIN (
+            SELECT company_id, MAX(cached_at) AS latest
+            FROM company_scans
+            WHERE company_id = ANY(:ids)
+            GROUP BY company_id
+          ) last ON last.company_id = cs.company_id
+                AND last.latest    = cs.cached_at
+
+      # FILES AFFECTED
+      - backend/app/db/repositories.py: new get_latest_company_scans_summary
+        (replaces _batch where the full row isn't needed). Keep the
+        original _batch helper for callers that genuinely need the full
+        ORM row (analyst extraction, ranker).
+      - backend/app/api/ecosystem.py: switch to the summary helper.
+      - backend/app/api/companies.py: switch to the summary helper.
+
+      # ACCEPTANCE
+      - GET /api/ecosystem/NVIDIA returns under 600ms cold and under
+        300ms warm from the same client location.
+      - Response shape is identical (no breaking change).
+      - Playwright smoke still passes.
+
+  F2_derived_plays_hallucinated_signal_ids:
+    priority: P0
+    estimated_hours: 0.75
+    title: validate propagation_agent source_signal_id; dedupe by ticker
+    spec: |
+      # PROBLEM (verified)
+      derived_exposures.source_signal_id for the NVIDIA scan #1 contains
+      values like sig_cdef1234, sig_567890ab, sig_90abcdef. None of these
+      correspond to any real signal_id in signal_history. NVIDIA's real
+      signal_ids look like sig_a1b2c3d4, sig_e5f6a7b8, sig_c9d0e1f2. The
+      propagation_agent invented hex-style placeholder IDs because the
+      prompt's example syntax read like a pattern to copy. Also DELL
+      appears twice in the derived list with slightly different severity
+      scores — agent emitted a duplicate.
+
+      # ROOT CAUSE
+      - The propagation_agent prompt in app/agents/agent.py uses the
+        string "sig_xxxxxxxx (one of the inputs)" as the example value,
+        which the LLM mimics as a pattern.
+      - scripts/propagate.py _normalise() never checks that the returned
+        source_signal_id belongs to the input set, so fabricated IDs
+        pass through to the DB.
+      - There is no per-target_ticker dedupe.
+
+      # DECISION
+      Two-layer fix.
+
+      # AGENT PROMPT CHANGE
+      In app/agents/agent.py propagation_agent.instruction:
+      - Remove the angle-bracket placeholder example.
+      - Add an explicit field-level constraint that source_signal_id MUST
+        be exactly equal to one of the signal_ids listed under "Top
+        signals on primary". If the LLM cannot tie a propagation chain
+        to a specific input signal_id, it must return null. Inventing
+        an ID is a hard rejection rule.
+
+      # VALIDATOR CHANGE
+      In scripts/propagate.py:
+      - Compute input_signal_ids as the set of signal_id values from the
+        signals list before calling the agent.
+      - In _normalise (or a wrapper), if the candidate source_signal_id
+        is not in input_signal_ids, set it to None.
+      - After collecting all accepted candidates, dedupe by
+        target_ticker (keep the one with the highest severity).
+
+      # FILES AFFECTED
+      - backend/app/agents/agent.py (prompt change)
+      - backend/scripts/propagate.py (validation + dedupe)
+
+      # OPTIONAL FOLLOW-UP
+      Add ORCL (Oracle Corp) to backend/app/data/ecosystem_seed.py so
+      derived plays that target it can link to a real companies row.
+      Currently ORCL has no companies-table row so
+      DerivedExposure.target_company_id is null for that row. Cosmetic.
+
+      # ACCEPTANCE
+      - Re-run scripts.propagate NVIDIA on the same scan #1; every
+        persisted DerivedExposure.source_signal_id is either null or
+        matches an actual SignalHistory.signal_id.
+      - DerivedPlays UI no longer shows duplicate target_ticker rows.
+
+  F3_sentiment_tone_all_neutral:
+    priority: P0
+    estimated_hours: 0.75
+    title: Sentiment Pulse tone — real classifier, not 100 percent neutral
+    spec: |
+      # PROBLEM (verified)
+      For AMD, the Sentiment Pulse returns tone bullish=0 bearish=0
+      neutral=19, while the top discussion is literally "Why $AMD will
+      easily surpass $1T and could come ...". Every social item across
+      every company is marked neutral.
+
+      # ROOT CAUSE
+      In backend/app/services/news_ranker.py rank_news there's a gate:
+          if source_class == "social" and matched_sig and bonus < 1.15:
+              direction = "neutral"
+      Added in P0.3 to suppress noisy direction tags. But bonus is 1.15
+      only when the headline has at least 2 keyword overlaps with a
+      signal headline. Most social headlines don't satisfy that, so they
+      always end up neutral.
+
+      # DECISION
+      Stop deriving social tone from signal-keyword overlap. Use a small
+      deterministic lexicon classifier just for the Sentiment Pulse
+      aggregation. The news-ranker direction field stays as is (still
+      signal-link-derived) so the Top Discussion direction chips don't
+      change semantics.
+
+      # NEW HELPER (in news_ranker.py)
+      _classify_social_tone(headline) returns one of positive, negative,
+      or neutral. The implementation uses two small lexicons:
+        bullish vocabulary: surge, surges, soar, soars, rally, rallies,
+          bullish, buy, upgrade, all-time high, beat, beats, outperform,
+          $1t, trillion, record high, moon, moonshot, breakout, strong
+        bearish vocabulary: plunge, plunges, crash, crashes, tank, tanks,
+          bearish, sell, downgrade, miss, misses, lawsuit, probe,
+          investigation, tariff, ban, weak, worst, decline, drop, drops,
+          abandoned, retires
+      Whichever lexicon has more hits in the lowercased headline wins.
+      Ties resolve to neutral.
+
+      # CALLER CHANGES
+      In aggregate_sentiment(): replace the existing tone loop with one
+      that calls _classify_social_tone(item.headline). Top Discussion
+      direction tags keep using the existing signal-link logic.
+
+      # FILES AFFECTED
+      - backend/app/services/news_ranker.py (new helper + aggregate change)
+
+      # ACCEPTANCE
+      - GET /api/sentiment/AMD returns a tone whose breakdown is not
+        100 percent neutral when the social headlines contain lexicon
+        terms (AMD case: $1T → at least 1 bullish, not 0).
+      - SentimentPulse component shows a non-degenerate bar.
+      - No DB migration, no agent changes.
+
+  F4_sentiment_volume_empty:
+    priority: P0
+    estimated_hours: 0.5
+    title: Sentiment Pulse 30-day volume fallback to scraped_at
+    spec: |
+      # PROBLEM (verified)
+      Direct count from news_items: of 498 rows, only 28 have a non-null
+      published_at. For AMD's 19 social items, 0 have published_at. The
+      Sentiment Pulse volume sparkline buckets by published_at, so with
+      no dates every bar is zero and the strip renders empty.
+
+      # ROOT CAUSE
+      _parse_relative_age in news_ranker handles "21 hours ago" patterns
+      but not "Read more" or Reddit subreddit landing pages where date_raw
+      is null or junk. The aggregator silently drops those items from the
+      volume counter.
+
+      # DECISION
+      Fall back to the parent ScrapeResult's scraped_at (always set when
+      we did the scrape) for sentiment volume bucketing. Fuzzy but
+      meaningful — tells you we observed this social mention on day X
+      rather than the post was created on day X. A populated chart with
+      one approximation beats an empty chart.
+
+      # IMPLEMENTATION
+      Two paths, take the cheaper one first.
+
+      PATH A (cheap, ship now): in news_ranker.aggregate_sentiment(),
+      when building the items list, pull scraped_at from each parent
+      ScrapeResult and pass it through to _extract_from_raw_content as
+      fallback_date. Set published_at to fallback_date in the item dict
+      if no relative-age parse succeeds.
+
+      PATH B (more correct, ship later): also populate
+      news_items.published_at with scraped_at on materialise when no
+      real date is available, so the whole news table benefits. Requires
+      a materialize_views re-run.
+
+      Ship PATH A first. PATH B is the cleanup pass.
+
+      # FILES AFFECTED
+      - backend/app/services/news_ranker.py
+        - _extract_from_raw_content: accept and use fallback_date
+        - aggregate_sentiment: pass scraped_at as fallback
+
+      # ACCEPTANCE
+      - GET /api/sentiment/AMD returns at least 5 non-zero days in
+        volume_30d when AMD's social items were scraped in the last 7
+        days (which they were).
+      - Volume sparkline visibly shows bars.
+
+  F5_view_all_intelligence_route:
+    priority: P1
+    estimated_hours: 1.0
+    title: '"View All Intelligence Reports" - real /news route'
+    spec: |
+      # PROBLEM (verified)
+      In frontend/components/NewsTable.tsx the footer link is
+        <a className="..." href="#">View All Intelligence Reports</a>
+      Clicking does nothing.
+
+      # DECISION
+      Add a new route /news?company=X that renders the FULL news list
+      (up to ~200 items per company, all source_class values, with class
+      and direction filters and pagination). No mockup-style cards —
+      dense table. Same backend endpoint, no class default, higher
+      limit.
+
+      # NEW PAGE
+      frontend/app/news/page.tsx
+      Top of page: company name + ticker + "Back to dashboard" link.
+      Filter row: source_class multi-select, direction dropdown,
+        sort by importance or date, optional client-side search box.
+      Table: source + age + headline (link) + direction chip +
+        source_class chip + importance score.
+      Pagination: 50 per page; "Load more" button.
+
+      # FRONTEND CALL
+      api.news(company, { limit: 50, classes:
+        ["news","analyst","filing","social","jobs","other"] })
+      Existing endpoint already accepts the multi-class CSV.
+
+      # NEWSTABLE CHANGE
+      The footer link routes to /news?company=<active_company> via
+      router.push, not href="#".
+
+      # FILES AFFECTED
+      - frontend/app/news/page.tsx (new)
+      - frontend/components/NewsTable.tsx (link target)
+
+      # ACCEPTANCE
+      - Clicking "View All Intelligence Reports" from any dashboard
+        loads /news?company=X with the full unfiltered list.
+      - All source_class items appear when no filter is selected.
+
+  F6_news_query_rebalance:
+    priority: P1
+    estimated_hours: 2.0
+    title: expand news domain whitelist + rebalance query templates
+    spec: |
+      # PROBLEM (verified)
+      News tab is mostly empty (0–1 items per company). Real
+      distribution from news_items today (498 rows):
+        NVIDIA   news 1  social 17
+        AMD      news 0  analyst 1  social 15
+        Tesla    news 0  social 18
+        Palantir news 0  social 20
+        ASML     news 0  social 19  other 2
+        Samsung  news 1  social 16
+
+      # ROOT CAUSE (twofold)
+      1. _NEWS_HOSTS in news_ranker.py is too narrow. SERP results
+         frequently land on MSN, The Globe and Mail, Economic Times,
+         AnalyticsInsight, ZeroHedge, StreetInsider, Benzinga,
+         FoxBusiness, BusinessWire, PRNewswire — none currently in the
+         set, so they classify as "other" instead of "news".
+      2. QUERY_TEMPLATES in query_gen.py is heavily biased toward
+         site:reddit.com / site:x.com / site:stocktwits.com — those
+         deterministically return social items. Each lens has only 1
+         template hitting open-web news.
+
+      # DECISION
+      Two changes, shipped together.
+
+      # CHANGE A (news_ranker.py) — expand _NEWS_HOSTS
+      Add: msn.com, theglobeandmail.com, economictimes.com,
+      analyticsinsight.net, zerohedge.com, streetinsider.com,
+      benzinga.com, foxbusiness.com, businesswire.com, prnewswire.com,
+      globenewswire.com. Move finance.yahoo.com from _ANALYST_HOSTS to
+      _NEWS_HOSTS (Yahoo Finance pages are more journalism than
+      analyst). Keep seekingalpha.com, tipranks.com, semianalysis.com
+      as analyst.
+
+      # CHANGE B (query_gen.py) — rebalance QUERY_TEMPLATES
+      Target distribution per lens:
+        SOCIAL: keep social-heavy templates.
+        SENTIMENT: add 2 more open-web SERP_NEWS templates.
+        TECHNICAL, PRICING, COMPETITIVE, WORKFORCE: replace 1
+          site:reddit.com template with an open-web SERP_NEWS template.
+        FINANCIAL, MACRO: add 1 BUSINESSWIRE/PRNEWSWIRE press-release
+          template each.
+      Net effect: across all 9 lenses, news-class queries rise from ~9
+      to ~18 out of 27 per company.
+
+      # CHANGE C (one-time backfill)
+      Run scripts.materialize_views after CHANGE A so existing
+      news_items rows get re-classified with the expanded host list.
+      No re-scrape required for the classification fix; CHANGE B
+      affects new scans only.
+
+      # FILES AFFECTED
+      - backend/app/services/news_ranker.py (_NEWS_HOSTS)
+      - backend/app/services/query_gen.py (QUERY_TEMPLATES)
+      - backend/scripts/materialize_views.py (re-run only)
+
+      # ACCEPTANCE
+      - After CHANGE A + materialize re-run, every populated company
+        has ≥3 news-class items, and NVIDIA has ≥5.
+      - After CHANGE B (visible on the next scan), open-web news items
+        roughly double.
+
+  F7_picker_sector_chips:
+    priority: P1
+    estimated_hours: 0.5
+    title: industry category as visible chip + filter row on picker
+    spec: |
+      # PROBLEM (verified)
+      CompanyCard.tsx shows the sector as a tiny muted line
+      (NVDA · semiconductors). There is no grouping, no filter, no
+      visual hierarchy. Feedback: "no industry category visible".
+
+      # DECISION
+      Two visible additions to the picker (frontend/app/page.tsx).
+
+      # ADDITION 1 — sector filter pills
+      Above the search bar, a horizontal row of sector pills derived
+      from the populated CompanyMeta list:
+        All · Semiconductors · Software · Hardware · Cloud · Networking
+      Single-select. "All" is default. Clicking filters the visible
+      CompanyCards.
+
+      # ADDITION 2 — sector chip on the card
+      In CompanyCard.tsx, render the sector as a styled chip on the
+      card body, not tucked into the muted ticker line. Use chip-neutral
+      with a per-category background tint.
+
+      # FILES AFFECTED
+      - frontend/app/page.tsx (filter row + state)
+      - frontend/components/CompanyCard.tsx (chip styling)
+
+      # ACCEPTANCE
+      - Picker shows a visible row of sector pills.
+      - Selecting "Semiconductors" filters the grid to chip-matched
+        cards.
+      - Each card surfaces its sector as a visible chip.
+
+  F8_custom_company_ecosystem_discovery:
+    priority: P1
+    estimated_hours: 2.5
+    title: on-the-fly LLM ecosystem discovery for picker-typed companies
+    spec: |
+      # PROBLEM (verified)
+      Typing "Apple" in the picker finds it via the SEC EDGAR directory
+      (P2.2 works). Clicking routes to /ecosystem?company=Apple. Backend
+      returns 200 with empty competitor/customer/supplier/adjacent
+      arrays because ecosystem_edges has no rows for AAPL. UI shows
+      four empty columns. The user has no path forward.
+
+      SPEC P2.2 explicitly deferred this. Time to ship it.
+
+      # DECISION
+      When /api/ecosystem/{company} resolves the company but finds zero
+      edges, call the existing ecosystem_agent synchronously, validate
+      the returned tickers against the directory, persist as
+      ecosystem_edges with source='llm', then return the populated
+      payload. LLM call takes ~15 seconds; demo-acceptable as a
+      one-time cost. Subsequent loads are instant.
+
+      # NEW SERVICE
+      backend/app/services/ecosystem_discovery.py
+      Function discover_and_persist(session, primary_co) does:
+        1. Reuse the existing ecosystem_agent. Input: primary_co.name
+           plus ticker if known.
+        2. Parse JSON via the existing _parse_json helper.
+        3. For each competitor/customer/supplier/adjacent entry:
+           a. Resolve ticker against the `directory` table.
+           b. If found AND not already in `companies`, upsert a Company
+              row (source='llm').
+           c. Upsert an EcosystemEdge with source='llm'.
+           d. If ticker not in directory, drop the suggestion as
+              hallucination — log it for visibility.
+
+      # API CHANGE
+      In app/api/ecosystem.py:
+        - After find_company_by_name_or_alias succeeds, count edges.
+        - If zero, await discover_and_persist(...).
+        - Continue the rest of the existing function as before.
+        - Add a "discovered_now" boolean to the response so the
+          frontend can show a toast.
+
+      # FRONTEND CHANGE
+      - app/ecosystem/page.tsx: when fetching first time, show
+        "Discovering Apple's ecosystem… (this takes about 15 seconds,
+        one-time)" until the request returns.
+      - On return render normally. If discovered_now is true, show a
+        toast / small banner.
+
+      # SAFETY
+      - If ecosystem_agent fails or returns fewer than 3 total edges,
+        mark the company as discovery_attempted so we don't keep
+        re-running the agent on every load.
+      - Add discovery_attempted_at column to companies. Alembic
+        migration required.
+
+      # FILES AFFECTED
+      - backend/app/db/models.py (Company.discovery_attempted_at)
+      - backend/migrations/versions/*.py (new)
+      - backend/app/services/ecosystem_discovery.py (new)
+      - backend/app/api/ecosystem.py
+      - frontend/app/ecosystem/page.tsx (loading state)
+      - frontend/lib/types.ts (EcosystemResponse.discovered_now)
+
+      # ACCEPTANCE
+      - Picker → "Apple" → /ecosystem shows "Discovering…" then loads
+        with populated columns from LLM discovery.
+      - Re-loading Apple's ecosystem is instant (uses persisted edges).
+      - At least 3 ecosystem_edges persisted for AAPL after discovery.
+
+  F9_newstable_tab_counters:
+    priority: P2
+    estimated_hours: 0.3
+    title: per-tab item counts in NewsTable so users see where X posts live
+    spec: |
+      # PROBLEM (verified)
+      Feedback: "why no X posts at all". X posts ARE captured (NVIDIA
+      sentiment endpoint returns X-sourced threads) but they live in
+      the Sentiment tab, not the News tab. With no counter, users
+      assume they're missing.
+
+      # DECISION
+      Each tab header in NewsTable shows the item count.
+      Example label: News & Analyst (12) · Sentiment (50) · Filings (0)
+      · Workforce (10)
+
+      # NEW ENDPOINT
+      GET /api/news/{company}/counts returns:
+        {"news": int, "analyst": int, "filing": int, "social": int,
+         "jobs": int, "other": int, "total": int}
+      Reads from news_items grouped by source_class.
+
+      NewsTable fetches counts once per (company, scan_id) and renders
+      them next to each tab label.
+
+      # FILES AFFECTED
+      - backend/app/api/dashboard.py (new counts endpoint)
+      - frontend/lib/api.ts (newsCounts helper)
+      - frontend/components/NewsTable.tsx (tab headers)
+
+      # ACCEPTANCE
+      - Every tab shows its count.
+      - NVIDIA → Sentiment tab clearly shows ~17 items, News tab shows
+        1, so users can SEE where the X/Reddit content lives.
+
+  F10_deep_fetch_top_news:
+    priority: P2
+    estimated_hours: 2.0
+    title: deep-fetch the top news article per company per scan
+    spec: |
+      # PROBLEM (verified)
+      The live /api/scan pipeline calls browser_fetch() (Bright Data
+      Scraping Browser) only for follow-up agent deep-dives, capped at
+      5 per round × 2 rounds. The other ~99% of news items have only
+      the SERP snippet (~500 chars). The analyst extracts shallow
+      signals because the inputs are shallow. Feedback: "after SERP
+      finds the news, each news should be scraped, all need to take
+      notes".
+
+      # DECISION
+      Add a new phase 2.5 between scrape and analyse — deep-fetch the
+      top-1 highest-credibility news-class result per company and
+      attach the full text. The analyst's prompt then includes the
+      full text for that item, not just the snippet.
+
+      Top-1 per company × 19 companies = 19 deep fetches per scan. At
+      ~5s each via Bright Data Browser, that's ~90 seconds added per
+      scan. Acceptable.
+
+      Top-5 is 5x cost with diminishing returns — Reuters/Bloomberg
+      generally contains everything the next 4 also say. Ship top-1
+      first; consider top-3 once we have telemetry.
+
+      # SCHEMA CHANGE
+      news_items.full_text text NULLABLE
+      news_items.full_text_fetched_at timestamptz NULLABLE
+      news_items.full_text_source text NULLABLE
+        values: "browser" | "snippet_only"
+      Alembic migration required.
+
+      # PIPELINE CHANGE
+      In backend/app/services/pipeline.py, after scrape_company
+      completes and before extract_signals_for_company, call
+      deep_fetch_top_news(scrape_data) which:
+        1. Picks the highest-credibility article URL classified as news.
+        2. Calls browser_fetch(url).
+        3. Stores the rendered text into a side-channel attached to
+           scrape_data, AND queues a news_items row update for that
+           dedupe_key.
+        4. Passes that text into the analyst prompt as
+           "DEEP-FETCHED EVIDENCE — full article text below".
+
+      # ANALYST PROMPT TWEAK
+      A new section in the analyst input lists each deep-fetched
+      article followed by the full text. The analyst is instructed to
+      prioritise these in confidence scoring.
+
+      # FILES AFFECTED
+      - backend/app/db/models.py + migration
+      - backend/app/services/pipeline.py (new phase)
+      - backend/app/services/bright_data.py (no change; reuse
+        browser_fetch)
+      - backend/app/agents/agent.py (analyst prompt)
+
+      # ACCEPTANCE
+      - After the next scan, ≥80 percent of companies have a
+        news_items row with full_text populated.
+      - The signals extracted for that scan cite numbers and details
+        that appear ONLY in the full article, not the snippet.
+
+      # RISK
+      Bright Data Browser fetches can fail (Cloudflare, paywall). Wrap
+      each deep_fetch in try/except; on failure persist
+      full_text_source='snippet_only' so we can see the gap.
+
+  F_pending_more_analysis:
+    priority: BLOCKED - clarification needed
+    title: '"More analysis" in Master Brief - what element?'
+    spec: |
+      Juan's feedback mentions "More analysis in master brief need to
+      be fixed". Grep across the frontend found no element labelled
+      "More analysis" or "more analysis". Possible interpretations:
+        a) The expand/collapse caret on MasterBrief (already works).
+        b) A misnamed reference to "View All Intelligence Reports"
+           (covered by F5).
+        c) A button the user wishes existed but isn't built.
+
+      Until clarified, treat as covered by F5. Re-open if Juan
+      indicates a specific element after the F1-F10 sweep.
+
+# v0.4 execution order — read this section before starting work.
+v04_priority_order:
+  P0_cheap_high_impact:
+    - F1 ecosystem JSONB perf (0.5h)
+    - F2 derived plays signal_id validator (0.75h)
+    - F3 sentiment tone classifier (0.75h)
+    - F4 sentiment volume fallback (0.5h)
+  P1_visible_polish:
+    - F5 View All Intelligence route (1.0h)
+    - F6 news whitelist + query rebalance (2.0h)
+    - F7 sector chips + filter on picker (0.5h)
+    - F8 custom company LLM ecosystem discovery (2.5h)
+  P2_richer_signals:
+    - F9 NewsTable tab counters (0.3h)
+    - F10 deep-fetch top news per company (2.0h)
+  blocked:
+    - F_pending_more_analysis (needs clarification)
+
+# Notes that apply to v0.4 overall — read before executing.
+v04_global_notes:
+  rescan_required: |
+    F6 fully manifests only after the next /api/scan run.
+    F10 only fires on new scans (top-1 deep fetch).
+    F4 backfills published_at on demand; no re-scan needed.
+    F1, F2, F3, F5, F7, F8, F9 are pure code; no re-scan needed.
+  no_breaking_api_changes: |
+    All endpoint changes are additive (extra fields, new endpoints).
+    F2 rewrites the derived_exposures rows for scan #1 via a one-shot
+    scripts/propagate.py re-run.
+    F8 adds a column to `companies` (discovery_attempted_at) — single
+    alembic migration.
+  out_of_scope_for_v04: |
+    - Cognee memory layer (covered in COGNEE_MEMORY.md, awaiting OK).
+    - Auth / multi-tenant.
+    - Pre-scrape query priming (proposed in COGNEE_MEMORY.md).
+
+# ===========================================================================
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
@@ -405,10 +971,7 @@ v03_shipped:
       - new SQLModel DerivedExposure (scan_id, source_signal_id,
         target_company_id, target_ticker, target_name, exposure_type,
         hops, severity, confidence, reasoning). Migration 4849add9d450.
-      - new agent: propagation_agent in agents/agent.py — input is
-        primary signals + known-ecosystem exclusion list + ticker
-        whitelist; output is 3-8 second-order plays. Reasoning must
-        cite the propagation chain explicitly.
+      - 'new agent: propagation_agent in agents/agent.py — input is primary signals + known-ecosystem exclusion list + ticker whitelist; output is 3-8 second-order plays. Reasoning must cite the propagation chain explicitly.'
       - new backend/scripts/propagate.py — runs the agent, validates
         every returned ticker against (directory ∪ companies), drops
         anything in the known ecosystem, persists into
@@ -416,8 +979,8 @@ v03_shipped:
       - new app/api/derived.py — GET /api/derived/{primary}?scan_id=…
         returns ranked beneficiaries / at_risk list.
     frontend_changes:
-      - lib/types.ts: DerivedPlay, DerivedResponse.
-      - lib/api.ts: derived(primary).
+      - 'lib/types.ts: DerivedPlay, DerivedResponse.'
+      - 'lib/api.ts: derived(primary).'
       - new components/DerivedPlays.tsx — two-column card
         (Beneficiaries / At risk) with per-play ticker, name, hops,
         severity %, reasoning, and "+ Pin" buttons that add the ticker
@@ -457,8 +1020,8 @@ v03_shipped:
       - new app/api/catalysts.py — GET /api/catalysts/{company}?window_days=90.
       - main.py mounts catalysts_router.
     frontend_changes:
-      - lib/types.ts: CatalystKind, CatalystItem, CatalystsResponse.
-      - lib/api.ts: catalysts(company, windowDays).
+      - 'lib/types.ts: CatalystKind, CatalystItem, CatalystsResponse.'
+      - 'lib/api.ts: catalysts(company, windowDays).'
       - new components/CatalystStrip.tsx — horizontal scrollable strip
         of CatalystCard tiles. Each tile has a kind chip (Earnings /
         Regulator / Product / Investor / Filing), event date + D-N
@@ -491,23 +1054,19 @@ v03_shipped:
         lens_id, signal_type, direction, confidence, headline,
         headline_keywords, first_seen_at, price_t0, price_30d, price_90d,
         return_30d, return_90d). Alembic migration b5130edc8d25.
-      - new backend/scripts/backfill_signal_history.py — for every
-        signal in company_scans.extracted_signals, inserts a SignalHistory
-        row with price_t0 from yfinance (batched). Idempotent on
-        (signal_id, company_id). Ran once: 130 rows.
+      - 'new backend/scripts/backfill_signal_history.py — for every signal in company_scans.extracted_signals, inserts a SignalHistory row with price_t0 from yfinance (batched). Idempotent on (signal_id, company_id). Ran once: 130 rows.'
       - new app/api/calibration.py — GET /api/calibration/{signal_id}.
         Matches by (signal_type, direction) for the "similar" universe,
         then keyword overlap for the "tight" subset. Reports
         matured/avg_return/hit_rate over the matured subset.
     frontend_changes:
-      - lib/types: CalibrationExample, CalibrationResponse.
-      - lib/api: calibration().
+      - 'lib/types: CalibrationExample, CalibrationResponse.'
+      - 'lib/api: calibration().'
       - new components/CalibrationChip.tsx — shows "Hist +X% / 30d"
         when matured signals exist, "N similar · awaiting maturation"
         when type-universe has rows but none matured, or "No history
         yet" as the cold-start.
-      - components/ReadacrossPanel.tsx: each supporting signal gets a
-        CalibrationChip under its headline.
+      - 'components/ReadacrossPanel.tsx: each supporting signal gets a CalibrationChip under its headline.'
     notes: |
       Current state: 130 SignalHistory rows, all return_30d/_90d NULL
       (signals emitted today). Calibration chip will read "N similar ·
@@ -529,19 +1088,13 @@ v03_shipped:
       - new SQLModel Directory (ticker unique, name, cik, sic, exchange,
         sector, market_cap_tier, is_curated, source, synced_at).
         Alembic migration 2b37b14e34ee.
-      - new scripts/sync_sec_directory.py — idempotent upsert from the
-        SEC company_tickers.json. CURATED_TICKERS hard-coded set covers
-        the ecosystem_seed members + obvious mega-caps. Ran once: 10,371
-        tickers persisted, ~50 marked curated.
+      - 'new scripts/sync_sec_directory.py — idempotent upsert from the SEC company_tickers.json. CURATED_TICKERS hard-coded set covers the ecosystem_seed members + obvious mega-caps. Ran once: 10,371 tickers persisted, ~50 marked curated.'
       - new app/api/directory.py — GET /api/directory?q=&curated_only=&limit=
         with exact-ticker-first ordering, then curated, then name-length.
     frontend_changes:
-      - lib/types.ts: DirectoryItem, DirectoryResponse.
-      - lib/api.ts: directory(q, {curatedOnly, limit}).
-      - app/page.tsx: debounced /api/directory query (220ms). Matches
-        rendered beneath the search bar under "Any US-listed company"
-        with ticker chip, name, and a Curated/No-scan-yet pill. Clicking
-        an entry routes to /ecosystem?company=<name>&ticker=<ticker>.
+      - 'lib/types.ts: DirectoryItem, DirectoryResponse.'
+      - 'lib/api.ts: directory(q, {curatedOnly, limit}).'
+      - 'app/page.tsx: debounced /api/directory query (220ms). Matches rendered beneath the search bar under "Any US-listed company" with ticker chip, name, and a Curated/No-scan-yet pill. Clicking an entry routes to /ecosystem?company=<name>&ticker=<ticker>.'
       - Picker header now also surfaces a "Scan history" button → /scans.
     notes: |
       Wikidata SPARQL discovery + LLM-vs-directory validator from the
@@ -570,12 +1123,10 @@ v03_shipped:
         synthesize + materialize + recommend + narrate as background
         task. GET/PUT /api/admin/schedule/{primary}. All gated by
         X-Admin-Token header.
-      - core/config.py: admin_token (default "dev-admin-token").
-      - api/dashboard.py: /api/summary and /api/news accept ?scan_id=
-        for historical snapshot viewing.
+      - 'core/config.py: admin_token (default "dev-admin-token").'
+      - 'api/dashboard.py: /api/summary and /api/news accept ?scan_id= for historical snapshot viewing.'
     frontend_changes:
-      - lib/types.ts: ScanListItem, DiffChangeType, DiffSignalChange,
-        DiffResponse. lib/api.ts: scans(), diff().
+      - 'lib/types.ts: ScanListItem, DiffChangeType, DiffSignalChange, DiffResponse. lib/api.ts: scans(), diff().'
       - new app/scans/page.tsx — company filter pills + scan tiles
         (LATEST badge, headline, direction chip, aggregate counts,
         verdict badges). Click → /dashboard?company=X&scan_id=N.
@@ -594,21 +1145,11 @@ v03_shipped:
       with source pills; falls back to the legacy shape for any company
       not yet narrated.
     backend_changes:
-      - agents/agent.py: new narrative_agent. Enforces JSON {news_summary:
-        [{text, source_urls}], opportunity: {hook, narrative,
-        why_it_matters, source_urls, supporting_signal_ids}, risk: ...}.
-      - new scripts/narrate.py — runs the agent over each company's
-        fact signals + top news_items, overwrites summary_cards.
-        Idempotent. Ran for NVIDIA initially (hook: "Pricing power
-        intensifying"); full batch run in progress.
+      - 'agents/agent.py: new narrative_agent. Enforces JSON {news_summary: [{text, source_urls}], opportunity: {hook, narrative, why_it_matters, source_urls, supporting_signal_ids}, risk: ...}.'
+      - 'new scripts/narrate.py — runs the agent over each company''s fact signals + top news_items, overwrites summary_cards. Idempotent. Ran for NVIDIA initially (hook: "Pricing power intensifying"); full batch run in progress.'
     frontend_changes:
-      - lib/types.ts: SummaryCardLegacy + SummaryCardNarrative union,
-        SummaryNewsBullet, isNarrativeCard() guard.
-      - components/SummaryCards.tsx: rebuilt into a NarrativeCard sub
-        component that renders either the new shape (hook → narrative →
-        why-it-matters → source pills) or the legacy shape (title →
-        headline → label). News bullets accept {text, source_urls} and
-        attach inline source link icons.
+      - 'lib/types.ts: SummaryCardLegacy + SummaryCardNarrative union, SummaryNewsBullet, isNarrativeCard() guard.'
+      - 'components/SummaryCards.tsx: rebuilt into a NarrativeCard sub component that renders either the new shape (hook → narrative → why-it-matters → source pills) or the legacy shape (title → headline → label). News bullets accept {text, source_urls} and attach inline source link icons.'
     validation: |
       Smoke 03_dashboard_primary.png shows NVIDIA cards with
       "Pricing power intensifying" / "Supply chain bottleneck looms"
@@ -622,21 +1163,19 @@ v03_shipped:
       in-memory 5-min cache. Sidebar shows current price + day change
       per company. Dashboard header shows the active company's price.
     backend_changes:
-      - pyproject.toml: yfinance>=0.2.66
+      - 'pyproject.toml: yfinance>=0.2.66'
       - new services/quotes.py — fetch_quotes(tickers) with batched
         yf.download + in-memory _CACHE (5min TTL per ticker). Day/week/
         month change pct + 30d OHLC.
       - new api/quotes.py — GET /api/quotes?tickers=NVDA,AMD,...
       - main.py mounts quotes_router.
     frontend_changes:
-      - lib/types.ts: Quote, OHLCBar, QuotesResponse.
-      - lib/api.ts: quotes(tickers[]).
+      - 'lib/types.ts: Quote, OHLCBar, QuotesResponse.'
+      - 'lib/api.ts: quotes(tickers[]).'
       - new components/PriceChip.tsx — sm/md sizes, day/week/month
         variants, colour-coded by sign.
-      - dashboard/page.tsx: batch-fetches quotes once per ecosystem,
-        passes map to Sidebar + renders PriceChip beside the active
-        company's h1.
-      - Sidebar.tsx: PriceChip beneath each company name.
+      - 'dashboard/page.tsx: batch-fetches quotes once per ecosystem, passes map to Sidebar + renders PriceChip beside the active company''s h1.'
+      - 'Sidebar.tsx: PriceChip beneath each company name.'
     validation: |
       Smoke 03_dashboard_primary.png shows NVDA $212.60 -1.05% beside
       the h1, with every sidebar entry showing live prices (AMD $495.54,
@@ -677,11 +1216,8 @@ v03_shipped:
       window-style subquery joining CompanyScan to a max(cached_at)
       group-by. 1+18 queries → ~6 queries total per ecosystem call.
     backend_changes:
-      - repositories.py: new get_latest_company_scans_batch(company_ids)
-        returns {company_id: CompanyScan} in one query.
-      - api/ecosystem.py: drops the async _with_data loop in favour of
-        synchronous _project that just looks up the batch map. Same
-        return shape.
+      - 'repositories.py: new get_latest_company_scans_batch(company_ids) returns {company_id: CompanyScan} in one query.'
+      - 'api/ecosystem.py: drops the async _with_data loop in favour of synchronous _project that just looks up the batch map. Same return shape.'
     validation: |
       Smoke passes unchanged. Endpoint still returns 18 peers with
       has_data + verdict + readacross_direction. Absolute latency is
@@ -702,30 +1238,23 @@ v03_shipped:
         conviction, time_horizon, target_price, stop_price, thesis,
         key_drivers jsonb, key_risks jsonb)
       - alembic migration 6e13b95c514a_add_recommendations.py
-      - agents/agent.py: new recommendation_agent with structured JSON
-        prompt enforcing verdict enum + concrete numbers in thesis + voice
+      - 'agents/agent.py: new recommendation_agent with structured JSON prompt enforcing verdict enum + concrete numbers in thesis + voice'
       - new backend/scripts/recommend.py — runs the agent over the
         primary + ecosystem and persists rows. Idempotent (clears existing
         rows for scan_id before insert).
       - new app/api/recommendation.py — GET /api/recommendation/{company}
         with optional ?primary= and ?scan_id=. Also exposes
         fetch_verdicts_for_scan helper.
-      - api/ecosystem.py: each peer (and primary) now carries
-        verdict + verdict_conviction.
-      - api/brief.py: primary's payload includes verdict + verdict_thesis
-        + verdict_drivers + verdict_risks + target/stop.
+      - 'api/ecosystem.py: each peer (and primary) now carries verdict + verdict_conviction.'
+      - 'api/brief.py: primary''s payload includes verdict + verdict_thesis + verdict_drivers + verdict_risks + target/stop.'
       - main.py mounts recommendation_router.
     frontend_changes:
-      - lib/types.ts: Verdict union, RecommendationResponse, BriefPrimary
-        extended, CompanyMeta.verdict + verdict_conviction.
-      - lib/api.ts: recommendation()
+      - 'lib/types.ts: Verdict union, RecommendationResponse, BriefPrimary extended, CompanyMeta.verdict + verdict_conviction.'
+      - 'lib/api.ts: recommendation()'
       - new components/VerdictBadge.tsx — coloured chip + conviction
         progress bar. sm/md/lg sizes; onDark variant for the brief band.
-      - components/MasterBrief.tsx: VerdictBadge in the header strip
-        (right of headline), plus a verdict-thesis row above the
-        4-column grid showing thesis + drivers/risks + target/stop.
-      - components/Sidebar.tsx: VerdictBadge replaces the dot for every
-        sidebar entry. Falls back to the read-across dot if no verdict.
+      - 'components/MasterBrief.tsx: VerdictBadge in the header strip (right of headline), plus a verdict-thesis row above the 4-column grid showing thesis + drivers/risks + target/stop.'
+      - 'components/Sidebar.tsx: VerdictBadge replaces the dot for every sidebar entry. Falls back to the read-across dot if no verdict.'
     initial_data: |
       Ran scripts.recommend on scan_id=1 (NVIDIA primary).
       19 recommendations persisted:
@@ -752,26 +1281,14 @@ v03_shipped:
       Summary cards now exclude lens_id=social from inputs — facts only.
       NewsTable rebuilt with tabs.
     backend_changes:
-      - services/news_ranker.py: _classify_source() deterministic domain map,
-        FACT_CLASSES/SOCIAL_CLASSES constants. rank_news takes class_filter +
-        suppress_low_value (drops subreddit landing pages whose title is
-        just "r/foo"). Class boost in score (filings 1.20, news 1.15,
-        analyst 1.10). Social items lose direction unless overlap >= 2.
-      - services/news_ranker.py: aggregate_sentiment() computes 30-day
-        volume buckets + tone counts + top-8 viral threads from social class.
-      - api/dashboard.py: /api/news adds ?classes= csv filter; defaults to
-        FACT_CLASSES. /api/summary now filters extracted_signals to exclude
-        lens_id=='social'. New /api/sentiment/{company} endpoint.
+      - 'services/news_ranker.py: _classify_source() deterministic domain map, FACT_CLASSES/SOCIAL_CLASSES constants. rank_news takes class_filter + suppress_low_value (drops subreddit landing pages whose title is just "r/foo"). Class boost in score (filings 1.20, news 1.15, analyst 1.10). Social items lose direction unless overlap >= 2.'
+      - 'services/news_ranker.py: aggregate_sentiment() computes 30-day volume buckets + tone counts + top-8 viral threads from social class.'
+      - 'api/dashboard.py: /api/news adds ?classes= csv filter; defaults to FACT_CLASSES. /api/summary now filters extracted_signals to exclude lens_id==''social''. New /api/sentiment/{company} endpoint.'
     frontend_changes:
-      - lib/types.ts: SourceClass union, NewsItem.source_class,
-        SentimentResponse + viral/tone/volume types.
-      - lib/api.ts: news() accepts opts.classes; new sentiment().
-      - components/NewsTable.tsx: rebuilt with 4 tabs — News & Analyst /
-        Sentiment / Filings / Workforce. Fetches per tab. Direction filter
-        hidden when on Sentiment tab.
-      - new components/SentimentPulse.tsx: 30-day volume sparkline
-        (1px-per-day bars), tone breakdown bar + 3 cards, viral threads
-        list with external-link icons.
+      - 'lib/types.ts: SourceClass union, NewsItem.source_class, SentimentResponse + viral/tone/volume types.'
+      - 'lib/api.ts: news() accepts opts.classes; new sentiment().'
+      - 'components/NewsTable.tsx: rebuilt with 4 tabs — News & Analyst / Sentiment / Filings / Workforce. Fetches per tab. Direction filter hidden when on Sentiment tab.'
+      - 'new components/SentimentPulse.tsx: 30-day volume sparkline (1px-per-day bars), tone breakdown bar + 3 cards, viral threads list with external-link icons.'
     validation: |
       03b_nvidia_news_tab.png shows the new tabbed header with News & Analyst
       tab active. 04b_amd_sentiment_tab.png on AMD shows the Sentiment Pulse:
@@ -789,9 +1306,8 @@ v03_shipped:
       - new file backend/app/api/brief.py with GET /api/brief/{primary}
       - main.py mounts brief_router
     frontend_changes:
-      - lib/types.ts: BriefBottleneck, BriefExposureItem, BriefContradiction,
-        BriefResponse
-      - lib/api.ts: brief()
+      - 'lib/types.ts: BriefBottleneck, BriefExposureItem, BriefContradiction, BriefResponse'
+      - 'lib/api.ts: brief()'
       - new components/MasterBrief.tsx — dark teal band with collapsible
         4-column layout (Bottlenecks, Beneficiaries, At-risk, Risks/Opps/
         Contradictions). Each beneficiary / at-risk chip is clickable to
@@ -821,13 +1337,12 @@ v03_shipped:
       - DB now contains scan_id=1 for NVIDIA primary with 2 bottlenecks
         and 18 company_exposures
     frontend_changes:
-      - lib/types.ts: ExposureType, ReadacrossSignal, ReadacrossResponse,
-        CompanyMeta.readacross_direction
-      - lib/api.ts: readacross()
+      - 'lib/types.ts: ExposureType, ReadacrossSignal, ReadacrossResponse, CompanyMeta.readacross_direction'
+      - 'lib/api.ts: readacross()'
       - new components/ReadacrossPanel.tsx (exposure chip, severity bar,
         reasoning, supporting signals)
-      - components/Sidebar.tsx: directional dot beside each peer
-      - app/dashboard/page.tsx: renders ReadacrossPanel when active != primary
+      - 'components/Sidebar.tsx: directional dot beside each peer'
+      - 'app/dashboard/page.tsx: renders ReadacrossPanel when active != primary'
     validation: |
       Playwright smoke captured frontend/scripts/_screenshots/
       04_dashboard_amd_readacross.png — visible Read-across band above the
