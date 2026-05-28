@@ -131,3 +131,10 @@ a {
   margin-top: 0.75rem;
   margin-bottom: 0.25rem;
 }
+
+/* G6: hide scrollbar chrome on the sidebar peer list while keeping scroll. */
+.sidebar-scroll {
+  scrollbar-width: none;          /* Firefox */
+  -ms-overflow-style: none;       /* legacy IE/Edge */
+}
+.sidebar-scroll::-webkit-scrollbar { display: none; }

@@ -170,6 +170,16 @@ export interface DiffResponse {
   reason?: string;
 }
 
+// G6: per-peer exposure surfaced on the PeerImpactMap card.
+export interface PeerExposure {
+  exposure_type: "beneficiary" | "at_risk" | "neutral";
+  hops: number;
+  severity: number | null;
+  confidence: number | null;
+  blurb: string;
+  supporting_signals: ResolvedSignal[];
+}
+
 export interface CompanyMeta {
   name: string;
   ticker: string | null;
@@ -181,6 +191,10 @@ export interface CompanyMeta {
   readacross_direction?: "positive" | "negative" | "neutral" | null;
   verdict?: Verdict | null;
   verdict_conviction?: number | null;
+  // G6: "why this peer is in this bucket" (max 15 words). NULL for legacy edges.
+  reason?: string | null;
+  // G6: per-peer propagation blurb keyed against the primary's signals.
+  exposure?: PeerExposure | null;
 }
 
 export interface CompanyListResponse {

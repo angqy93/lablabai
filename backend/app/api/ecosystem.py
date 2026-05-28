@@ -9,10 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.readacross import fetch_readacross_directions
 from app.api.recommendation import fetch_verdicts_for_scan
 from app.db.engine import get_session
-from app.db.models import Scan
+from app.db.models import CompanyScan, Scan
 from app.db.repositories import (
     find_company_by_name_or_alias,
-    get_ecosystem,
+    get_ecosystem_with_edges,
     get_latest_company_scans_summary,
 )
 from app.services.ecosystem_discovery import discover_and_persist
@@ -29,6 +29,40 @@ def _company_dict(c) -> dict:
     }
 
 
+async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str, dict]:
+    """G6: same shape as brief._build_signal_lookup so peer_exposures'
+    supporting_signals resolve to headline + lens chips on the frontend."""
+    stmt = select(CompanyScan).where(CompanyScan.scan_id == scan_id)
+    company_scans = list((await session.execute(stmt)).scalars().all())
+    lookup: dict[str, dict] = {}
+    for cs in company_scans:
+        es = cs.extracted_signals or []
+        if isinstance(es, dict):
+            lenses = es.get("lenses", [])
+        elif isinstance(es, list):
+            lenses = es
+        else:
+            lenses = []
+        for lens in lenses:
+            if not isinstance(lens, dict):
+                continue
+            lens_id = lens.get("lens_id", "")
+            for sig in lens.get("signals", []) or []:
+                if not isinstance(sig, dict):
+                    continue
+                sid = sig.get("signal_id") or sig.get("id")
+                if not sid:
+                    continue
+                lookup[sid] = {
+                    "signal_id": sid,
+                    "headline": sig.get("headline", ""),
+                    "lens_id": lens_id,
+                    "direction": sig.get("direction", "neutral"),
+                    "confidence": sig.get("confidence", 0),
+                }
+    return lookup
+
+
 @router.get("/ecosystem/{company}")
 async def get_ecosystem_for(
     company: str, session: AsyncSession = Depends(get_session)
@@ -37,7 +71,7 @@ async def get_ecosystem_for(
     if primary is None:
         raise HTTPException(status_code=404, detail=f"Company not found: {company}")
 
-    groups = await get_ecosystem(session, primary.id)
+    groups = await get_ecosystem_with_edges(session, primary.id)
 
     # F8: if no seeded edges and we haven't tried LLM discovery yet, run
     # ecosystem_agent synchronously, persist validated edges, then re-fetch.
@@ -48,12 +82,12 @@ async def get_ecosystem_for(
             result = await discover_and_persist(session, primary)
             if (result.get("edges_added") or 0) > 0:
                 discovered_now = True
-                groups = await get_ecosystem(session, primary.id)
+                groups = await get_ecosystem_with_edges(session, primary.id)
         except Exception:
             # Stamp anyway so we don't re-fire on every request.
             pass
 
-    all_peer_ids = [c.id for arr in groups.values() for c in arr]
+    all_peer_ids = [c.id for arr in groups.values() for (c, _e) in arr]
     all_ids = all_peer_ids + [primary.id]
 
     # F1: lean projection — selects only id/scan_id/cached_at/signal_count
@@ -72,10 +106,18 @@ async def get_ecosystem_for(
         )
     ).scalar_one_or_none()
     verdicts_by_id: dict[int, dict] = {}
+    peer_exposures: dict[str, dict] = {}
+    signal_lookup: dict[str, dict] = {}
     if latest_scan is not None:
         verdicts_by_id = await fetch_verdicts_for_scan(
             session, latest_scan.id, all_ids
         )
+        # G6: per-peer exposures keyed by ticker (uppercase).
+        peer_exposures = {
+            k.upper(): v for k, v in (latest_scan.peer_exposures or {}).items()
+        }
+        if peer_exposures:
+            signal_lookup = await _build_signal_lookup(session, latest_scan.id)
 
     primary_out = {
         **_company_dict(primary),
@@ -84,9 +126,37 @@ async def get_ecosystem_for(
         "verdict_conviction": verdicts_by_id.get(primary.id, {}).get("conviction"),
     }
 
+    def _exposure_for(ticker: str | None) -> dict | None:
+        """G6: resolve supporting_signals[] (sig_xxx) into ResolvedSignal[]."""
+        if not ticker:
+            return None
+        raw = peer_exposures.get(ticker.upper())
+        if not raw:
+            return None
+        resolved_signals = []
+        for sid in raw.get("supporting_signals") or []:
+            if not isinstance(sid, str):
+                continue
+            entry = signal_lookup.get(sid)
+            if entry:
+                resolved_signals.append(entry)
+            else:
+                resolved_signals.append({
+                    "signal_id": sid, "headline": sid, "lens_id": "",
+                    "direction": "neutral", "confidence": 0,
+                })
+        return {
+            "exposure_type": raw.get("exposure_type") or "neutral",
+            "hops": raw.get("hops", 1),
+            "severity": raw.get("severity"),
+            "confidence": raw.get("confidence"),
+            "blurb": raw.get("blurb") or "",
+            "supporting_signals": resolved_signals,
+        }
+
     def _project(items):
         out = []
-        for c in items:
+        for c, edge in items:
             v = verdicts_by_id.get(c.id, {})
             out.append({
                 **_company_dict(c),
@@ -94,6 +164,9 @@ async def get_ecosystem_for(
                 "readacross_direction": direction_by_id.get(c.id),
                 "verdict": v.get("verdict"),
                 "verdict_conviction": v.get("conviction"),
+                # G6: per-edge reason + per-peer exposure from latest scan.
+                "reason": edge.reason,
+                "exposure": _exposure_for(c.ticker),
             })
         return out
 

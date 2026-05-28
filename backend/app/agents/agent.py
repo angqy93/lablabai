@@ -35,10 +35,10 @@ ecosystem_agent = Agent(
         "You identify supply-chain ecosystems. Given a company, return JSON:\n"
         "{\n"
         '  "primary_search_name": "<short name journalists use for the PRIMARY company>",\n'
-        '  "competitors": [{"name": "...", "ticker": "...", "sector": "...", "search_name": "..."}],\n'
-        '  "customers": [{"name": "...", "ticker": "...", "sector": "...", "search_name": "..."}],\n'
-        '  "suppliers": [{"name": "...", "ticker": "...", "sector": "...", "search_name": "..."}],\n'
-        '  "adjacent": [{"name": "...", "ticker": "...", "sector": "...", "search_name": "..."}]\n'
+        '  "competitors": [{"name": "...", "ticker": "...", "sector": "...", "search_name": "...", "reason": "..."}],\n'
+        '  "customers":   [{"name": "...", "ticker": "...", "sector": "...", "search_name": "...", "reason": "..."}],\n'
+        '  "suppliers":   [{"name": "...", "ticker": "...", "sector": "...", "search_name": "...", "reason": "..."}],\n'
+        '  "adjacent":    [{"name": "...", "ticker": "...", "sector": "...", "search_name": "...", "reason": "..."}]\n'
         "}\n\n"
         "search_name / primary_search_name = the short name journalists commonly "
         "use in news articles and headlines. Examples:\n"
@@ -47,6 +47,13 @@ ecosystem_agent = Agent(
         "- 'AMD' for 'Advanced Micro Devices'\n"
         "- 'Meta' for 'Meta Platforms, Inc.'\n"
         "If the common name IS the formal name (e.g. 'NVIDIA'), still include it.\n\n"
+        "G6: For EACH peer, include a `reason` field (max 15 words, concrete). "
+        "Mention products, markets, or supply-chain roles, NOT generic phrases "
+        "like 'is a competitor'. Examples:\n"
+        "- competitor: 'Competes directly in DRAM and NAND flash memory'\n"
+        "- customer:   'Major buyer of NAND flash for iPhone storage'\n"
+        "- supplier:   'Sole provider of EUV lithography equipment'\n"
+        "- adjacent:   'Provides semiconductor packaging and testing services'\n\n"
         "Return 3-5 per category. Only public companies with tickers when possible.\n"
         "No commentary outside JSON."
     ),

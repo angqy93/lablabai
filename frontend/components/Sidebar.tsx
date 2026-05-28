@@ -35,7 +35,7 @@ export function Sidebar({ primary, groups, activeCompany, onSelect, quotes = {} 
         <Brand />
       </div>
 
-      <div className="flex-1 overflow-y-auto pr-1">
+      <div className="flex-1 overflow-y-auto pr-1 sidebar-scroll">
         <div className="sidebar-section-title">Primary</div>
         <button
           onClick={() => onSelect(primary.name)}

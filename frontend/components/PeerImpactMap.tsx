@@ -9,6 +9,7 @@ import type {
 } from "@/lib/types";
 import { VerdictBadge } from "./VerdictBadge";
 import { PriceChip } from "./PriceChip";
+import { PeerExposureBlurb } from "./PeerExposureBlurb";
 
 interface Props {
   ecosystem: EcosystemResponse;
@@ -29,10 +30,19 @@ const COLUMN_DEFS: Array<{
 ];
 
 function sortPeers(peers: CompanyMeta[]): CompanyMeta[] {
-  // Stable sort: positive-readacross first, then by conviction desc.
+  // G6: peers with exposure go first (by severity desc), then no-exposure
+  // peers (alphabetical by name). Within each tier, readacross direction
+  // and verdict conviction still influence order as a tie-breaker.
   const order = (d: string | null | undefined) =>
     d === "positive" ? 0 : d === "neutral" ? 1 : d === "negative" ? 2 : 3;
   return [...peers].sort((a, b) => {
+    const aHas = !!a.exposure;
+    const bHas = !!b.exposure;
+    if (aHas !== bHas) return aHas ? -1 : 1;
+    if (aHas && bHas) {
+      const sevDiff = (b.exposure!.severity ?? 0) - (a.exposure!.severity ?? 0);
+      if (sevDiff !== 0) return sevDiff;
+    }
     const da = order(a.readacross_direction);
     const db = order(b.readacross_direction);
     if (da !== db) return da - db;
@@ -40,7 +50,12 @@ function sortPeers(peers: CompanyMeta[]): CompanyMeta[] {
   });
 }
 
-export function EcosystemMap({ ecosystem, quotes, activeCompany, onSelect }: Props) {
+export function PeerImpactMap({
+  ecosystem,
+  quotes,
+  activeCompany,
+  onSelect,
+}: Props) {
   const columns: Record<RelationType, CompanyMeta[]> = {
     competitor: ecosystem.competitors,
     customer: ecosystem.customers,
@@ -57,11 +72,11 @@ export function EcosystemMap({ ecosystem, quotes, activeCompany, onSelect }: Pro
             className="text-[10px] uppercase tracking-widest font-semibold"
             style={{ color: "var(--color-primary)" }}
           >
-            Ecosystem map · {ecosystem.primary.name}
+            Peer impact map · {ecosystem.primary.name}
           </h2>
         </div>
         <span className="text-xs" style={{ color: "var(--color-ink-muted)" }}>
-          1-hop peers · click to focus
+          1-hop peers · how {ecosystem.primary.name}'s signals propagate
         </span>
       </div>
 
@@ -81,13 +96,16 @@ export function EcosystemMap({ ecosystem, quotes, activeCompany, onSelect }: Pro
                 </span>
               </div>
               {peers.length === 0 ? (
-                <div className="text-xs italic" style={{ color: "var(--color-ink-muted)" }}>
+                <div
+                  className="text-xs italic"
+                  style={{ color: "var(--color-ink-muted)" }}
+                >
                   None mapped.
                 </div>
               ) : (
                 <ul className="flex flex-col gap-2">
                   {peers.map((p) => (
-                    <PeerRow
+                    <PeerCard
                       key={p.name}
                       peer={p}
                       quote={p.ticker ? quotes[p.ticker] : undefined}
@@ -106,7 +124,7 @@ export function EcosystemMap({ ecosystem, quotes, activeCompany, onSelect }: Pro
   );
 }
 
-interface PeerRowProps {
+interface PeerCardProps {
   peer: CompanyMeta;
   quote: Quote | undefined;
   active: boolean;
@@ -114,7 +132,7 @@ interface PeerRowProps {
   primaryName: string;
 }
 
-function PeerRow({ peer, quote, active, onSelect, primaryName }: PeerRowProps) {
+function PeerCard({ peer, quote, active, onSelect, primaryName }: PeerCardProps) {
   const directionColor =
     peer.readacross_direction === "positive"
       ? "var(--color-bullish)"
@@ -170,6 +188,17 @@ function PeerRow({ peer, quote, active, onSelect, primaryName }: PeerRowProps) {
         >
           {peer.name}
         </span>
+        {/* G6: ecosystem reason — "why this peer is in this bucket". */}
+        {peer.reason && (
+          <p
+            className="text-[11px] leading-snug"
+            style={{ color: "var(--color-ink-muted)" }}
+          >
+            {peer.reason}
+          </p>
+        )}
+        {/* G6: per-peer propagation blurb — only when present. */}
+        {peer.exposure && <PeerExposureBlurb exposure={peer.exposure} />}
         {quote ? (
           <PriceChip quote={quote} size="sm" />
         ) : (
