@@ -45,6 +45,7 @@ from app.services.scan_persistence import (
     create_scan_row,
     finalize_scan_row,
     persist_narratives,
+    persist_picker_ecosystem,
     persist_propagation,
     persist_synthesis,
     upsert_company_scan,
@@ -101,6 +102,17 @@ async def trigger_scan(req: ScanRequest):
                 session, primary_id=primary_id, intensity=req.intensity
             )
             db_scan_id = scan_row.id
+            # H11/H6: when use_picker_only, persist the user's picks as
+            # EcosystemEdges so /api/ecosystem still has data to render.
+            if req.use_picker_only and req.additional_companies and primary_id:
+                try:
+                    await persist_picker_ecosystem(
+                        session,
+                        primary_id=primary_id,
+                        additional_companies=req.additional_companies,
+                    )
+                except Exception:
+                    logger.exception("Persist picker ecosystem failed")
             await session.commit()
 
             # G8: emit scan_started AFTER db row exists so dashboard can deep-link.
