@@ -255,6 +255,11 @@ async def trigger_scan(req: ScanRequest):
                     mentioned_companies=mentioned if round_num == 1 else None,
                     round_num=round_num,
                 )
+                # H8: cap deep_dives at 3 per round so the follow-up loop
+                # has a predictable upper bound. new_companies stays
+                # uncapped since user flagged it as the key highlight.
+                if isinstance(followup_plan.get("deep_dives"), list):
+                    followup_plan["deep_dives"] = followup_plan["deep_dives"][:3]
                 n_dives = len(followup_plan.get("deep_dives", []))
                 n_searches = len(followup_plan.get("new_searches", []))
                 n_new = len(followup_plan.get("new_companies", []))
