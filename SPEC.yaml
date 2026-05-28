@@ -22,12 +22,11 @@ meta:
     `v03_plan:` is the original v0.3 brief (kept for reference).
     `v04_plan:` is the demo-feedback bug-fix iteration. All 13 items
     (F1-F14, minus F_pending_more_analysis blocked on clarification)
-    were shipped on 2026-05-28; see `v04_shipped:` for the per-item
-    summary of what landed and what requires the next /api/scan to
-    fully manifest.
-    `v05_plan:` is the Agent & Scraping Improvement Plan (G1-G8).
-    NOT yet implemented; execute in priority order. G2 supersedes
-    v0.4 F10 (deep-fetch) and removes it.
+    were shipped on 2026-05-28.
+    `v05_plan:` is the Agent & Scraping Improvement Plan (G1-G8) —
+    SHIPPED 2026-05-28; G2 superseded v0.4 F10 (deep-fetch).
+    `v06_plan:` is the fast-persistent-demo iteration (H1-H5). H1+H5
+    landed during diagnosis; H2-H4 are pending user sign-off.
 
 # ---------------------------------------------------------------------------
 # Stack
@@ -2225,8 +2224,300 @@ v05_shipped:
       deploy.
 
 # ===========================================================================
-# v0.3 SHIPPED — items completed during the current v0.3 execution
+# v0.6 PLAN — fast, persistent, demo-ready scans
+# Implementation has NOT started for H2-H4. Read GUARDRAIL.md first.
+# H1 + H5 already landed during diagnosis on 2026-05-28 (see git log).
+# Execute H2 → H3 → H4 in order. Each item's `spec:` is a full design note —
+# read it before you touch any code for that fix.
 # ===========================================================================
+v06_plan:
+
+  H1_news_template_coverage:
+    priority: P0
+    status: shipped
+    commit: 96eb616
+    estimated_hours: 0.25
+    title: bump low-intensity coverage so news/analyst tabs aren't empty
+    spec: |
+      # PROBLEM (measured)
+      After the v0.5 scan flow, GET /api/news/NVIDIA?limit=50 returned
+      18 items with this source_class distribution:
+        news: 1, analyst: 0, filing: 0, social: 17, jobs: 0, other: 0
+      The dashboard NewsTable defaults to FACT_CLASSES (news/analyst/
+      filing) so the user only saw 1 article on the primary tab.
+
+      # ROOT CAUSE
+      INTENSITY_LIMITS["low"] = 3, so each lens runs only its first 3
+      templates. For the SOCIAL lens those are reddit / x / "trending
+      viral" — all social. For other lenses, 3 templates is too thin to
+      reliably surface news-class hosts. Combined with G1's depth=1 at
+      low intensity (1 article per SERP), we ingest ~18 rows total per
+      company and they cluster on social.
+
+      # DECISION (shipped)
+      Two-line knob change in backend/app/services/query_gen.py:
+      - INTENSITY_LIMITS["low"]: 3 -> 5 (45 SERP queries per company)
+      - serp_depth at low: 1 -> 3 articles per SERP
+      Net: ~135 articles ingested per company (pre-dedupe), ~60-90
+      unique after dedup. Distribution shifts toward news-class because
+      the additional templates target Reuters/Bloomberg/Yahoo/Benzinga.
+
+      # ACCEPTANCE
+      - After a fresh scan at intensity=low, GET /api/news/{primary}/
+        counts returns news >= 15 (was 1).
+      - Dashboard NewsTable "News & Analyst" tab shows 15+ items
+        without switching to Sentiment.
+
+  H2_persistence_wiring:
+    priority: P0
+    status: planned
+    estimated_hours: 1.0
+    title: scan SSE actually writes to the DB so the dashboard sees results
+    spec: |
+      # PROBLEM
+      backend/app/api/scan.py runs the whole pipeline in memory, emits
+      SSE events, then exits. Nothing is committed to Postgres beyond
+      the partial save_cached writes inside scrape_company. So:
+        - No `Scan` row -> no /api/brief data.
+        - No `Bottleneck` rows -> empty MasterBrief bottlenecks.
+        - No `CompanyExposure` rows -> empty beneficiaries / at-risk.
+        - No `NewsItem` rows -> NewsTable shows nothing fresh.
+        - Scan.narratives / derived_plays / peer_exposures stay NULL.
+        - DerivedExposure rows never created.
+      Every "fresh scan" demo shows v0.4 cached data because that's all
+      that's in the DB.
+
+      # DECISION
+      Lift the persistence logic out of scripts/synthesize_scan.py +
+      scripts/materialize_views.py into a new service module:
+        backend/app/services/scan_persistence.py
+      Helpers exposed:
+        - create_scan_row(session, primary_id, intensity) -> Scan
+        - upsert_company_scan(session, scan_id, ...) — also materializes
+          news_items rows + summary_cards via rank_news() + build_summary()
+        - persist_synthesis(session, scan_id, summary, contradictions,
+          corroborations, company_name_to_id)
+        - persist_narratives(session, scan_id, narratives)
+        - persist_propagation(session, scan_id, derived_plays,
+          peer_exposures, company_name_to_id) — also inserts
+          DerivedExposure rows
+        - finalize_scan_row(session, scan_id, status="completed")
+
+      Hook into backend/app/api/scan.py:
+        - At scan_started: open a SessionLocal(), call create_scan_row.
+          Emit scan_id in the SSE event.
+        - After each company_result event: call upsert_company_scan to
+          insert CompanyScan + materialize NewsItem rows for that
+          company.
+        - After the verification phase resolves the final `summary`:
+          call persist_synthesis.
+        - After the narrative phase: call persist_narratives.
+        - After the propagation phase: call persist_propagation.
+        - Before yielding `complete`: call finalize_scan_row with
+          status="completed". On any caught exception in the outer
+          try/except: status="failed".
+
+      Session strategy: one long-lived SessionLocal() for the whole
+      scan stream. Commit after each phase boundary (NOT per-row) so
+      partial progress survives if the stream is cancelled. This avoids
+      both the per-company session burst AND the "everything dies in
+      one transaction" failure mode.
+
+      # FILES AFFECTED
+      - NEW: backend/app/services/scan_persistence.py
+      - backend/app/api/scan.py: import the helpers, refactor stream()
+        to call them at phase boundaries
+      - No alembic migration. All target tables/columns already exist
+        from v0.5 (G4 added the JSONB columns; v0.4 had everything else).
+
+      # ACCEPTANCE
+      - After a fresh scan via /api/scan completes, querying the DB
+        shows:
+          - 1 new Scan row with status=completed, narratives/
+            derived_plays/peer_exposures populated.
+          - N CompanyScan rows (one per company) with raw_results +
+            extracted_signals + summary_cards.
+          - N*~20 NewsItem rows.
+          - K Bottleneck rows matching summary.bottlenecks.
+          - M CompanyExposure rows matching summary.exposures.
+          - L DerivedExposure rows matching derived_plays.derived.
+      - GET /api/brief/{primary} returns has_brief=true with non-empty
+        bottlenecks list referencing the new scan_id.
+      - GET /api/ecosystem/{primary} returns peer.exposure for at
+        least one peer (from the new Scan.peer_exposures).
+      - Dashboard /dashboard?company={primary} renders fresh
+        PeerImpactMap exposure blurbs and MasterBrief chips.
+
+  H3_parallel_analyst_calls:
+    priority: P0
+    status: planned
+    estimated_hours: 0.5
+    title: analyze N companies in parallel instead of serially
+    spec: |
+      # PROBLEM (measured)
+      In the 43-min validation scan, the analysis phase took 1088s
+      (~18 min) of the 1541s pre-followup elapsed. backend/app/api/
+      scan.py:115-149 is a serial `for scrape_data in scraped:` loop
+      that awaits one analyst LLM call at a time. 18 companies × ~60s/
+      call = ~18 min minimum.
+
+      # DECISION
+      Replace the serial loop with bounded asyncio.gather. Concurrency
+      cap of 6 to stay under Azure DeepSeek-V4-Pro per-minute token
+      limits (each analyst call is ~3-5K tokens, so 6 parallel ~= 30K
+      tokens/wave, well under typical Azure deployment quotas).
+
+      Pseudo-code in scan.py:
+        sem = asyncio.Semaphore(6)
+        async def _one(scrape_data):
+            async with sem:
+                try:
+                    signals = await extract_signals_for_company(scrape_data)
+                    await save_extracted_signals(name, signals)
+                    return signals, None
+                except Exception as exc:
+                    return None, exc
+        tasks = [asyncio.create_task(_one(sd)) for sd in scraped]
+        for t in asyncio.as_completed(tasks):
+            signals, exc = await t
+            if exc:
+                yield _sse("error", ...)
+            else:
+                yield _sse("company_result", ...)
+                # H2: persist_company_scan inline here
+
+      Event ordering: company_result events arrive out of order
+      (slowest-first). Frontend ScanTrigger / Dashboard already tolerate
+      this — no UI change.
+
+      # FILES AFFECTED
+      - backend/app/api/scan.py: rewrite the analysis-phase block
+
+      # ACCEPTANCE
+      - For an 18-company scan at intensity=low, the analysis phase
+        completes in <= 4 minutes (was ~18 min serial).
+      - 18 `company_result` SSE events all arrive, none drop.
+      - LLM call count is the same as before (~18 calls).
+      - If one company's call fails, the others still complete and
+        emit results.
+
+  H4_batch_db_io_in_scrape:
+    priority: P1
+    status: planned
+    estimated_hours: 0.5
+    title: stop 18-session DB burst at scrape start
+    spec: |
+      # PROBLEM
+      Each scrape_company() opens 1-2 short Neon sessions:
+        - get_cached(name) at the start (1 session)
+        - save_cached(name, data) at the end (1 session)
+      For 18 companies firing in the same wave, that's 18-36 fresh
+      connection attempts at scan start. Neon free tier throttles
+      concurrent TLS handshakes -> ConnectionResetError -> scan dies.
+      v0.5's mitigation was Semaphore(4) in scrape_all_companies, which
+      caps DB burst but also caps scrape parallelism.
+
+      # DECISION
+      Batch the cache I/O at the phase boundaries:
+        - Before scrape phase: ONE query loads cache state for ALL
+          companies in one transaction.
+            cache_by_name = await batch_get_cached(session, names)
+          Pass cache_by_name into scrape_all_companies; each
+          scrape_company reads from the dict instead of opening a
+          session.
+        - After scrape phase: ONE batched INSERT/UPDATE writes all
+          scrape results in one transaction.
+            await batch_save_cached(session, scrape_results)
+      Net: 2 Neon sessions for cache I/O across the whole scan,
+      instead of 36+. Neon TLS pressure is gone, so the
+      scrape_all_companies semaphore can safely raise from 4 to 8.
+
+      # FILES AFFECTED
+      - backend/app/services/cache.py: new batch_get_cached() +
+        batch_save_cached() helpers.
+      - backend/app/services/pipeline.py: scrape_company accepts an
+        optional `precomputed_cache` dict; scrape_all_companies
+        threads it through. Semaphore raised 4 -> 8.
+      - backend/app/api/scan.py: call batch_get_cached before the
+        scrape phase; call batch_save_cached after.
+
+      # ACCEPTANCE
+      - 18-company scrape phase completes in <= 5 minutes (was ~8
+        with semaphore=4).
+      - No ConnectionResetError in backend log during scan.
+      - DB session count stays <= 3 during scrape phase (verified via
+        pg_stat_activity sample).
+
+  H5_find_company_ticker_kwarg_fix:
+    priority: P0
+    status: shipped
+    commit: fd2daa6
+    estimated_hours: 0.1
+    title: find_company_by_name_or_alias accepts ticker kwarg
+    spec: |
+      # PROBLEM (measured)
+      Every fresh scan crashed in scrape_company at save_cached ->
+      upsert_company -> find_company_by_name_or_alias(..., ticker=t)
+      with TypeError: unexpected keyword argument 'ticker'. The
+      function signature was (session, name) only; callers were
+      passing ticker as a disambiguation hint.
+
+      # DECISION (shipped)
+      Add optional `ticker: str | None = None` kwarg. When provided,
+      add a `func.lower(Company.ticker) == ticker.lower()` clause to
+      the existing OR-match so ticker becomes an additional match path
+      alongside name/search_name/aliases.
+
+      # ACCEPTANCE
+      - SSE validation script (scripts/test_scan_sse.py) runs past
+        scrape phase without TypeError. Validated 2026-05-28.
+
+# Priority order for v0.6 execution.
+v06_priority_order:
+  P0_unblock_demo:
+    - H1 news template coverage (0.25h) — shipped
+    - H5 find_company ticker kwarg (0.1h) — shipped
+    - H2 persistence wiring (1.0h) — NEXT
+    - H3 parallel analyst calls (0.5h)
+  P1_speedup:
+    - H4 batch DB I/O in scrape (0.5h)
+  total_estimated: 2.35h (1.65h remaining)
+
+# Notes that apply to v0.6 overall — read before executing.
+v06_global_notes:
+  scope_decision: |
+    User explicitly asked to KEEP the follow-up research loop on (it's
+    a key product highlight that LLM-discovers new ecosystem members
+    mid-scan, like ByteDance/Samsung/Huawei in the 2026-05-28 validation
+    run). So the earlier "skip-followup-at-intensity=low" optimization
+    is OUT of scope. Trade-off: scans at low intensity remain longer
+    than they could be (~10-12 min instead of ~7-8 min) but produce
+    richer ecosystems.
+  expected_scan_time_after_h2_h4: |
+    With H2+H3+H4 shipped, a 18-company scan at intensity=low:
+      Ecosystem discovery: ~30s
+      Scraping (semaphore=8): ~5 min
+      Analysis (gather=6): ~3 min
+      Reinforcement: instant
+      Followup (kept on, 1-2 rounds): ~3-6 min  <-- variable
+      Synthesis + Verification: ~1 min
+      Narrative (parallel): ~1 min
+      Propagation (parallel): ~30s
+      Persistence flush at end: ~2s
+      TOTAL: ~14-17 min (was ~25-43 min)
+    For 5-company scans (1 per category limit): ~7-10 min.
+  out_of_scope_for_v06:
+    - Bucket storage migration (raw_results -> R2/S3). Deferred until
+      Neon free tier becomes a real cost issue.
+    - Background-task scan model (POST returns scan_id, separate
+      stream endpoint). Current SSE-coupled scan is fine for single
+      user.
+    - Redis cache for /api/companies + /api/ecosystem. Reads are
+      fast enough already after v0.4 F1 perf fixes.
+    - Picker UI limit-to-1-per-category. Pending user clarification
+      on hard vs soft cap.
+    - Sentiment scraping improvements. Pending user clarification on
+      what specifically feels weak today.
 v03_shipped:
   P2_5_second_order:
     shipped_on: 2026-05-28
