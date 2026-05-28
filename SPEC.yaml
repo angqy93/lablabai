@@ -12,8 +12,8 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.7.0
-  last_updated: 2026-05-28
+  version: 0.8.0-plan
+  last_updated: 2026-05-29
   shipped_version: 0.7.0
   note: |
     Sections through `testing:` describe the v0.2.0 baseline.
@@ -27,6 +27,13 @@ meta:
     SHIPPED 2026-05-28; G2 superseded v0.4 F10 (deep-fetch).
     `v06_plan:` is the fast-persistent-demo iteration (H1-H16). The
     bulk landed on 2026-05-28; see v06_priority_order for status.
+    `v07_plan:` ships the pre-materialised dashboard snapshot path
+    (J1-J7) — SHIPPED 2026-05-28. J8 (CancelledError catch) shipped
+    out-of-band 2026-05-28.
+    `v08_plan:` adds the demo-time watchlist + real in-process cron
+    worker (K1-K5). Implementation has NOT started — execute K1 → K5
+    in order. There is NO authentication in this iteration; the
+    watchlist is the global cron_enabled set treated as "Peter's view".
     `v07_plan:` is pre-materialized dashboard snapshots + multi-day
     history navigation (J1-J7). SHIPPED 2026-05-28; see `v07_shipped:`
     for the per-feature summary and what got tested via Playwright.
@@ -3387,6 +3394,258 @@ v07_shipped:
     - Retention policy when ~50MB / primary / year becomes a Neon cost.
     - Promote the in-process TTLCache (J4) to a per-worker LRU if we ever
       run uvicorn with --workers > 1; today's dict-per-process is fine.
+
+# ===========================================================================
+# v0.8 PLAN — demo-time watchlist + real daily cron
+# Demo context: there is NO authentication. The single global view is
+# treated as "Peter's view" — every company Peter scans joins Peter's
+# watchlist. Implementation has NOT started. Execute K1 → K5 in order.
+# ===========================================================================
+v08_plan:
+
+  K1_auto_watchlist_on_scan:
+    priority: P0
+    estimated_hours: 0.25
+    title: scan launch auto-flips cron_enabled + upserts ScheduleConfig
+    spec: |
+      # PROBLEM (verified)
+      `companies.cron_enabled` (J6 column) is the natural "in Peter's
+      watchlist" flag, but nothing flips it today. Peter scans NVIDIA via
+      POST /api/scan, the Scan row is created, but NVIDIA's
+      cron_enabled stays false. No ScheduleConfig row is upserted either,
+      so the daily cron (K3) would never pick it up.
+
+      # DECISION
+      In backend/app/api/scan.py, right after `create_scan_row` succeeds
+      and before the SSE `scan_started` event, do two writes:
+
+        1. primary_co.cron_enabled = True
+        2. Upsert ScheduleConfig(primary_id=primary_co.id,
+                                  frequency_hours=24, enabled=True,
+                                  last_run_at=now,
+                                  next_run_at=now + 24h)
+
+      Idempotent: ON CONFLICT (primary_id) updates last_run_at +
+      next_run_at + enabled, leaves frequency_hours untouched so the
+      operator can change cadence without it being clobbered.
+
+      # ACCEPTANCE
+      - First scan of a new primary: companies row flips cron_enabled=true
+        AND a schedule_configs row appears with next_run_at ~ now + 24h.
+      - Re-scan of an existing watchlist member: schedule_configs.last_run_at
+        + next_run_at advance; frequency_hours preserved.
+      - GET /api/watchlist (K2) immediately surfaces the company after the
+        scan kicks off (no wait for completion).
+
+      # FILES AFFECTED
+      - backend/app/api/scan.py (post-create_scan_row block)
+      - backend/app/db/repositories.py (new upsert_schedule_config helper)
+
+  K2_watchlist_api:
+    priority: P0
+    estimated_hours: 0.5
+    title: GET /api/watchlist + POST /api/watchlist/{company}/remove
+    spec: |
+      # NEW ENDPOINTS
+      GET /api/watchlist
+        Returns one entry per company WHERE cron_enabled=true.
+        Joined with the company's latest Scan row + ScheduleConfig +
+        per-day "scanned today" check.
+
+        Shape:
+          [{
+            "name": str, "ticker": str|null, "sector": str|null,
+            "last_scan_at": iso|null,
+            "last_scan_status": "completed"|"running"|"failed"|null,
+            "scanned_today_utc": bool,        # true iff latest scan
+                                              # started >= today 00:00 UTC
+            "scan_count": int,
+            "next_run_at_utc": iso|null,
+            "frequency_hours": int,
+            "schedule_enabled": bool
+          }, ...]
+
+        Sort: scanned_today desc, last_scan_at desc.
+
+      POST /api/watchlist/{company}/remove
+        Sets companies.cron_enabled=false AND
+        schedule_configs.enabled=false. Idempotent — returns 204 even if
+        already off. Does NOT delete scan history.
+
+      # FILES AFFECTED
+      - backend/app/api/watchlist.py (new)
+      - backend/main.py (mount watchlist_router)
+
+      # ACCEPTANCE
+      - Fresh DB: GET /api/watchlist returns [].
+      - After a scan kicks off for NVIDIA: NVIDIA appears with
+        last_scan_status="running" and scanned_today_utc=true.
+      - After scan completes: last_scan_status flips to "completed";
+        sort order unchanged.
+      - POST .../NVIDIA/remove: subsequent GET excludes NVIDIA.
+
+  K3_cron_worker:
+    priority: P1
+    estimated_hours: 1.0
+    title: in-process asyncio cron worker fires daily scans
+    spec: |
+      # DECISION
+      The user picked "real cron via in-process background loop" over
+      display-only / force-fire-now. Implement as an asyncio task started
+      from main.py's `lifespan` and torn down on shutdown.
+
+      # WORKER LOGIC
+      Loop forever:
+        - sleep 60s
+        - SELECT sc.primary_id, c.name, c.ticker
+          FROM schedule_configs sc JOIN companies c ON c.id = sc.primary_id
+          WHERE sc.enabled=true AND c.cron_enabled=true
+            AND (sc.next_run_at IS NULL OR sc.next_run_at <= now())
+        - For each due row:
+            - Atomically advance next_run_at = now + frequency_hours
+              BEFORE firing the scan, so a crash mid-scan doesn't loop.
+            - asyncio.create_task(run_pipeline_for_primary(name, ticker))
+            - logger.info("cron fired for primary=%s next=%s", name, new_next)
+
+      # PIPELINE INVOCATION
+      Reuse the existing pipeline functions directly (don't go through
+      HTTP). Sequence: discover_ecosystem (use_picker_only=False since
+      this is autopilot) → scrape_all_companies → analyst → synthesize →
+      narrate → propagate → recommend. Wrap in try/except + log; failures
+      do NOT prevent the next day's run because next_run_at was already
+      advanced.
+
+      # CONFIG
+      CRON_TICK_SECONDS = 60 (env-override-able to 5 for demo speed).
+      CRON_ENABLED env flag (default True) so devs can disable locally.
+
+      # ACCEPTANCE
+      - Backend startup log contains "cron worker started".
+      - Setting a row's next_run_at to NOW manually + waiting <90s shows
+        a Scan row appear and the watchlist tile flip to "running".
+      - Backend shutdown logs "cron worker stopped" cleanly.
+
+      # FILES AFFECTED
+      - backend/app/services/cron_worker.py (new)
+      - backend/main.py (lifespan wires worker start/stop)
+      - backend/app/core/config.py (CRON_TICK_SECONDS, CRON_ENABLED)
+
+  K4_watchlist_page:
+    priority: P0
+    estimated_hours: 1.5
+    title: /watchlist frontend page with status pills + dual-tz cron times
+    spec: |
+      # NEW PAGE
+      frontend/app/watchlist/page.tsx
+      Renders one card per watchlist entry. Layout per card:
+        ┌─────────────────────────────────────────────────────────┐
+        │ NVIDIA  NVDA  • semiconductors            ✓ scanned today│
+        │                                                          │
+        │ Last scan:   2026-05-28 16:23 UTC · 5 min ago            │
+        │ Total scans: 3                                            │
+        │ Next cron:   2026-05-29 22:00 UTC                        │
+        │              06:00 Asia/Kuala_Lumpur                     │
+        │                                                          │
+        │ [ Open dashboard → ]              [ Remove from list ]   │
+        └─────────────────────────────────────────────────────────┘
+
+      Status pill colors:
+        scanned_today=true + status=completed → green ✓ scanned today
+        scanned_today=true + status=running   → spinner ⟳ running
+        scanned_today=true + status=failed    → red    ✗ failed today
+        scanned_today=false                    → muted  ⏳ awaiting next run
+
+      # POLLING
+      Refetch GET /api/watchlist every 15s while the tab is visible
+      (document.visibilitychange listener). When the in-flight scan flips
+      to completed the tick updates without a manual refresh.
+
+      # TZ DISPLAY
+      Always show next_run_at_utc as the primary line (tabular-nums).
+      Underneath it, show the user's local time computed via
+      `new Date(iso).toLocaleString("en-MY", { timeZone: "Asia/Kuala_Lumpur" })`.
+      Both lines are visible together — judges can see the cron is real
+      AND that it's set to a sensible business hour.
+
+      # CLICK BEHAVIOR
+      Card body / "Open dashboard" → router.push(`/dashboard?company=X`).
+      "Remove from list" → POST /api/watchlist/{name}/remove + optimistic
+      removal from the local state.
+
+      # EMPTY STATE
+      If list is empty: "No companies in your watchlist yet. Run a scan
+      from the picker to add one." with a CTA link to "/".
+
+      # FILES AFFECTED
+      - frontend/app/watchlist/page.tsx (new)
+      - frontend/lib/types.ts (WatchlistItem)
+      - frontend/lib/api.ts (watchlist(), removeFromWatchlist())
+
+      # ACCEPTANCE
+      - With NVIDIA scan in-flight: tile shows ⟳ running spinner.
+      - After scan completes (within 15s of the polling tick): tile
+        flips to ✓ scanned today, NO manual refresh required.
+      - Next cron shows tomorrow's date + matching Asia/Kuala_Lumpur
+        time.
+
+  K5_nav_watchlist_link:
+    priority: P1
+    estimated_hours: 0.25
+    title: top-nav "Watchlist" link on picker / dashboard / scans
+    spec: |
+      # DECISION
+      Add a consistent "Watchlist" link next to "Scan history" on every
+      top-level header (picker, dashboard, scans, news). When the user
+      is ON /watchlist the link gets an active style.
+
+      # FILES AFFECTED
+      - frontend/app/page.tsx (picker header)
+      - frontend/app/dashboard/page.tsx (dashboard header)
+      - frontend/app/scans/page.tsx (scans header)
+      - frontend/app/news/page.tsx (news header)
+      OR a shared HeaderNav component if it'd cut duplication.
+
+      # ACCEPTANCE
+      - Every primary page shows "Watchlist" in the header.
+      - Click navigates to /watchlist.
+      - On /watchlist the active state matches the rest of the design
+        system.
+
+# v0.8 execution order — read this section before starting work.
+v08_priority_order:
+  P0_core_loop:
+    - K1 auto-watchlist on scan launch (0.25h)
+    - K2 watchlist API endpoints (0.5h)
+    - K4 watchlist frontend page (1.5h)
+  P1_polish:
+    - K3 in-process cron worker (1.0h)
+    - K5 top-nav watchlist link (0.25h)
+
+v08_global_notes:
+  no_authentication: |
+    Demo runs without auth. The "watchlist" is the global cron_enabled
+    set across all companies. Treat it as Peter's view. Multi-tenant
+    isolation is out of scope for v0.8.
+  no_breaking_api_changes: |
+    K1 reuses existing columns (Company.cron_enabled, ScheduleConfig).
+    No alembic migration needed.
+    K2 adds two endpoints under /api/watchlist/* — additive.
+    K3 lives in-process; no separate cron service to operate.
+  cron_demo_strategy: |
+    For the live demo, override CRON_TICK_SECONDS=5 via env so the
+    worker fires every 5 seconds instead of every minute. Manually set
+    a ScheduleConfig.next_run_at to a moment 30s in the future and let
+    the judges watch the watchlist tile flip from "awaiting" → "running"
+    → "scanned today" without intervention.
+  rescan_required_to_fully_manifest: |
+    None of K1-K5 require an /api/scan re-run to take effect — they're
+    all wired into the existing scan path or read existing tables.
+  out_of_scope_for_v08:
+    - Per-user watchlists (no auth in demo)
+    - Email/Slack notifications on scan completion
+    - Watchlist re-ordering / drag-and-drop
+    - Bulk "Run all watchlist now" button (K3's manual override
+      already covers this for demo theatrics)
 
 v03_shipped:
   P2_5_second_order:
