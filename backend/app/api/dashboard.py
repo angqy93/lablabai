@@ -88,7 +88,7 @@ async def get_summary(
 @router.get("/news/{company}")
 async def get_news(
     company: str,
-    limit: int = Query(default=10, ge=1, le=50),
+    limit: int = Query(default=10, ge=1, le=500),
     direction: str | None = Query(default=None, pattern="^(positive|negative|neutral)$"),
     lens: str | None = None,
     classes: str | None = Query(
