@@ -35,6 +35,7 @@ async function main() {
   await warmRoute(ctx, "/");
   await warmRoute(ctx, "/ecosystem?company=NVIDIA");
   await warmRoute(ctx, "/dashboard?company=NVIDIA");
+  await warmRoute(ctx, "/news?company=NVIDIA");
 
   const page = await ctx.newPage();
   const errors = [];
@@ -172,6 +173,38 @@ async function main() {
       .catch(() => console.log("  WARN: News tab content didn't load"));
     await page.waitForTimeout(800);
     await shot(page, "03b_nvidia_news_tab");
+
+    console.log("→ /news page (F5)");
+    // Use a fresh page so any HMR / RSC state from prior navigation doesn't
+    // mask the /news mount lifecycle.
+    const newsPage = await ctx.newPage();
+    newsPage.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+    newsPage.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+    });
+    await newsPage.goto(`${BASE}/news?company=NVIDIA`, {
+      waitUntil: "networkidle",
+      timeout: 60000,
+    });
+    await newsPage
+      .waitForFunction(
+        () => {
+          const txt = document.body.innerText || "";
+          const loading = /Loading[…\.]+/.test(txt);
+          if (loading) return false;
+          if (/No items match/i.test(txt)) return true;
+          return document.querySelectorAll('a[target="_blank"]').length > 3;
+        },
+        { timeout: 30000 }
+      )
+      .catch(() => console.log("  WARN: /news items never settled"));
+    await newsPage.waitForTimeout(500);
+    await newsPage.screenshot({
+      path: path.join(SHOTS, "07_news_page.png"),
+      fullPage: true,
+    });
+    console.log("  📸 07_news_page");
+    await newsPage.close();
 
     console.log("→ Scans history page");
     await page.goto(`${BASE}/scans?company=NVIDIA`, {
