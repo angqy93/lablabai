@@ -211,12 +211,8 @@ class NewsItem(SQLModel, table=True):
     lens_id: str | None = None
     importance_score: float | None = None
     dedupe_key: str
-    # F10: deep-fetched article text via Bright Data Browser.
-    full_text: str | None = None
-    full_text_fetched_at: datetime | None = Field(
-        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
-    )
-    full_text_source: str | None = None  # 'browser' | 'snippet_only'
+    # G2: F10's full_text* columns removed — G1 now writes real article body
+    # into raw_content uniformly, deep_fetch is no longer needed.
     created_at: datetime = Field(
         default_factory=_utcnow,
         sa_column=Column(DateTime(timezone=True), nullable=False, default=_utcnow),
