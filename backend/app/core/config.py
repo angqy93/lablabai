@@ -1,3 +1,4 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -19,6 +20,23 @@ class Settings(BaseSettings):
     cron_tick_seconds: int = 60
 
     model_config = {"env_file": ".env", "extra": "ignore"}
+
+    # L6: required env vars fail at startup with a clear message instead
+    # of producing a confusing httpx / asyncpg error on the first request.
+    # admin_token keeps its dev default on purpose — demo runs without auth.
+    @field_validator(
+        "bright_data_api_key",
+        "azure_api_key",
+        "database_url",
+        mode="before",
+    )
+    @classmethod
+    def _require_non_empty(cls, v, info):
+        if v is None or (isinstance(v, str) and not v.strip()):
+            raise ValueError(
+                f"{info.field_name.upper()} env var is required — set it in backend/.env"
+            )
+        return v
 
     @property
     def database_url_async(self) -> str:

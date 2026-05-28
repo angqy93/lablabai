@@ -128,12 +128,20 @@ export function NewsTable({ companyName, ticker }: Props) {
           ) : null}
         </h2>
         <div className="flex items-center gap-2">
+          {/* L4d: PDF export is not built yet. Badge it "Soon" rather than
+              dangling a disabled button without explanation. */}
           <button
-            className="btn-ghost flex items-center gap-2"
+            className="btn-ghost flex items-center gap-2 opacity-60 cursor-not-allowed"
             disabled
-            title="PDF export is decorative in v0"
+            title="PDF export coming soon"
           >
             <FileDown size={14} /> Export PDF
+            <span
+              className="text-[9px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded"
+              style={{ background: "var(--color-bg-card-alt)", color: "var(--color-ink-muted)" }}
+            >
+              Soon
+            </span>
           </button>
           {tab !== "sentiment" && (
             <div className="relative">

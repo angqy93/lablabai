@@ -109,9 +109,9 @@ export function MasterBrief({ data, onSelectCompany, initiallyExpanded = true }:
           {data.primary.verdict_thesis ? (
             <BriefVerdictRow primary={data.primary} />
           ) : null}
+          {/* L4e: responsive — stack on mobile, 2-col on md, weighted 4-col on lg+. */}
           <div
-            className="px-6 pb-6 pt-2 grid gap-6"
-            style={{ gridTemplateColumns: "1.4fr 1fr 1fr 1.2fr" }}
+            className="px-6 pb-6 pt-2 grid gap-6 grid-cols-1 md:grid-cols-2 lg:[grid-template-columns:1.4fr_1fr_1fr_1.2fr]"
           >
             <BriefBottlenecksColumn bottlenecks={data.bottlenecks} />
             <BriefExposureColumn

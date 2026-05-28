@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   OHLCBar,
   Quote,
@@ -13,12 +13,15 @@ interface Props {
   markers: SignalFirstSeenItem[];
 }
 
-const W = 820;
+// L4b: width is now derived from the wrapping <div>'s observed width
+// (ResizeObserver). Height + paddings stay constant so the chart's
+// vertical proportions are predictable across viewports.
 const H = 200;
 const PAD_L = 48;
 const PAD_R = 16;
 const PAD_T = 16;
 const PAD_B = 28;
+const MIN_W = 320; // fall back to a sensible minimum before SSR/measure
 
 function directionColor(d: string): string {
   if (d === "positive") return "var(--color-bullish)";
@@ -33,6 +36,30 @@ function fmtDate(iso: string): string {
 
 export function StockChart({ ticker, quote, markers }: Props) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [W, setW] = useState<number>(820);
+
+  // L4b: observe wrapper width so the chart fits the available space
+  // instead of relying on a hard-coded 820 viewBox.
+  useLayoutEffect(() => {
+    if (typeof window === "undefined" || !wrapRef.current) return;
+    const initial = Math.max(MIN_W, wrapRef.current.clientWidth || MIN_W);
+    setW(initial);
+  }, []);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    if (!wrapRef.current) return;
+    const el = wrapRef.current;
+    const obs = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w && Math.abs(w - W) > 1) {
+        setW(Math.max(MIN_W, Math.round(w)));
+      }
+    });
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [W]);
 
   const bars: OHLCBar[] = useMemo(
     () => (quote?.ohlc_30d || []).filter((b) => b.close !== null),
@@ -41,7 +68,7 @@ export function StockChart({ ticker, quote, markers }: Props) {
 
   if (!quote || bars.length < 2) {
     return (
-      <section className="card p-6 mb-6">
+      <section className="card p-6 mb-6" ref={wrapRef}>
         <div className="flex items-center justify-between mb-2">
           <h2
             className="text-[10px] uppercase tracking-widest font-semibold"
@@ -119,7 +146,10 @@ export function StockChart({ ticker, quote, markers }: Props) {
   const yTicks = [yMax, (yMax + yMin) / 2, yMin];
 
   return (
-    <section className="card p-6 mb-6">
+    <section
+      className="card p-6 mb-6"
+      ref={wrapRef}
+    >
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
           <h2
