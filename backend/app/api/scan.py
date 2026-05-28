@@ -67,6 +67,13 @@ async def trigger_scan(req: ScanRequest):
 
     async def stream():
         scan_id = str(uuid.uuid4())[:8]
+        # G8: emit scan_started up-front so the /scanning page can latch on.
+        yield _sse("scan_started", {
+            "scan_id": scan_id,
+            "company_name": req.company_name,
+            "company_ticker": req.company_ticker,
+            "intensity": req.intensity,
+        })
 
         # ── Phase 1: Ecosystem ──
         yield _sse("phase", {"phase": "ecosystem", "message": "Discovering ecosystem..."})

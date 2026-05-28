@@ -396,6 +396,29 @@ export interface ResolvedSignal {
   confidence: number;
 }
 
+// G8: POST /api/scan request body. Mirrors backend ScanRequest.
+export interface StartScanRequest {
+  company_name: string;
+  company_ticker?: string | null;
+  intensity: "low" | "medium" | "high";
+  custom_keywords?: string[];
+  additional_companies?: { name: string; ticker?: string | null }[];
+}
+
+// G8: one SSE phase the /scanning page tracks visually.
+export type ScanPhaseId =
+  | "ecosystem"
+  | "scraping"
+  | "analysis"
+  | "reinforcement"
+  | "followup"
+  | "synthesis"
+  | "verification"
+  | "narrative"
+  | "propagation"
+  | "complete"
+  | "error";
+
 export interface BriefBottleneck {
   layer: string | null;
   description: string | null;

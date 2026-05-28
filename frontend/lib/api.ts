@@ -17,8 +17,31 @@ import type {
   ScanListResponse,
   SentimentResponse,
   SourceClass,
+  StartScanRequest,
   SummaryResponse,
 } from "./types";
+
+// G8: fetch a POST /api/scan SSE stream. Caller iterates response.body
+// to consume events.
+export async function startScanStream(
+  body: StartScanRequest
+): Promise<Response> {
+  const res = await fetch(`${BASE}/api/scan`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(
+      `API ${res.status} /api/scan: ${text.slice(0, 200)}`
+    );
+  }
+  return res;
+}
 
 const BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
 

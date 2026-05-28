@@ -15,6 +15,7 @@ import type {
 } from "@/lib/types";
 import { Brand } from "@/components/Brand";
 import { EmptyState } from "@/components/EmptyState";
+import { ScanTrigger } from "@/components/ScanTrigger";
 
 function EcosystemContent() {
   const router = useRouter();
@@ -93,6 +94,40 @@ function EcosystemContent() {
     selection.suppliers.length +
     selection.adjacent.length +
     selection.custom.length;
+
+  // G8: hydrate selected names back into CompanyMeta so ScanTrigger can
+  // pass them as additional_companies on POST /api/scan.
+  const selectedCompanies: CompanyMeta[] = useMemo(() => {
+    if (!data) return [];
+    const lookups: Array<[RelationType, CompanyMeta[]]> = [
+      ["competitor", data.competitors],
+      ["customer", data.customers],
+      ["supplier", data.suppliers],
+      ["adjacent", data.adjacent],
+    ];
+    const out: CompanyMeta[] = [];
+    const chosen: Record<RelationType, string[]> = {
+      competitor: selection.competitors,
+      customer: selection.customers,
+      supplier: selection.suppliers,
+      adjacent: selection.adjacent,
+    };
+    for (const [rel, items] of lookups) {
+      const names = new Set(chosen[rel]);
+      for (const c of items) {
+        if (names.has(c.name)) out.push(c);
+      }
+    }
+    for (const c of selection.custom) {
+      out.push({
+        name: c.name,
+        ticker: c.ticker ?? null,
+        sector: null,
+        has_data: false,
+      });
+    }
+    return out;
+  }, [data, selection]);
 
   function toggle(group: RelationType, name: string) {
     setSelection((sel) => {
@@ -261,6 +296,15 @@ function EcosystemContent() {
       </section>
 
       <CustomAddRow onAdd={addCustom} />
+
+      {/* G8: scan trigger panel — intensity, custom keywords, Start scan. */}
+      <div className="mt-8">
+        <ScanTrigger
+          companyName={data.primary.name}
+          companyTicker={data.primary.ticker}
+          selectedCompanies={selectedCompanies}
+        />
+      </div>
 
       <div className="h-24" aria-hidden="true" />
       <div className="sticky bottom-4 mt-8 flex items-center justify-between card px-5 py-3">
