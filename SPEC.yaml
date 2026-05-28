@@ -391,6 +391,74 @@ testing:
 # v0.3 SHIPPED — items completed during the current v0.3 execution
 # ===========================================================================
 v03_shipped:
+  P2_2_ticker_directory:
+    shipped_on: 2026-05-28
+    summary: |
+      Universal US ticker search powered by the SEC EDGAR
+      company_tickers.json mirror (10,371 tickers synced into a new
+      directory table). Picker's search bar surfaces curated head names
+      first and falls back to long-tail tickers as the user types.
+      Wikidata-based ecosystem discovery deferred — current discovery
+      remains the LLM ecosystem_agent path.
+    backend_changes:
+      - new SQLModel Directory (ticker unique, name, cik, sic, exchange,
+        sector, market_cap_tier, is_curated, source, synced_at).
+        Alembic migration 2b37b14e34ee.
+      - new scripts/sync_sec_directory.py — idempotent upsert from the
+        SEC company_tickers.json. CURATED_TICKERS hard-coded set covers
+        the ecosystem_seed members + obvious mega-caps. Ran once: 10,371
+        tickers persisted, ~50 marked curated.
+      - new app/api/directory.py — GET /api/directory?q=&curated_only=&limit=
+        with exact-ticker-first ordering, then curated, then name-length.
+    frontend_changes:
+      - lib/types.ts: DirectoryItem, DirectoryResponse.
+      - lib/api.ts: directory(q, {curatedOnly, limit}).
+      - app/page.tsx: debounced /api/directory query (220ms). Matches
+        rendered beneath the search bar under "Any US-listed company"
+        with ticker chip, name, and a Curated/No-scan-yet pill. Clicking
+        an entry routes to /ecosystem?company=<name>&ticker=<ticker>.
+      - Picker header now also surfaces a "Scan history" button → /scans.
+    notes: |
+      Wikidata SPARQL discovery + LLM-vs-directory validator from the
+      SPEC plan are deferred. The current ecosystem_agent path remains
+      authoritative; directory.cik provides the data we'd need to plug
+      in later.
+
+  P2_1_scheduling_and_delta:
+    shipped_on: 2026-05-28
+    summary: |
+      Scan history is queryable, every scan is a snapshot the dashboard
+      can load, and the dashboard surfaces "what changed since the
+      previous scan" as a banner. Schedule per primary persisted to a
+      new schedule_configs table; platform cron triggers
+      /api/admin/scan/{primary} with X-Admin-Token auth.
+    backend_changes:
+      - new SQLModel ScheduleConfig (primary_id, frequency_hours,
+        enabled, last_run_at, next_run_at). Alembic migration f09ddfb45c19.
+      - new app/api/scans.py — GET /api/scans?company=X returns ordered
+        scan list with per-scan aggregates.
+      - new app/api/diff.py — GET /api/diff/{company} compares the
+        latest completed scan to the penultimate, classifies each signal
+        as new/disappeared/direction_change/confidence_shift, surfaces
+        verdict change.
+      - new app/api/admin.py — POST /api/admin/scan/{primary} re-runs
+        synthesize + materialize + recommend + narrate as background
+        task. GET/PUT /api/admin/schedule/{primary}. All gated by
+        X-Admin-Token header.
+      - core/config.py: admin_token (default "dev-admin-token").
+      - api/dashboard.py: /api/summary and /api/news accept ?scan_id=
+        for historical snapshot viewing.
+    frontend_changes:
+      - lib/types.ts: ScanListItem, DiffChangeType, DiffSignalChange,
+        DiffResponse. lib/api.ts: scans(), diff().
+      - new app/scans/page.tsx — company filter pills + scan tiles
+        (LATEST badge, headline, direction chip, aggregate counts,
+        verdict badges). Click → /dashboard?company=X&scan_id=N.
+      - new components/DiffBanner.tsx — Flipped/New/Shifted/Gone tiles +
+        per-signal delta chips, auto-expands on verdict change.
+      - dashboard loads /api/diff per primary; "Show what changed" pill
+        expands to the DiffBanner.
+
   P1_4_richer_cards:
     shipped_on: 2026-05-28
     summary: |

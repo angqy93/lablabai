@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Search, ArrowRight } from "lucide-react";
+import { Search, ArrowRight, History } from "lucide-react";
 
 import { api } from "@/lib/api";
 import { setLastActiveCompany } from "@/lib/storage";
-import type { CompanyMeta } from "@/lib/types";
+import type { CompanyMeta, DirectoryItem } from "@/lib/types";
 import { Brand } from "@/components/Brand";
 import { CompanyCard } from "@/components/CompanyCard";
 import { EmptyState } from "@/components/EmptyState";
@@ -17,8 +17,10 @@ export default function PickerPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [directory, setDirectory] = useState<DirectoryItem[]>([]);
   const [customName, setCustomName] = useState("");
   const [customTicker, setCustomTicker] = useState("");
+  const directoryAbort = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -44,6 +46,32 @@ export default function PickerPage() {
     });
   }, [companies, query]);
 
+  // Debounced /api/directory search for any US ticker.
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < 2) {
+      setDirectory([]);
+      return;
+    }
+    const t = setTimeout(async () => {
+      directoryAbort.current?.abort();
+      directoryAbort.current = new AbortController();
+      try {
+        const r = await api.directory(q, { limit: 8 });
+        const knownTickers = new Set(
+          companies.map((c) => (c.ticker || "").toUpperCase())
+        );
+        // Only show suggestions we don't already render as known cards.
+        setDirectory(
+          r.items.filter((it) => !knownTickers.has(it.ticker))
+        );
+      } catch {
+        setDirectory([]);
+      }
+    }, 220);
+    return () => clearTimeout(t);
+  }, [query, companies]);
+
   function pick(name: string) {
     setLastActiveCompany(name);
     router.push(`/ecosystem?company=${encodeURIComponent(name)}`);
@@ -62,8 +90,16 @@ export default function PickerPage() {
     <main className="max-w-6xl mx-auto px-8 py-10">
       <header className="flex items-center justify-between mb-10">
         <Brand />
-        <div className="text-xs uppercase tracking-wider" style={{ color: "var(--color-ink-muted)" }}>
-          v0.2.0 · cache-only
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => router.push("/scans")}
+            className="btn-ghost flex items-center gap-2 text-xs"
+          >
+            <History size={12} /> Scan history
+          </button>
+          <div className="text-xs uppercase tracking-wider" style={{ color: "var(--color-ink-muted)" }}>
+            v0.3.0
+          </div>
         </div>
       </header>
 
@@ -77,20 +113,77 @@ export default function PickerPage() {
         </p>
       </section>
 
-      <section className="card p-6 mb-8 flex items-center gap-3" style={{ background: "white" }}>
-        <Search size={18} color="var(--color-ink-muted)" />
-        <input
-          autoFocus
-          type="text"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search by company name, ticker, or sector"
-          className="flex-1 outline-none bg-transparent text-base"
-          style={{ color: "var(--color-ink)" }}
-        />
-        <span className="text-xs" style={{ color: "var(--color-ink-muted)" }}>
-          {filtered.length} match{filtered.length === 1 ? "" : "es"}
-        </span>
+      <section className="card mb-8" style={{ background: "white" }}>
+        <div className="flex items-center gap-3 p-6">
+          <Search size={18} color="var(--color-ink-muted)" />
+          <input
+            autoFocus
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search known companies, or any US ticker / name"
+            className="flex-1 outline-none bg-transparent text-base"
+            style={{ color: "var(--color-ink)" }}
+          />
+          <span className="text-xs" style={{ color: "var(--color-ink-muted)" }}>
+            {filtered.length} known
+          </span>
+        </div>
+        {directory.length > 0 ? (
+          <div
+            className="px-6 py-4 border-t flex flex-col gap-1"
+            style={{ borderColor: "var(--color-border-soft)" }}
+          >
+            <div
+              className="text-[10px] uppercase tracking-widest font-semibold mb-1"
+              style={{ color: "var(--color-ink-muted)" }}
+            >
+              Any US-listed company
+            </div>
+            {directory.map((it) => (
+              <button
+                key={it.ticker}
+                onClick={() => {
+                  setLastActiveCompany(it.name);
+                  const q = new URLSearchParams({ company: it.name, ticker: it.ticker });
+                  router.push(`/ecosystem?${q.toString()}`);
+                }}
+                className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-left transition"
+                style={{ background: "transparent" }}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <span
+                    className="text-xs font-semibold tabular-nums w-16 shrink-0"
+                    style={{ color: "var(--color-primary)" }}
+                  >
+                    {it.ticker}
+                  </span>
+                  <span className="text-sm truncate" style={{ color: "var(--color-ink)" }}>
+                    {it.name}
+                  </span>
+                </span>
+                {it.is_curated ? (
+                  <span
+                    className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full"
+                    style={{
+                      background: "var(--color-primary-soft)",
+                      color: "var(--color-primary)",
+                    }}
+                  >
+                    Curated
+                  </span>
+                ) : (
+                  <span
+                    className="text-[10px] uppercase tracking-wider"
+                    style={{ color: "var(--color-ink-muted)" }}
+                  >
+                    No scan yet
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        ) : null}
       </section>
 
       {loading ? (
