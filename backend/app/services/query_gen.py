@@ -184,7 +184,7 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
     ],
 }
 
-INTENSITY_LIMITS = {"low": 3, "medium": 5, "high": 9}
+INTENSITY_LIMITS = {"low": 5, "medium": 7, "high": 9}
 
 
 def _quarter(d: date | None = None) -> int:
@@ -219,7 +219,8 @@ def generate_queries(
     dateb = today.strftime("%Y-%m-%d")
     limit = INTENSITY_LIMITS[intensity]
     # G1: how many article URLs to scrape per SERP query.
-    serp_depth = {"low": 1, "medium": 2, "high": 3}.get(intensity, 3)
+    # Bumped low: 1 -> 3 so the news/analyst tabs aren't dominated by social.
+    serp_depth = {"low": 3, "medium": 3, "high": 4}.get(intensity, 3)
     # Resolve search-friendly name
     sname = resolve_search_name(company_name, search_name)
     # Build a short competitor context string for the competitive lens
