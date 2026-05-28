@@ -290,6 +290,22 @@ export interface NewsResponse {
   applied_class_filter?: SourceClass[];
 }
 
+export type ScanStatus = "running" | "completed" | "failed" | "pending";
+
+export interface WatchlistItem {
+  name: string;
+  ticker: string | null;
+  sector: string | null;
+  last_scan_at: string | null;
+  last_scan_completed_at: string | null;
+  last_scan_status: ScanStatus | null;
+  scanned_today_utc: boolean;
+  scan_count: number;
+  next_run_at_utc: string | null;
+  frequency_hours: number;
+  schedule_enabled: boolean;
+}
+
 export interface SignalFirstSeenItem {
   signal_id: string;
   first_seen_at: string | null;

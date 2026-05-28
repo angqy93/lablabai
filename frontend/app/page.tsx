@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Search, ArrowRight, History } from "lucide-react";
+import { Search, ArrowRight, History, BookmarkCheck } from "lucide-react";
 
 import { api } from "@/lib/api";
 import { setLastActiveCompany } from "@/lib/storage";
@@ -107,6 +107,12 @@ export default function PickerPage() {
       <header className="flex items-center justify-between mb-10">
         <Brand />
         <div className="flex items-center gap-3">
+          <button
+            onClick={() => router.push("/watchlist")}
+            className="btn-ghost flex items-center gap-2 text-xs"
+          >
+            <BookmarkCheck size={12} /> Watchlist
+          </button>
           <button
             onClick={() => router.push("/scans")}
             className="btn-ghost flex items-center gap-2 text-xs"

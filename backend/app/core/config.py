@@ -12,6 +12,11 @@ class Settings(BaseSettings):
     database_url: str = ""
     cors_origins: str = "http://localhost:3000"
     admin_token: str = "dev-admin-token"  # override in .env for non-dev
+    # K3: in-process cron worker. CRON_ENABLED=False disables it (handy
+    # for local dev). CRON_TICK_SECONDS controls the poll cadence —
+    # override to 5 for the demo so judges see the worker fire quickly.
+    cron_enabled: bool = True
+    cron_tick_seconds: int = 60
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Bell, Settings, ChevronDown } from "lucide-react";
+import { Bell, Settings, ChevronDown, BookmarkCheck } from "lucide-react";
 
 import { api } from "@/lib/api";
 import {
@@ -498,6 +498,12 @@ function DashboardContent() {
                 <span className="absolute top-0.5 right-0.5 w-3 h-3 rounded-full bg-white" />
               </span>
             </div>
+            <button
+              onClick={() => router.push("/watchlist")}
+              className="btn-ghost flex items-center gap-2 text-xs"
+            >
+              <BookmarkCheck size={12} /> Watchlist
+            </button>
             <IconButton><Bell size={16} /></IconButton>
             <IconButton><Settings size={16} /></IconButton>
             <div

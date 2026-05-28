@@ -21,6 +21,7 @@ import type {
   SourceClass,
   StartScanRequest,
   SummaryResponse,
+  WatchlistItem,
 } from "./types";
 
 // G8: fetch a POST /api/scan SSE stream. Caller iterates response.body
@@ -159,6 +160,17 @@ export const api = {
     getJSON<ScanCalendarResponse>(
       `/api/scan_calendar/${encodeURIComponent(company)}`
     ),
+  watchlist: () => getJSON<WatchlistItem[]>("/api/watchlist"),
+  removeFromWatchlist: async (company: string) => {
+    const res = await fetch(
+      `${BASE}/api/watchlist/${encodeURIComponent(company)}/remove`,
+      { method: "POST" }
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`API ${res.status} watchlist remove: ${text.slice(0, 200)}`);
+    }
+  },
   directory: (q: string, opts: { curatedOnly?: boolean; limit?: number } = {}) => {
     const params = new URLSearchParams();
     params.set("q", q);

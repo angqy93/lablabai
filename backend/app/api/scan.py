@@ -24,7 +24,10 @@ from fastapi.responses import StreamingResponse
 from app.models.schemas import ScanRequest
 from app.services.cache import save_extracted_signals
 from app.db.engine import SessionLocal
-from app.db.repositories import find_company_by_name_or_alias
+from app.db.repositories import (
+    find_company_by_name_or_alias,
+    upsert_schedule_config,
+)
 from app.services.pipeline import (
     MAX_FOLLOWUP_ROUNDS,
     decide_followups,
@@ -114,6 +117,20 @@ async def trigger_scan(req: ScanRequest):
                     )
                 except (Exception, asyncio.CancelledError):
                     logger.exception("Persist picker ecosystem failed")
+            # K1: auto-add primary to Peter's watchlist on scan launch.
+            # Flips companies.cron_enabled=true so it shows up in
+            # /api/watchlist, and upserts the daily ScheduleConfig so the
+            # cron worker (K3) picks it up tomorrow.
+            if primary_co is not None:
+                primary_co.cron_enabled = True
+                session.add(primary_co)
+                try:
+                    await upsert_schedule_config(
+                        session, primary_id=primary_co.id, frequency_hours=24
+                    )
+                except (Exception, asyncio.CancelledError):
+                    logger.exception("Upsert ScheduleConfig failed")
+
             # J7: snapshot the user's picker selection on the Scan row so the
             # dashboard sidebar + EcosystemMap can render the exact peer set
             # the user chose, even across browsers / sessions.

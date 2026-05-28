@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, Search } from "lucide-react";
+import { ArrowLeft, Search, BookmarkCheck } from "lucide-react";
 
 import { api } from "@/lib/api";
 import type { Direction, NewsResponse, SourceClass } from "@/lib/types";
@@ -120,14 +120,22 @@ function NewsPageContent() {
     <main className="max-w-6xl mx-auto px-8 py-10">
       <header className="flex items-center justify-between mb-6">
         <Brand />
-        <button
-          onClick={() =>
-            router.push(`/dashboard?company=${encodeURIComponent(company)}`)
-          }
-          className="btn-ghost flex items-center gap-2 text-sm"
-        >
-          <ArrowLeft size={14} /> Back to dashboard
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => router.push("/watchlist")}
+            className="btn-ghost flex items-center gap-2 text-xs"
+          >
+            <BookmarkCheck size={12} /> Watchlist
+          </button>
+          <button
+            onClick={() =>
+              router.push(`/dashboard?company=${encodeURIComponent(company)}`)
+            }
+            className="btn-ghost flex items-center gap-2 text-sm"
+          >
+            <ArrowLeft size={14} /> Back to dashboard
+          </button>
+        </div>
       </header>
 
       <div className="mb-6">
