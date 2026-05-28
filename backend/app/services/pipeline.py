@@ -30,6 +30,8 @@ from app.agents.agent import (
     coordinator_agent,
     ecosystem_agent,
     followup_agent,
+    narrative_agent,
+    propagation_agent,
     verification_agent,
 )
 from app.models.schemas import (
@@ -803,3 +805,254 @@ async def verify_summary(
         return {"verified": True, "score": 1.0, "issues": []}
 
     return parsed
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.75: Narrative generation (G4)
+# ---------------------------------------------------------------------------
+
+def _top_signals_for_company(cs: dict, limit: int = 8) -> list[dict]:
+    """Pick top-N signals across all lenses by confidence."""
+    rows: list[dict] = []
+    for lens in cs.get("lenses", []) or []:
+        for s in lens.get("signals", []) or []:
+            if isinstance(s, dict):
+                rows.append({**s, "lens_id": lens.get("lens_id", s.get("lens_id"))})
+    rows.sort(key=lambda r: r.get("confidence", 0) or 0, reverse=True)
+    return rows[:limit]
+
+
+def _build_narrative_input(cs: dict) -> str:
+    name = cs.get("company_name", "Unknown")
+    ticker = cs.get("ticker") or cs.get("company_ticker") or "N/A"
+    top = _top_signals_for_company(cs, limit=8)
+    sig_lines: list[str] = []
+    for s in top:
+        urls = ", ".join((s.get("source_urls") or [])[:3])
+        sig_lines.append(
+            f"{s.get('signal_id', '?')} [{s.get('lens_id', '?')}]"
+            f" ({s.get('direction', '?')}, conf={s.get('confidence', 0):.2f})"
+            f" {s.get('headline', '')}"
+            + (f"\n    URLS: {urls}" if urls else "")
+        )
+    return (
+        f"Company: {name}\nTicker: {ticker}\n\n"
+        f"Top signals:\n" + "\n".join(sig_lines)
+    )
+
+
+async def generate_narratives(all_company_signals: list[dict]) -> dict[str, dict]:
+    """Run narrative_agent for every company in parallel. G4 Phase 4.75.
+
+    Returns {company_name: {news_summary, opportunity, risk}}.
+    """
+    if not all_company_signals:
+        return {}
+
+    tasks = [
+        _run_agent_once(narrative_agent, _build_narrative_input(cs))
+        for cs in all_company_signals
+    ]
+    raws = await asyncio.gather(*tasks, return_exceptions=True)
+
+    out: dict[str, dict] = {}
+    for cs, raw in zip(all_company_signals, raws):
+        name = cs.get("company_name", "Unknown")
+        if isinstance(raw, Exception):
+            logger.warning("narrative_agent failed for %s: %s", name, raw)
+            continue
+        parsed = _parse_json(raw) if isinstance(raw, str) else None
+        if parsed:
+            out[name] = parsed
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.8: Propagation — discover + peers modes (G4 + G6)
+# ---------------------------------------------------------------------------
+
+def _collect_primary_signals(
+    primary_name: str, all_company_signals: list[dict], limit: int = 8
+) -> list[dict]:
+    for cs in all_company_signals:
+        if cs.get("company_name") == primary_name:
+            return _top_signals_for_company(cs, limit=limit)
+    return []
+
+
+def _build_propagation_input(
+    *,
+    mode: str,
+    primary_name: str,
+    primary_ticker: str | None,
+    primary_signals: list[dict],
+    ecosystem_block: str,
+    whitelist: list[str],
+) -> str:
+    sig_lines = [
+        f"{s.get('signal_id', '?')} [{s.get('lens_id', '?')}]"
+        f" ({s.get('direction', '?')}, conf={s.get('confidence', 0):.2f})"
+        f" {s.get('headline', '')}"
+        for s in primary_signals
+    ]
+    return (
+        f"INPUT MODE: {mode}\n"
+        f"Primary: {primary_name} ({primary_ticker or 'N/A'})\n\n"
+        f"Top signals on primary:\n" + "\n".join(sig_lines) + "\n\n"
+        f"Ecosystem context:\n{ecosystem_block}\n\n"
+        f"Whitelist tickers ({len(whitelist)}):\n"
+        + ", ".join(whitelist[:200])
+    )
+
+
+def _validate_propagation(
+    parsed: dict | None,
+    *,
+    valid_signal_ids: set[str],
+    valid_tickers: set[str] | None,
+) -> list[dict]:
+    """Drop rows with fabricated signal_ids or tickers outside whitelist."""
+    if not parsed or not isinstance(parsed, dict):
+        return []
+    rows = parsed.get("derived") or []
+    clean: list[dict] = []
+    seen: set[str] = set()
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        ticker = (r.get("target_ticker") or "").strip().upper()
+        if not ticker or ticker in seen:
+            continue
+        if valid_tickers is not None and ticker not in valid_tickers:
+            continue
+        sid = r.get("source_signal_id")
+        if sid and sid not in valid_signal_ids:
+            # F2-style: drop hallucinated signal_id but keep the row by nulling it.
+            r["source_signal_id"] = None
+        seen.add(ticker)
+        clean.append(r)
+    return clean
+
+
+async def find_derived_plays(
+    *,
+    primary_name: str,
+    primary_ticker: str | None,
+    all_company_signals: list[dict],
+    ecosystem: dict,
+    ticker_whitelist: list[str],
+) -> dict:
+    """G4 Phase 4.8 Pass A — 2-hop discovery outside the ecosystem."""
+    primary_signals = _collect_primary_signals(primary_name, all_company_signals)
+    if not primary_signals:
+        return {"derived": []}
+    ecosystem_block = _format_ecosystem_for_propagation(ecosystem)
+    message = _build_propagation_input(
+        mode="discover",
+        primary_name=primary_name,
+        primary_ticker=primary_ticker,
+        primary_signals=primary_signals,
+        ecosystem_block=ecosystem_block,
+        whitelist=ticker_whitelist,
+    )
+    raw = await _run_agent_once(propagation_agent, message)
+    parsed = _parse_json(raw)
+    valid_sids = {s.get("signal_id") for s in primary_signals if s.get("signal_id")}
+    whitelist_upper = {t.strip().upper() for t in ticker_whitelist if t}
+    return {"derived": _validate_propagation(
+        parsed, valid_signal_ids=valid_sids, valid_tickers=whitelist_upper or None,
+    )}
+
+
+async def find_peer_exposures(
+    *,
+    primary_name: str,
+    primary_ticker: str | None,
+    all_company_signals: list[dict],
+    ecosystem: dict,
+) -> dict[str, dict]:
+    """G4 Phase 4.8 Pass B — per-peer 1-hop exposure (feeds G6 PeerImpactMap).
+
+    Returns {ticker: {exposure_type, hops, severity, confidence, blurb,
+    supporting_signals[]}}.
+    """
+    primary_signals = _collect_primary_signals(primary_name, all_company_signals)
+    if not primary_signals:
+        return {}
+    # Build peer list (excluding the primary) with tickers + relation_type.
+    peers = _collect_peers(ecosystem)
+    peer_tickers = [p["ticker"] for p in peers if p.get("ticker")]
+    if not peer_tickers:
+        return {}
+    ecosystem_block = _format_ecosystem_for_propagation(ecosystem, with_relation=True)
+    message = _build_propagation_input(
+        mode="peers",
+        primary_name=primary_name,
+        primary_ticker=primary_ticker,
+        primary_signals=primary_signals,
+        ecosystem_block=ecosystem_block,
+        whitelist=peer_tickers,
+    )
+    raw = await _run_agent_once(propagation_agent, message)
+    parsed = _parse_json(raw)
+    valid_sids = {s.get("signal_id") for s in primary_signals if s.get("signal_id")}
+    rows = _validate_propagation(
+        parsed,
+        valid_signal_ids=valid_sids,
+        valid_tickers={t.upper() for t in peer_tickers},
+    )
+    # Re-key by ticker for fast lookup from the frontend.
+    out: dict[str, dict] = {}
+    for r in rows:
+        t = (r.get("target_ticker") or "").upper()
+        if not t:
+            continue
+        out[t] = {
+            "exposure_type": r.get("exposure_type") or "neutral",
+            "hops": 1,
+            "severity": r.get("severity"),
+            "confidence": r.get("confidence"),
+            "blurb": r.get("reasoning") or "",
+            "supporting_signals": (
+                [r["source_signal_id"]] if r.get("source_signal_id") else []
+            ),
+        }
+    return out
+
+
+def _collect_peers(ecosystem: dict) -> list[dict]:
+    """Flatten an ecosystem dict into [{ticker, name, relation_type}]."""
+    out: list[dict] = []
+    for rel in ("competitors", "customers", "suppliers", "adjacent"):
+        for c in ecosystem.get(rel, []) or []:
+            if not isinstance(c, dict):
+                continue
+            ticker = c.get("ticker")
+            if not ticker:
+                continue
+            out.append({
+                "ticker": ticker,
+                "name": c.get("name"),
+                "relation_type": rel[:-1],  # competitors -> competitor
+            })
+    return out
+
+
+def _format_ecosystem_for_propagation(
+    ecosystem: dict, *, with_relation: bool = False
+) -> str:
+    rows: list[str] = []
+    for rel in ("competitors", "customers", "suppliers", "adjacent"):
+        members = ecosystem.get(rel) or []
+        if not members:
+            continue
+        names = []
+        for c in members:
+            if not isinstance(c, dict):
+                continue
+            name = c.get("name") or "?"
+            tk = c.get("ticker") or "—"
+            names.append(f"{name} ({tk})")
+        if names:
+            rows.append(f"  {rel}: " + ", ".join(names))
+    return "\n".join(rows) if rows else "  (empty)"

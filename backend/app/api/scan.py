@@ -29,6 +29,9 @@ from app.services.pipeline import (
     execute_followups,
     extract_mentioned_companies,
     extract_signals_for_company,
+    find_derived_plays,
+    find_peer_exposures,
+    generate_narratives,
     reinforce_signals,
     scrape_all_companies,
     scrape_company,
@@ -311,6 +314,55 @@ async def trigger_scan(req: ScanRequest):
             except Exception as exc:
                 logger.exception("Verification failed")
                 yield _sse("error", {"phase": "verification", "message": str(exc)})
+
+        # ── Phase 4.75: Narrative cards per company (G4) ──
+        yield _sse("phase", {"phase": "narrative", "message": "Writing narrative cards..."})
+        try:
+            narratives = await generate_narratives(all_signals)
+            for company_name, payload in narratives.items():
+                yield _sse("narrative", {"company_name": company_name, **payload})
+        except Exception as exc:
+            logger.exception("Narrative generation failed")
+            yield _sse("error", {"phase": "narrative", "message": str(exc)})
+
+        # ── Phase 4.8: Propagation in parallel — discover + peers (G4 + G6) ──
+        yield _sse("phase", {"phase": "propagation", "message": "Tracing supply-chain propagation..."})
+        ecosystem_payload = {
+            "competitors": [c.model_dump() for c in ecosystem.competitors],
+            "customers": [c.model_dump() for c in ecosystem.customers],
+            "suppliers": [c.model_dump() for c in ecosystem.suppliers],
+            "adjacent": [c.model_dump() for c in ecosystem.adjacent],
+        }
+        # G4 Pass A whitelist: top US tickers from all_companies, minus the primary
+        # and ecosystem peers. Keep it minimal here — a fuller whitelist can be
+        # plumbed later. Reuse known tickers from all_companies.
+        ecosystem_tickers = {
+            t.upper() for t in (
+                [c.ticker for c in ecosystem.all_companies() if c.ticker]
+            )
+        }
+        try:
+            import asyncio as _aio
+            discover_task = _aio.create_task(find_derived_plays(
+                primary_name=req.company_name,
+                primary_ticker=req.company_ticker,
+                all_company_signals=all_signals,
+                ecosystem=ecosystem_payload,
+                ticker_whitelist=[],  # discover mode falls back to LLM judgement
+            ))
+            peers_task = _aio.create_task(find_peer_exposures(
+                primary_name=req.company_name,
+                primary_ticker=req.company_ticker,
+                all_company_signals=all_signals,
+                ecosystem=ecosystem_payload,
+            ))
+            derived = await discover_task
+            peer_exposures = await peers_task
+            yield _sse("derived_plays", derived)
+            yield _sse("peer_exposures", peer_exposures)
+        except Exception as exc:
+            logger.exception("Propagation failed")
+            yield _sse("error", {"phase": "propagation", "message": str(exc)})
 
         # ── Done ──
         total_signals = sum(

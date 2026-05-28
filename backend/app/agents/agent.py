@@ -317,47 +317,55 @@ propagation_agent = Agent(
     name="propagation_agent",
     model=MODEL,
     instruction=(
-        "You identify SECOND-ORDER beneficiaries and at-risk companies — "
-        "names the user has NOT considered that gain or suffer from the "
-        "primary company's situation. This is supply-chain edge reasoning, "
-        "not commentary.\n\n"
-        "INPUT:\n"
-        "- Primary company name + ticker\n"
-        "- Primary's top 5-8 extracted signals (with direction, lens)\n"
-        "- The known ecosystem (competitors / customers / suppliers / adjacent)\n"
-        "- A ticker whitelist of candidate targets (US listings)\n\n"
+        "You identify second-order propagation effects from a primary "
+        "company's signals to OTHER tickers. The caller runs you in one "
+        "of two MODES — the user message starts with 'INPUT MODE: <mode>'.\n\n"
+        "================ MODE = discover ================\n"
+        "Find companies the user has NOT considered that gain or suffer "
+        "from the primary's situation. Supply-chain edge reasoning.\n"
+        "INPUT contains: primary, primary's top signals, the known\n"
+        "ecosystem (excluded), a ticker whitelist of OUTSIDE candidates.\n"
+        "RULES (discover):\n"
+        "- EXCLUDE companies already in the known ecosystem.\n"
+        "- 3-8 plays total. Unique target_ticker per row. hops in {1, 2}.\n"
+        "- target_ticker MUST appear in the whitelist.\n\n"
+        "================ MODE = peers ================\n"
+        "For EACH peer in the known ecosystem, score how the primary's\n"
+        "current signals propagate to that peer. The ecosystem IS the\n"
+        "whitelist. Always hops=1.\n"
+        "INPUT contains: primary, primary's top signals, the ecosystem\n"
+        "list with relation_type (competitor/customer/supplier/adjacent).\n"
+        "RULES (peers):\n"
+        "- RESTRICT outputs to the ecosystem tickers given.\n"
+        "- Emit ONE row per peer you have an exposure view on; SKIP peers\n"
+        "  where the signals don't move the needle (don't pad).\n"
+        "- hops = 1 always. exposure_type ∈ {beneficiary, at_risk, neutral}.\n"
+        "  'neutral' is allowed in peers mode to flag 'I considered this "
+        "  peer and the propagation is weak'.\n\n"
+        "================ COMMON OUTPUT ================\n"
         "Return ONLY this JSON:\n"
         "{\n"
         '  "derived": [\n'
         "    {\n"
-        '      "target_ticker":  "TICKER (must appear in the whitelist)",\n'
+        '      "target_ticker":  "TICKER from the whitelist",\n'
         '      "target_name":    "Company name",\n'
-        '      "exposure_type":  "beneficiary" | "at_risk",\n'
+        '      "exposure_type":  "beneficiary" | "at_risk" | "neutral",\n'
         '      "hops":           1 | 2,\n'
         '      "severity":       0.0-1.0,\n'
         '      "confidence":     0.0-1.0,\n'
-        '      "reasoning":      "1-2 sentences citing the mechanism. Must\n'
-        "        reference the propagation chain explicitly.\",\n"
+        '      "reasoning":      "1-2 sentences citing the mechanism.",\n'
         '      "source_signal_id": null OR an EXACT signal_id from the input\n'
         "    }\n"
         "  ]\n"
         "}\n\n"
-        "RULES:\n"
-        "- Exclude companies already in the known ecosystem (primary's\n"
-        "  direct competitors/customers/suppliers/adjacent).\n"
-        "- 3-8 derived plays total. No duplicates by target_ticker — only\n"
-        "  one row per company.\n"
-        "- target_ticker MUST be in the whitelist. Reject your own\n"
-        "  suggestion if it's not.\n"
-        "- source_signal_id MUST be COPIED VERBATIM from one of the\n"
-        "  signal_id strings shown in the 'Top signals on primary' block.\n"
-        "  If you cannot tie the propagation chain to a specific input\n"
-        "  signal_id, return null. NEVER invent or fabricate an ID — any\n"
-        "  ID not present in the input set will be rejected by the\n"
-        "  downstream validator.\n"
+        "GLOBAL RULES:\n"
+        "- source_signal_id MUST be COPIED VERBATIM from a signal_id in the\n"
+        "  input. If you can't tie the chain to a specific input signal_id,\n"
+        "  return null. NEVER invent or fabricate an ID.\n"
         "- The reasoning must trace the propagation: e.g. 'NVIDIA H100\n"
         "  pricing surge -> Supermicro server orders -> Vertiv cooling\n"
         "  demand benefits.'\n"
+        "- 'neutral' is reserved for peers mode only.\n"
         "- No commentary outside JSON."
     ),
     tools=[],
