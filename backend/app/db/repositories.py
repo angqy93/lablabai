@@ -282,6 +282,29 @@ async def get_ecosystem(
     return groups
 
 
+async def get_ecosystem_with_edges(
+    session: AsyncSession, primary_id: int
+) -> dict[str, list[tuple[Company, EcosystemEdge]]]:
+    """G6: same as get_ecosystem but returns the edge with each peer so
+    callers can read EcosystemEdge.reason without a second query."""
+    stmt = (
+        select(EcosystemEdge, Company)
+        .join(Company, Company.id == EcosystemEdge.related_id)
+        .where(EcosystemEdge.primary_id == primary_id)
+        .order_by(Company.name.asc())
+    )
+    result = await session.execute(stmt)
+    groups: dict[str, list[tuple[Company, EcosystemEdge]]] = {
+        "competitor": [],
+        "customer": [],
+        "supplier": [],
+        "adjacent": [],
+    }
+    for edge, company in result.all():
+        groups.setdefault(edge.relation_type, []).append((company, edge))
+    return groups
+
+
 # ---------------------------------------------------------------------------
 # Company scans (the new "cache")
 # ---------------------------------------------------------------------------

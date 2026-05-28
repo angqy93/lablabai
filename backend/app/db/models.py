@@ -73,6 +73,9 @@ class EcosystemEdge(SQLModel, table=True):
     )
     relation_type: str
     source: str = Field(default="seed")
+    # G6: 1-sentence "why this peer sits in this bucket" (max ~15 words).
+    # Populated by ecosystem_agent during discovery. NULL for legacy edges.
+    reason: str | None = None
 
 
 class Scan(SQLModel, table=True):

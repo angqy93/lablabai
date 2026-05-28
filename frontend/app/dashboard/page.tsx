@@ -32,7 +32,7 @@ import { MasterBrief } from "@/components/MasterBrief";
 import { PriceChip } from "@/components/PriceChip";
 import { DiffBanner } from "@/components/DiffBanner";
 import { CatalystStrip } from "@/components/CatalystStrip";
-import { EcosystemMap } from "@/components/EcosystemMap";
+import { PeerImpactMap } from "@/components/PeerImpactMap";
 import { StockChart } from "@/components/StockChart";
 import { EmptyState } from "@/components/EmptyState";
 
@@ -404,7 +404,7 @@ function DashboardContent() {
               <CatalystStrip data={catalysts} />
             ) : null}
             {!isPeerView && ecosystem ? (
-              <EcosystemMap
+              <PeerImpactMap
                 ecosystem={ecosystem}
                 quotes={quotes}
                 activeCompany={activeName}

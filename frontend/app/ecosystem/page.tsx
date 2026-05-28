@@ -300,6 +300,15 @@ function Column({
                   <div className="text-[10px]" style={{ color: "var(--color-ink-muted)" }}>
                     {c.ticker || "—"} · {c.has_data ? "Data ready" : "No data"}
                   </div>
+                  {/* G6: ecosystem reason subtitle when populated. */}
+                  {c.reason && (
+                    <div
+                      className="text-[11px] mt-0.5 leading-snug"
+                      style={{ color: "var(--color-ink-muted)" }}
+                    >
+                      {c.reason}
+                    </div>
+                  )}
                 </div>
               </label>
             </li>
