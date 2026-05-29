@@ -137,7 +137,7 @@ async def get_news(
         latest_scan_id = (await session.execute(
             select(Scan.id)
             .where(Scan.primary_id == primary.id)
-            .order_by(desc(Scan.created_at))
+            .order_by(desc(Scan.started_at))
             .limit(1)
         )).scalar_one_or_none()
         if latest_scan_id is not None:
