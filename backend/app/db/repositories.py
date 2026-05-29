@@ -137,18 +137,39 @@ async def find_company_by_name_or_alias(
 async def list_companies_with_latest_scan(
     session: AsyncSession,
 ) -> list[dict[str, Any]]:
-    """Return every company with its latest CompanyScan summary (if any).
+    """Return every company with its latest scan-as-primary summary.
+
+    `has_data` is True iff at least one Scan row exists where this
+    company was the primary AND status='completed'. Peer-only rows
+    (companies that appeared in someone else's ecosystem but were never
+    scanned as a primary themselves) report has_data=False.
 
     F1: lean projection — pulls signal_count via
     jsonb_array_length(extracted_signals) instead of dragging the whole
     JSONB blob across the wire.
     """
-    latest_subq = (
+    # Latest completed Scan per primary_id.
+    latest_scan_subq = (
         select(
-            CompanyScan.company_id,
-            func.max(CompanyScan.cached_at).label("latest"),
+            Scan.primary_id,
+            func.max(Scan.completed_at).label("latest"),
         )
-        .group_by(CompanyScan.company_id)
+        .where(Scan.status == "completed")
+        .group_by(Scan.primary_id)
+        .subquery()
+    )
+    # Join to Scan to get its id, then to CompanyScan(scan_id, company_id)
+    # so the signal_count comes from the row produced for the company in
+    # its OWN scan — not from a peer-mode row from someone else's scan.
+    latest_scan = (
+        select(Scan.id.label("scan_id"), Scan.primary_id, Scan.completed_at)
+        .join(
+            latest_scan_subq,
+            and_(
+                Scan.primary_id == latest_scan_subq.c.primary_id,
+                Scan.completed_at == latest_scan_subq.c.latest,
+            ),
+        )
         .subquery()
     )
     stmt = (
@@ -157,15 +178,17 @@ async def list_companies_with_latest_scan(
             Company.ticker,
             Company.sector,
             Company.search_name,
-            CompanyScan.cached_at,
-            func.jsonb_array_length(CompanyScan.extracted_signals).label("signal_count"),
+            latest_scan.c.completed_at.label("scan_completed_at"),
+            func.jsonb_array_length(CompanyScan.extracted_signals).label(
+                "signal_count"
+            ),
         )
-        .outerjoin(latest_subq, latest_subq.c.company_id == Company.id)
+        .outerjoin(latest_scan, latest_scan.c.primary_id == Company.id)
         .outerjoin(
             CompanyScan,
             and_(
+                CompanyScan.scan_id == latest_scan.c.scan_id,
                 CompanyScan.company_id == Company.id,
-                CompanyScan.cached_at == latest_subq.c.latest,
             ),
         )
         .order_by(Company.name.asc())
@@ -173,16 +196,16 @@ async def list_companies_with_latest_scan(
     result = await session.execute(stmt)
     out: list[dict[str, Any]] = []
     for row in result.all():
-        cached_at = row.cached_at
+        completed = row.scan_completed_at
         out.append(
             {
                 "name": row.name,
                 "ticker": row.ticker,
                 "sector": row.sector,
                 "search_name": row.search_name,
-                "has_data": cached_at is not None,
+                "has_data": completed is not None,
                 "signal_count": row.signal_count or 0,
-                "last_scan_at": cached_at.isoformat() if cached_at else None,
+                "last_scan_at": completed.isoformat() if completed else None,
             }
         )
     return out
