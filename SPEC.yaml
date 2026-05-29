@@ -12,9 +12,9 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.9.0-plan
+  version: 0.10.0-plan
   last_updated: 2026-05-29
-  shipped_version: 0.8.0
+  shipped_version: 0.9.0
   note: |
     Sections through `testing:` describe the v0.2.0 baseline.
     `v03_shipped:` lists everything completed in the v0.3 iteration
@@ -4089,6 +4089,301 @@ v09_dropped_proposals:
   phase_18_3_signal_drop_log: |
     DROPPED. Minor observability item; can be added in a future
     iteration if signal-extraction quality becomes a question.
+
+# ===========================================================================
+# v0.10 PLAN — post-demo hardening: pick up the v0.9 deferred / dropped items
+# Promoted from v09_dropped_proposals on user request after v0.9 shipped.
+# Order matches difficulty (low → high) so we ship the easy wins first and
+# keep the risky refactors isolated to the last commits.
+# ===========================================================================
+v010_plan:
+
+  M1_request_id_middleware:
+    priority: P1
+    estimated_hours: 0.5
+    title: per-request UUID logged + X-Request-ID header (Phase 18.2)
+    spec: |
+      # PROBLEM
+      Uvicorn's access log prints one line per request but offers no way
+      to correlate the SSE scan stream's mid-stream errors with the
+      HTTP request that started it. When a scan fails at minute 4 of a
+      6-minute run, the relevant uvicorn line is buried thousands of
+      lines back.
+
+      # DECISION
+      Add a FastAPI middleware in main.py that:
+        - generates a short uuid4 hex (8 chars) per request
+        - stashes it on request.state.request_id
+        - logs `[req-<id>] <METHOD> <path>` at INFO before call_next
+        - logs `[req-<id>] -> <status>` after the response
+        - echoes the id back as `X-Request-ID` response header
+
+      # ACCEPTANCE
+      - Each request produces 2 log lines tagged with the same id.
+      - Response headers include `X-Request-ID`.
+      - SSE responses still stream (middleware does not buffer).
+
+      # FILES AFFECTED
+      - backend/main.py (add middleware + logger config)
+
+  M2_sse_error_sanitisation:
+    priority: P1
+    estimated_hours: 1.0
+    title: scrub SSE error events of internal detail (Phase 17.4)
+    spec: |
+      # PROBLEM (verified)
+      scan.py emits 8 _sse("error", {...}) sites today, all of which
+      currently pass `str(exc)` (or `str(exc)[:500]` in one place) into
+      the SSE stream. Most are safe but any stack-aware message ("could
+      not connect to 10.x.x.x", "asyncpg.exceptions.InvalidPasswordError")
+      would leak infrastructure shape if the frontend ever surfaces them.
+
+      # DECISION
+      Add module-level helper `safe_error(exc: Exception) -> str` in
+      scan.py that:
+        1. coerces to str, truncates to 200 chars
+        2. masks anything that looks like a secret: substrings of
+           "password", "token", "Bearer", "api_key", "://...:.+@"
+        3. masks asyncpg internal repr noise (anything before " from "
+           in psycopg-style errors)
+      Replace every `str(exc)` in `_sse("error", ...)` calls with the
+      helper. Internal logger keeps the full str(exc) — sanitisation
+      is for the wire, not the log.
+
+      # ACCEPTANCE
+      - Inject a fake exc with "password=hunter2" → SSE shows
+        "password=***" but server log shows the real value.
+      - Existing scan still completes and existing error events still
+        show enough context to be useful ("phase=ecosystem,
+        message=connection reset").
+
+      # FILES AFFECTED
+      - backend/app/api/scan.py (helper + 8 call sites)
+
+  M3_rate_limit_scan_endpoint:
+    priority: P1
+    estimated_hours: 1.0
+    title: in-memory IP rate limit on POST /api/scan (Phase 17.3)
+    spec: |
+      # PROBLEM
+      A misconfigured client (or curious user) can fire POST /api/scan
+      in a loop and drain the Azure DeepSeek quota in minutes. Today
+      there is no throttle.
+
+      # DECISION
+      Implement a small dependency-free token-bucket limiter:
+        - module-level dict keyed by client IP
+        - allow N=3 scans per 60s sliding window
+        - 429 with Retry-After header when exceeded
+        - applies ONLY to POST /api/scan and POST
+          /api/scan/{primary}/stream (the SSE start endpoint)
+
+      Skip middleware libraries (slowapi adds a Redis-or-memory choice
+      we don't need at demo scale). Implement as a small async helper
+      called from the route function.
+
+      Provide `RATE_LIMIT_SCANS_PER_MINUTE` env var (default 3) so the
+      demo can crank it to 30 if a judge wants to play.
+
+      # ACCEPTANCE
+      - 3 sequential scans from same IP all return 200.
+      - 4th within 60s returns 429 with Retry-After.
+      - Different IP not throttled.
+      - Setting `RATE_LIMIT_SCANS_PER_MINUTE=30` allows 30/min.
+
+      # FILES AFFECTED
+      - backend/app/core/config.py (new env var)
+      - backend/app/api/scan.py (limiter helper + apply on start endpoints)
+
+  M4_signal_drop_logging:
+    priority: P2
+    estimated_hours: 2.0
+    title: structured log when a signal is filtered or skipped (Phase 18.3)
+    spec: |
+      # PROBLEM
+      Today when the analyst extracts 12 signals and only 7 reach the
+      brief, there is no easy way to find out which 5 were dropped or
+      why (low confidence / dedup / missing lens_id / etc.). Investors
+      asking "why isn't X mentioned" have no audit trail.
+
+      # DECISION
+      Add a small `signal_dropped(signal_id, reason, ...)` logger that
+      writes JSON-lines via the standard logger:
+          logger.info("signal_drop", extra={
+              "signal_id": sid, "reason": reason, "scan_id": scan_id,
+              "company": company_name,
+          })
+
+      Call sites (search via grep `# DROP:` markers we add):
+        - analyst_agent post-processing where confidence < threshold
+        - scan_persistence dedup where same signal_id arrives twice
+        - brief.py _build_signal_lookup where sig has no signal_id
+        - any explicit `continue` in extraction pipeline
+
+      # ACCEPTANCE
+      - Run a scan, grep server log for `signal_drop`. Result: ≥1 entry
+        per scan with reason field populated.
+      - No regression in dashboard signal counts.
+
+      # FILES AFFECTED
+      - backend/app/services/observability.py (new — tiny helper module)
+      - backend/app/agents/agent.py (analyst drop sites)
+      - backend/app/api/brief.py (lookup drop sites)
+      - backend/app/services/scan_persistence.py (dedup drop sites)
+
+  M5_split_serp_article_semaphores:
+    priority: P1
+    estimated_hours: 4.0
+    title: split SERP and article browser_fetch semaphores (Phase 10)
+    spec: |
+      # PROBLEM (verified in bright_data.py:309-335)
+      execute_queries() takes one `sem = Semaphore(concurrency)` which
+      wraps the WHOLE `_bounded(q)` body — including all browser_fetch
+      article calls inside execute_query. While a SERP query holds the
+      slot and runs 1-3 article fetches (~3-15s each), no other SERP
+      call can start. Effective throughput is throttled by the slowest
+      step in the chain.
+
+      # DECISION
+      Two-tier semaphore inside _execute_query_inner:
+        - `_serp_sem` (configurable, default 8) gates the cheap SERP
+          REST POST in serp_search()
+        - `_article_sem` (configurable, default 4) gates each
+          browser_fetch call inside the article loop
+      The outer execute_queries no longer holds a slot for the entire
+      query — it sequences the SERP call, releases the SERP slot, then
+      awaits the (separately-bounded) article fetches.
+
+      Implementation outline:
+        1. Move semaphores from execute_queries kwarg to module-level
+           singletons created lazily on first use.
+        2. Wrap the SERP REST call inside serp_search with _serp_sem.
+        3. Wrap each browser_fetch call in execute_query's article loop
+           with _article_sem.
+        4. execute_queries drops its outer Semaphore wrapper entirely.
+        5. Keep MAX_CONCURRENT exported as the SERP cap (back-compat for
+           any caller that imports it).
+
+      # ACCEPTANCE
+      - Wall-clock for a 5-company scan with intensity=medium drops
+        ≥10s vs baseline.
+      - Total Bright Data 429s does NOT increase (count via log scan).
+      - Article dedup logic still works (no duplicate URLs in the final
+        ScrapeResult list).
+
+      # ROLLBACK
+      Single env var `BRIGHT_DATA_SPLIT_SEMS=false` falls back to the
+      old single-semaphore path during a demo blip.
+
+      # FILES AFFECTED
+      - backend/app/services/bright_data.py (semaphore layout + ENV gate)
+      - backend/app/core/config.py (new env vars)
+
+  M6_browser_pool:
+    priority: P1
+    estimated_hours: 6.0
+    title: pre-warmed Playwright CDP browser pool (Phase 11)
+    spec: |
+      # PROBLEM
+      _browser_fetch_sync opens a fresh `connect_over_cdp(wss)` for
+      every article. Each CDP handshake against Bright Data's Scraping
+      Browser costs ~500ms-2s. A 5-company scan with intensity=medium
+      currently does ~15-25 handshakes → 7-50s wasted.
+
+      # DECISION
+      New module backend/app/services/browser_pool.py:
+        - class BrowserPool:
+            __init__(size=2, wss=settings.bright_data_browser_wss)
+            async lease() -> context manager yielding a Page
+            async close_all()
+        - holds an asyncio.Queue of size N pre-warmed CDP browser
+          handles (sync_playwright instance + chromium browser)
+        - lease() pulls one, returns it on context exit
+        - health check: on every lease, ping the browser's
+          contexts[0].pages[0] with a trivial JS eval; if it raises,
+          discard + spawn replacement before yielding
+        - close_all() called from main.py lifespan finally
+
+      Modify browser_fetch() in bright_data.py to take an optional
+      `pool` arg; falls back to one-shot CDP if pool is None (so unit
+      tests still work).
+
+      # KNOWN RISK
+      Bright Data's Scraping Browser sessions can be killed server-
+      side after idle. The health check + on-fail replacement is the
+      mitigation. If replacement also fails 3x in a row, lease() raises
+      and the article fetch falls back to one-shot CDP (degraded).
+
+      # ROLLBACK
+      Single env var `BROWSER_POOL_SIZE=0` disables pooling and routes
+      every fetch through the old one-shot path.
+
+      # ACCEPTANCE
+      - 5-company scan wall-clock drops ≥15s vs M5-only baseline.
+      - No "Target page closed" errors in scan log under normal load.
+      - Restart backend; pool drained cleanly (no zombie chrome procs
+        on host).
+
+      # FILES AFFECTED
+      - backend/app/services/browser_pool.py (new)
+      - backend/app/services/bright_data.py (use pool in browser_fetch)
+      - backend/app/core/config.py (pool size env var)
+      - backend/main.py (lifespan: init + close_all)
+
+  M7_e2e_validation:
+    priority: P0
+    estimated_hours: 1.5
+    title: end-to-end test of M1-M6 on a real scan
+    spec: |
+      # SCOPE
+      After all M1-M6 commits land:
+        1. Restart backend with new code.
+        2. Run a NVIDIA scan via POST /api/scan (intensity=medium, 4
+           picker companies) — capture wall-clock.
+        3. Verify SSE stream completes without error event.
+        4. Visit /dashboard?company=NVIDIA — confirm MasterBrief,
+           PeerImpactMap, NewsTable all populate.
+        5. Hit /health twice (DB up, then DB down via temp env unset)
+           — confirm "degraded" path still 200s.
+        6. Hit POST /api/scan 4 times rapidly — confirm 4th returns
+           429 with Retry-After (M3).
+        7. Grep backend log: confirm `[req-XXXXXXXX]` entries (M1) and
+           ≥1 `signal_drop` entry (M4).
+        8. Compare scan wall-clock to v0.9 baseline (recorded mentally
+           from last demo run): should be 30-90s faster.
+
+      # ACCEPTANCE
+      - Scan completes successfully.
+      - Dashboard renders all 4 main bands within 5s of opening.
+      - Rate limit triggers exactly when expected.
+      - No new exception types in backend log.
+
+# v0.10 execution order
+v010_priority_order:
+  fast_wins:
+    - M1 request-ID middleware (0.5h)
+    - M2 SSE error sanitisation (1.0h)
+    - M3 rate limit on /api/scan (1.0h)
+    - M4 signal-drop structured log (2.0h)
+  perf_refactors:
+    - M5 split SERP/article semaphores (4.0h)
+    - M6 browser connection pool (6.0h)
+  validation:
+    - M7 end-to-end scan + dashboard test (1.5h)
+
+v010_global_notes:
+  no_breaking_api_changes: |
+    None of M1-M6 change the public API surface. M3 adds 429 as a new
+    response code on the scan-start endpoints but the body shape is
+    unchanged when successful. M6 lifecycle is gated behind a config
+    env var so production rollback is one variable.
+  rescan_not_required: |
+    M1-M4 are read/observability only. M5/M6 affect future scans
+    automatically — no migration needed.
+  rollback_levers:
+    - BRIGHT_DATA_SPLIT_SEMS=false   # disables M5
+    - BROWSER_POOL_SIZE=0            # disables M6
+    - RATE_LIMIT_SCANS_PER_MINUTE=0  # disables M3 (treats as unlimited)
 
 v03_shipped:
   P2_5_second_order:
