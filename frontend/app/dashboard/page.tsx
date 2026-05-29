@@ -329,8 +329,14 @@ function DashboardContent() {
     setLoadingActive(true);
     setSummary(null);
     setNews(null);
+    // Scope peer fetches to the primary's latest scan so e.g.
+    // Meta-as-peer-of-Microsoft never reads back NVIDIA scan data.
+    // For the primary's own view we don't send ?primary= — that path
+    // already resolves to the right scan via the latest-scan filter.
+    const scopePrimary =
+      activeName !== primaryName ? primaryName : undefined;
     Promise.all([
-      api.summary(activeName).catch((e) => {
+      api.summary(activeName, scopePrimary).catch((e) => {
         if (String(e).includes("404")) {
           return {
             company_name: activeName,
@@ -343,7 +349,7 @@ function DashboardContent() {
         }
         throw e;
       }),
-      api.news(activeName).catch((e) => {
+      api.news(activeName, { primary: scopePrimary }).catch((e) => {
         if (String(e).includes("404")) {
           return {
             company_name: activeName,
