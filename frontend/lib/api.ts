@@ -82,16 +82,23 @@ export const api = {
     postJSON<EcosystemResponse>(
       `/api/ecosystem/${encodeURIComponent(company)}/discover`
     ),
-  summary: (company: string) =>
-    getJSON<SummaryResponse>(`/api/summary/${encodeURIComponent(company)}`),
+  summary: (company: string, primary?: string) => {
+    const qs = primary ? `?primary=${encodeURIComponent(primary)}` : "";
+    return getJSON<SummaryResponse>(
+      `/api/summary/${encodeURIComponent(company)}${qs}`
+    );
+  },
   news: (
     company: string,
-    opts: { limit?: number; classes?: SourceClass[] } = {}
+    opts: { limit?: number; classes?: SourceClass[]; primary?: string } = {}
   ) => {
     const params = new URLSearchParams();
     params.set("limit", String(opts.limit ?? 10));
     if (opts.classes && opts.classes.length > 0) {
       params.set("classes", opts.classes.join(","));
+    }
+    if (opts.primary) {
+      params.set("primary", opts.primary);
     }
     return getJSON<NewsResponse>(
       `/api/news/${encodeURIComponent(company)}?${params.toString()}`

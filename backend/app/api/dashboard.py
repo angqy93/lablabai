@@ -42,10 +42,56 @@ def _parse_classes(class_csv: str | None) -> tuple[str, ...] | None:
     return tuple(p for p in parts if p in _VALID_CLASSES) or None
 
 
-async def _load_latest(session: AsyncSession, company: str, scan_id: int | None = None):
+async def _resolve_primary_scan_id(
+    session: AsyncSession, primary_name: str | None
+) -> tuple[int | None, bool]:
+    """Resolve ?primary= into the latest Scan id where that company was primary.
+
+    Returns (scan_id, primary_known). primary_known is True when the
+    primary name resolved to a Company row, False otherwise. When the
+    primary has no completed scan, returns (None, True) so callers can
+    distinguish "no scan yet" from "no primary supplied".
+    """
+    if primary_name is None or not primary_name.strip():
+        return None, False
+    primary_co = await find_company_by_name_or_alias(session, primary_name)
+    if primary_co is None:
+        return None, False
+    latest = (
+        await session.execute(
+            select(Scan.id)
+            .where(Scan.primary_id == primary_co.id)
+            .order_by(desc(Scan.started_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return latest, True
+
+
+async def _load_latest(
+    session: AsyncSession,
+    company: str,
+    scan_id: int | None = None,
+    primary_name: str | None = None,
+):
+    """Resolve the CompanyScan row for `company`.
+
+    Resolution order:
+      1. If `scan_id` is supplied — use that scan directly.
+      2. Else if `primary_name` is supplied — look up the latest Scan
+         where the named primary was scanned, and return the CompanyScan
+         under that scan. Returns (primary, None) when:
+           - the primary has no completed scan, or
+           - the named primary's scan didn't include this company.
+         This is the peer-view path: TSMC-as-peer-of-Tesla must NOT
+         leak NVIDIA scan data.
+      3. Else — legacy path: latest CompanyScan for this company across
+         all scans.
+    """
     primary = await find_company_by_name_or_alias(session, company)
     if not primary:
         raise HTTPException(status_code=404, detail=f"Company not found: {company}")
+
     if scan_id is not None:
         stmt = (
             select(CompanyScan)
@@ -57,6 +103,28 @@ async def _load_latest(session: AsyncSession, company: str, scan_id: int | None 
         )
         cs = (await session.execute(stmt)).scalar_one_or_none()
         return primary, cs
+
+    if primary_name is not None and primary_name.strip():
+        scoped_scan_id, primary_known = await _resolve_primary_scan_id(
+            session, primary_name
+        )
+        if not primary_known:
+            # Unknown primary name — treat as no data rather than
+            # silently falling back to the global latest.
+            return primary, None
+        if scoped_scan_id is None:
+            return primary, None
+        stmt = (
+            select(CompanyScan)
+            .where(
+                CompanyScan.company_id == primary.id,
+                CompanyScan.scan_id == scoped_scan_id,
+            )
+            .limit(1)
+        )
+        cs = (await session.execute(stmt)).scalar_one_or_none()
+        return primary, cs
+
     return primary, await get_latest_company_scan(session, primary.id)
 
 
@@ -64,13 +132,24 @@ async def _load_latest(session: AsyncSession, company: str, scan_id: int | None 
 async def get_summary(
     company: str,
     scan_id: int | None = Query(default=None),
+    primary: str | None = Query(
+        default=None,
+        description=(
+            "When set, scope the summary to the latest Scan where the "
+            "named primary was scanned. Used by peer-view on the "
+            "dashboard so e.g. /summary/TSMC?primary=Tesla returns no "
+            "data until Tesla itself has been scanned."
+        ),
+    ),
     session: AsyncSession = Depends(get_session),
 ):
-    primary, latest = await _load_latest(session, company, scan_id=scan_id)
+    primary_co, latest = await _load_latest(
+        session, company, scan_id=scan_id, primary_name=primary
+    )
     if latest is None:
         return {
-            "company_name": primary.name,
-            "ticker": primary.ticker,
+            "company_name": primary_co.name,
+            "ticker": primary_co.ticker,
             "news_summary": ["", "", ""],
             "opportunity": None,
             "risk": None,
@@ -86,8 +165,8 @@ async def get_summary(
         if (s.get("lens_id") or "").lower() != "social"
     ]
     summary = build_summary(
-        company_name=primary.name,
-        ticker=primary.ticker,
+        company_name=primary_co.name,
+        ticker=primary_co.ticker,
         extracted_signals=fact_signals,
     )
     return {**summary, "has_data": True}
@@ -104,14 +183,23 @@ async def get_news(
         description="Comma-separated source_class filter (news,analyst,filing,social,jobs,other). Default: news,analyst,filing.",
     ),
     scan_id: int | None = Query(default=None),
+    primary: str | None = Query(
+        default=None,
+        description=(
+            "When set, scope news to the latest Scan where the named "
+            "primary was scanned. Used by peer-view on the dashboard."
+        ),
+    ),
     max_age_days: int = Query(default=7, ge=0, le=365),
     session: AsyncSession = Depends(get_session),
 ):
-    primary, latest = await _load_latest(session, company, scan_id=scan_id)
+    primary_co, latest = await _load_latest(
+        session, company, scan_id=scan_id, primary_name=primary
+    )
     if latest is None:
         return {
-            "company_name": primary.name,
-            "ticker": primary.ticker,
+            "company_name": primary_co.name,
+            "ticker": primary_co.ticker,
             "items": [],
             "has_data": False,
         }
@@ -122,10 +210,13 @@ async def get_news(
     # when caller asked for a specific historical snapshot.
     # Phase 22.1: default to the latest scan only and apply a hard age
     # cutoff so stale rows from prior scans never bleed into the live view.
+    # Peer-view: when ?primary= is set, scope news to that primary's
+    # latest scan so e.g. /news/TSMC?primary=Tesla returns empty until
+    # Tesla itself has been scanned.
     stmt = (
         select(NewsItem)
         .where(
-            NewsItem.company_id == primary.id,
+            NewsItem.company_id == primary_co.id,
             NewsItem.source_class.in_(class_filter),
         )
         .order_by(desc(NewsItem.importance_score))
@@ -133,10 +224,23 @@ async def get_news(
     )
     if scan_id is not None:
         stmt = stmt.where(NewsItem.scan_id == scan_id)
+    elif primary is not None and primary.strip():
+        scoped_scan_id, primary_known = await _resolve_primary_scan_id(
+            session, primary
+        )
+        if not primary_known or scoped_scan_id is None:
+            # Unknown primary or primary has no scan — no news yet.
+            return {
+                "company_name": primary_co.name,
+                "ticker": primary_co.ticker,
+                "items": [],
+                "has_data": False,
+            }
+        stmt = stmt.where(NewsItem.scan_id == scoped_scan_id)
     else:
         latest_scan_id = (await session.execute(
             select(Scan.id)
-            .where(Scan.primary_id == primary.id)
+            .where(Scan.primary_id == primary_co.id)
             .order_by(desc(Scan.started_at))
             .limit(1)
         )).scalar_one_or_none()
@@ -183,8 +287,8 @@ async def get_news(
         )
 
     return {
-        "company_name": primary.name,
-        "ticker": primary.ticker,
+        "company_name": primary_co.name,
+        "ticker": primary_co.ticker,
         "items": items,
         "has_data": True,
         "applied_class_filter": list(class_filter),
