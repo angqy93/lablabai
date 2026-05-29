@@ -393,6 +393,16 @@ class ScheduleConfig(SQLModel, table=True):
     )
     frequency_hours: int = Field(default=24)
     enabled: bool = Field(default=True)
+    # Optional clock-anchored daily cron. When both columns are set, the
+    # cron worker reschedules next_run_at to the next occurrence of
+    # HH:MM UTC instead of (now + frequency_hours). NULL means "use the
+    # legacy interval-based scheduling".
+    scheduled_hour_utc: int | None = Field(
+        default=None, sa_column=Column(Integer, nullable=True)
+    )
+    scheduled_minute_utc: int | None = Field(
+        default=None, sa_column=Column(Integer, nullable=True)
+    )
     last_run_at: datetime | None = Field(
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
     )

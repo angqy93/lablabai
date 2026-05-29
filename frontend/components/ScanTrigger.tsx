@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Play, Loader2 } from "lucide-react";
+import { Play, Loader2, Clock } from "lucide-react";
 
+import { api, startScanStream } from "@/lib/api";
 import type { CompanyMeta, RelationType, StartScanRequest } from "@/lib/types";
 
 interface Props {
@@ -20,6 +21,19 @@ const INTENSITY_DESCRIPTIONS: Record<StartScanRequest["intensity"], string> = {
   high: "Deep — maximum sources, most thorough.",
 };
 
+const KL_TZ = "Asia/Kuala_Lumpur";
+
+// Render the chosen UTC HH:MM as "HH:MM UTC (HH:MM KL)" so the user
+// can quickly sanity-check against local time. The KL conversion uses
+// a fixed +08:00 offset (KL doesn't observe DST).
+function utcLabel(hh: number, mm: number): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const utc = `${pad(hh)}:${pad(mm)} UTC`;
+  const klH = (hh + 8) % 24;
+  const kl = `${pad(klH)}:${pad(mm)} ${KL_TZ}`;
+  return `${utc} (${kl})`;
+}
+
 export function ScanTrigger({
   companyName,
   companyTicker,
@@ -29,9 +43,28 @@ export function ScanTrigger({
   const [intensity, setIntensity] = useState<StartScanRequest["intensity"]>(
     "high"
   );
-  const [keywords, setKeywords] = useState("");
+  // Default cron time: 09:00 KL = 01:00 UTC. Stored as separate
+  // hour + minute so the picker stays an integer pair (matches what
+  // the backend persists).
+  const [hourUtc, setHourUtc] = useState<number>(1);
+  const [minuteUtc, setMinuteUtc] = useState<number>(0);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const timeLabel = useMemo(() => utcLabel(hourUtc, minuteUtc), [hourUtc, minuteUtc]);
+
+  // <input type="time"> uses "HH:MM" — convert in/out.
+  const timeValue = useMemo(() => {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(hourUtc)}:${pad(minuteUtc)}`;
+  }, [hourUtc, minuteUtc]);
+
+  function onTimeChange(v: string) {
+    const [h, m] = v.split(":").map((x) => parseInt(x, 10));
+    if (!Number.isFinite(h) || !Number.isFinite(m)) return;
+    setHourUtc(Math.min(23, Math.max(0, h)));
+    setMinuteUtc(Math.min(59, Math.max(0, m)));
+  }
 
   async function start() {
     if (starting || !companyName) return;
@@ -41,10 +74,6 @@ export function ScanTrigger({
       company_name: companyName,
       company_ticker: companyTicker ?? null,
       intensity,
-      custom_keywords: keywords
-        .split(",")
-        .map((k) => k.trim())
-        .filter(Boolean),
       // H9: include relation_type per pick so the backend can route
       // each peer into its column (competitor / customer / supplier /
       // adjacent) without re-asking the ecosystem_agent.
@@ -57,14 +86,37 @@ export function ScanTrigger({
       // selection as the entire ecosystem (skip LLM discovery).
       use_picker_only: selectedCompanies.length > 0,
     };
-    // Stash the request so /scanning can pick it up & open the SSE there.
-    // (Streaming starts on the dedicated page so navigation doesn't drop it.)
     try {
-      sessionStorage.setItem("scan_request", JSON.stringify(body));
-    } catch {
-      /* sessionStorage can fail in private mode; non-fatal */
+      // 1. Save the daily cron time first so the watchlist row shows
+      //    the picked HH:MM UTC immediately.
+      try {
+        await api.setSchedule(companyName, hourUtc, minuteUtc);
+      } catch (e) {
+        // Non-fatal — let the scan launch even if the schedule save
+        // failed; user can retry from the watchlist.
+        console.warn("Failed to save cron schedule:", e);
+      }
+
+      // 2. Fire the scan SSE in the background. We deliberately do
+      //    NOT await stream completion — the backend keeps running
+      //    after the response body closes (FastAPI generator + the
+      //    safe_stream wrapper). The watchlist polls every 15s and
+      //    flips the status pill once the row is updated.
+      const resp = await startScanStream(body);
+      // Drain in the background to keep the connection alive for as
+      // long as the user has the tab open. Errors here just close
+      // the stream; the scan continues on the server.
+      void drainStream(resp).catch((e) => {
+        console.warn("SSE stream ended:", e);
+      });
+
+      // 3. Redirect to the watchlist — user will see Samsung's card
+      //    flip to "Running…" on the next poll.
+      router.push("/watchlist");
+    } catch (e) {
+      setError(String(e));
+      setStarting(false);
     }
-    router.push(`/scanning?company=${encodeURIComponent(companyName)}`);
   }
 
   return (
@@ -118,17 +170,16 @@ export function ScanTrigger({
 
         <div>
           <label
-            className="text-xs font-semibold uppercase tracking-wider"
+            className="text-xs font-semibold uppercase tracking-wider flex items-center gap-1.5"
             style={{ color: "var(--color-ink-muted)" }}
           >
-            Custom keywords (optional)
+            <Clock size={12} /> Daily cron time
           </label>
           <input
-            type="text"
-            value={keywords}
-            onChange={(e) => setKeywords(e.target.value)}
-            placeholder="e.g. chip shortage, tariff, HBM"
-            className="w-full mt-2 px-3 py-2 rounded-md text-sm"
+            type="time"
+            value={timeValue}
+            onChange={(e) => onTimeChange(e.target.value)}
+            className="w-full mt-2 px-3 py-2 rounded-md text-sm tabular-nums"
             style={{
               background: "var(--color-bg-card)",
               border: "1px solid var(--color-border-soft)",
@@ -136,10 +187,10 @@ export function ScanTrigger({
             }}
           />
           <p
-            className="text-[11px] mt-2"
+            className="text-[11px] mt-2 tabular-nums"
             style={{ color: "var(--color-ink-muted)" }}
           >
-            Comma-separated. Becomes sentiment-lens search terms.
+            Runs daily at {timeLabel}.
           </p>
         </div>
       </div>
@@ -179,4 +230,24 @@ export function ScanTrigger({
       ) : null}
     </section>
   );
+}
+
+// Read the SSE response stream to keep the connection open without
+// rendering anything. Returns once the server closes the stream.
+async function drainStream(resp: Response): Promise<void> {
+  if (!resp.body) return;
+  const reader = resp.body.getReader();
+  try {
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      const { done } = await reader.read();
+      if (done) return;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* noop */
+    }
+  }
 }

@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, ArrowRight, Plus, RefreshCcw } from "lucide-react";
+import { ArrowLeft, Plus, RefreshCcw } from "lucide-react";
 
 import { api } from "@/lib/api";
 import { getEcosystemSelection, setEcosystemSelection } from "@/lib/storage";
@@ -164,10 +164,12 @@ function EcosystemContent() {
     }));
   }
 
-  function proceed() {
+  // Persist the user's selection on every change so the dashboard
+  // picks it up when they later navigate there from the watchlist.
+  useEffect(() => {
+    if (!primaryName) return;
     setEcosystemSelection(primaryName, selection);
-    router.push(`/dashboard?company=${encodeURIComponent(primaryName)}`);
-  }
+  }, [primaryName, selection]);
 
   // G7: force ecosystem_agent to re-run; replaces all prior peers + reasons.
   async function rediscover() {
@@ -308,18 +310,8 @@ function EcosystemContent() {
         />
       </div>
 
-      <div className="h-24" aria-hidden="true" />
-      <div className="sticky bottom-4 mt-8 flex items-center justify-between card px-5 py-3">
-        <span className="text-sm" style={{ color: "var(--color-ink-muted)" }}>
-          {totalSelected} compan{totalSelected === 1 ? "y" : "ies"} selected
-        </span>
-        <button
-          onClick={proceed}
-          disabled={totalSelected === 0}
-          className="btn-primary flex items-center gap-2"
-        >
-          Continue to dashboard <ArrowRight size={14} />
-        </button>
+      <div className="mt-8 card px-5 py-3 text-sm" style={{ color: "var(--color-ink-muted)" }}>
+        {totalSelected} compan{totalSelected === 1 ? "y" : "ies"} selected — use Start scan above to launch.
       </div>
     </main>
   );
