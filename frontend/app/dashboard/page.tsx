@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ChevronDown, BookmarkCheck } from "lucide-react";
 
@@ -39,6 +39,17 @@ import { StockChart } from "@/components/StockChart";
 import { EmptyState } from "@/components/EmptyState";
 import { DatePicker } from "@/components/DatePicker";
 
+// Peer dashboard cache entry. Holds every fetch that the per-activeName
+// useEffects would otherwise re-fire when the user clicks a peer in the
+// sidebar. readacross is null for the primary itself (no peer pivot).
+interface PeerCacheEntry {
+  summary: SummaryResponse;
+  news: NewsResponse;
+  catalysts: CatalystsResponse | null;
+  signalMarkers: SignalFirstSeenItem[];
+  readacross: ReadacrossResponse | null;
+}
+
 function DashboardContent() {
   const router = useRouter();
   const sp = useSearchParams();
@@ -70,6 +81,21 @@ function DashboardContent() {
   // scheduled at HH:MM UTC" hint in the empty state when no snapshot
   // exists yet.
   const [watchlistEntry, setWatchlistEntry] = useState<WatchlistItem | null>(null);
+  // Peer dashboard cache. Once the primary snapshot resolves, all peer
+  // dashboards are fetched in the background and stashed here. Clicking
+  // a peer in the sidebar then renders instantly from cache instead of
+  // showing a skeleton + waiting for 4 round-trips.
+  //
+  // Key = peer name (case-sensitive, matches activeName in the URL).
+  // We use useRef so updates don't trigger re-renders — the per-effect
+  // cache lookups only run when activeName changes anyway, and the
+  // cache version counter (cacheVersion) wakes those effects up when
+  // the prefetch fills the cache.
+  const peerCacheRef = useRef<Map<string, PeerCacheEntry>>(new Map());
+  const [cacheVersion, setCacheVersion] = useState(0);
+  // True while the background prefetch is in flight. Currently unused
+  // for UI but handy if we ever want a "preloading peers…" indicator.
+  const prefetchingRef = useRef(false);
 
   const isPeerView = !!primaryName && activeName !== primaryName;
 
@@ -186,6 +212,83 @@ function DashboardContent() {
     };
   }, [primaryName]);
 
+  // Background prefetch of every peer's dashboard. Fires once the
+  // primary snapshot + ecosystem have resolved, in parallel for all
+  // peers. Stashes the results in peerCacheRef so switchTo() renders
+  // instantly when the user clicks a sidebar entry.
+  //
+  // We fetch the SAME four endpoints each per-activeName useEffect
+  // below fires: summary, news, catalysts, signalFirstSeen, readacross.
+  // Cache misses fall through to the existing on-click fetch paths,
+  // so a slow/failing prefetch doesn't break anything.
+  useEffect(() => {
+    if (!primaryName) return;
+    if (!ecosystem) return;
+    if (prefetchingRef.current) return;
+    const peerNames: string[] = [];
+    for (const arr of [
+      ecosystem.competitors,
+      ecosystem.customers,
+      ecosystem.suppliers,
+      ecosystem.adjacent,
+    ]) {
+      for (const c of arr) peerNames.push(c.name);
+    }
+    if (peerNames.length === 0) return;
+    prefetchingRef.current = true;
+    let cancelled = false;
+    (async () => {
+      const cache = peerCacheRef.current;
+      await Promise.all(
+        peerNames.map(async (name) => {
+          if (cancelled) return;
+          if (cache.has(name)) return;
+          try {
+            const [s, n, cats, marks, ra] = await Promise.all([
+              api.summary(name, primaryName).catch(() => ({
+                company_name: name,
+                ticker: null,
+                news_summary: ["", "", ""],
+                opportunity: null,
+                risk: null,
+                has_data: false,
+              } as SummaryResponse)),
+              api.news(name, { primary: primaryName }).catch(() => ({
+                company_name: name,
+                ticker: null,
+                items: [],
+                has_data: false,
+              } as NewsResponse)),
+              api.catalysts(name, 120).catch(() => null),
+              api.signalFirstSeen(name).catch(() => [] as SignalFirstSeenItem[]),
+              api.readacross(primaryName, name).catch(() => null),
+            ]);
+            if (cancelled) return;
+            cache.set(name, {
+              summary: s,
+              news: n,
+              catalysts: cats,
+              signalMarkers: marks,
+              readacross: ra,
+            });
+          } catch {
+            /* fall back to on-click fetch */
+          }
+        })
+      );
+      if (!cancelled) {
+        prefetchingRef.current = false;
+        // Bump version so any per-activeName effects that are watching
+        // for the cache re-evaluate.
+        setCacheVersion((v) => v + 1);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      prefetchingRef.current = false;
+    };
+  }, [primaryName, ecosystem]);
+
   // Load ecosystem once per primary.
   useEffect(() => {
     if (!primaryName) {
@@ -278,6 +381,14 @@ function DashboardContent() {
     if (!snapshotResolved && activeName === primaryName) return;
     // Skip when snapshot already populated markers for the primary view.
     if (snapshotLoaded && activeName === primaryName) return;
+    // Peer cache hit — no fetch needed.
+    if (activeName !== primaryName) {
+      const cached = peerCacheRef.current.get(activeName);
+      if (cached) {
+        setSignalMarkers(cached.signalMarkers);
+        return;
+      }
+    }
     let cancelled = false;
     api
       .signalFirstSeen(activeName)
@@ -286,13 +397,20 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName, primaryName, snapshotLoaded, snapshotResolved]);
+  }, [activeName, primaryName, snapshotLoaded, snapshotResolved, cacheVersion]);
 
   // Load the catalyst calendar for whichever company is in focus.
   useEffect(() => {
     if (!activeName) return;
     if (!snapshotResolved && activeName === primaryName) return;
     if (snapshotLoaded && activeName === primaryName) return;
+    if (activeName !== primaryName) {
+      const cached = peerCacheRef.current.get(activeName);
+      if (cached) {
+        setCatalysts(cached.catalysts);
+        return;
+      }
+    }
     let cancelled = false;
     api
       .catalysts(activeName, 120)
@@ -301,12 +419,17 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName, primaryName, snapshotLoaded, snapshotResolved]);
+  }, [activeName, primaryName, snapshotLoaded, snapshotResolved, cacheVersion]);
 
   // Load read-across whenever the user pivots to a peer.
   useEffect(() => {
     if (!isPeerView) {
       setReadacross(null);
+      return;
+    }
+    const cached = peerCacheRef.current.get(activeName);
+    if (cached) {
+      setReadacross(cached.readacross);
       return;
     }
     let cancelled = false;
@@ -317,7 +440,7 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [primaryName, activeName, isPeerView]);
+  }, [primaryName, activeName, isPeerView, cacheVersion]);
 
   // Reload summary + news whenever active company changes.
   useEffect(() => {
@@ -325,6 +448,16 @@ function DashboardContent() {
     if (!snapshotResolved && activeName === primaryName) return;
     // Snapshot populated summary/news for the primary view — skip refetch.
     if (snapshotLoaded && activeName === primaryName) return;
+    // Peer cache hit — render instantly.
+    if (activeName !== primaryName) {
+      const cached = peerCacheRef.current.get(activeName);
+      if (cached) {
+        setSummary(cached.summary);
+        setNews(cached.news);
+        setLoadingActive(false);
+        return;
+      }
+    }
     let cancelled = false;
     setLoadingActive(true);
     setSummary(null);
@@ -371,7 +504,7 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName, primaryName, snapshotLoaded, snapshotResolved]);
+  }, [activeName, primaryName, snapshotLoaded, snapshotResolved, cacheVersion]);
 
   // J7: filtered peer set used by BOTH the Sidebar and the EcosystemMap.
   // Source of truth:
