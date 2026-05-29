@@ -7,13 +7,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.engine import get_session
-from app.db.models import CompanyScan, NewsItem, Scan, ScheduleConfig
+from app.db.models import Company, CompanyScan, NewsItem, Scan, ScheduleConfig
 from app.db.repositories import find_company_by_name_or_alias
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -143,6 +143,15 @@ async def put_schedule(
 )
 async def wipe_company_history(
     name: str,
+    keep_on_watchlist: bool = Query(
+        default=False,
+        description=(
+            "When true, keep Company.cron_enabled and ScheduleConfig.enabled "
+            "as-is so the company stays on the watchlist. Default false: a "
+            "wiped company drops off the watchlist (same semantics as POST "
+            "/api/watchlist/{name}/remove)."
+        ),
+    ),
     session: AsyncSession = Depends(get_session),
 ):
     """Delete a company's scan history without removing the company itself.
@@ -155,15 +164,20 @@ async def wipe_company_history(
     Deletes (in this order):
       1. Scan rows where primary_id == company.id
          (cascades CompanyScan/NewsItem/Bottleneck/CompanyExposure/
-         DerivedExposure/DashboardSnapshot/Recommendation/SignalHistory
-         that reference those scans).
+         DerivedExposure/DashboardSnapshot/Recommendation that
+         reference those scans; SignalHistory.scan_id falls to NULL).
       2. Remaining CompanyScan rows where company_id == company.id
-         (the orphan peer rows with scan_id=NULL).
+         (orphan peer rows whose scan_id was already NULL).
       3. Remaining NewsItem rows where company_id == company.id.
+      4. Unless ?keep_on_watchlist=true: flip Company.cron_enabled=false
+         and ScheduleConfig.enabled=false so the now-empty company
+         doesn't linger on /api/watchlist.
 
-    Preserves the Company row, ScheduleConfig (cron anchor), EcosystemEdge
-    rows, and Catalyst rows. Returns a row-count summary so callers can
-    confirm what got removed.
+    Preserves the Company row itself, the ScheduleConfig clock anchor
+    (scheduled_hour_utc / scheduled_minute_utc — keeps the user's
+    picked time so re-enabling the watchlist later still honours it),
+    EcosystemEdge rows, and Catalyst rows. Returns a row-count summary
+    plus the post-wipe watchlist state.
     """
     co = await find_company_by_name_or_alias(session, name)
     if co is None:
@@ -182,10 +196,30 @@ async def wipe_company_history(
             delete(NewsItem).where(NewsItem.company_id == co.id)
         )
     ).rowcount or 0
+
+    # Watchlist cleanup. Mirrors POST /api/watchlist/{co}/remove so the
+    # demo doesn't end up with a long row of "scanned this once 3 weeks
+    # ago" entries on the watchlist after a series of wipes.
+    if not keep_on_watchlist:
+        co.cron_enabled = False
+        session.add(co)
+        sched = (
+            await session.execute(
+                select(ScheduleConfig).where(
+                    ScheduleConfig.primary_id == co.id
+                )
+            )
+        ).scalar_one_or_none()
+        if sched is not None and sched.enabled:
+            sched.enabled = False
+            session.add(sched)
+
     await session.commit()
     return {
         "primary": co.name,
         "scans_deleted": scans_deleted,
         "company_scans_deleted": cs_deleted,
         "news_items_deleted": news_deleted,
+        "cron_enabled": co.cron_enabled,
+        "kept_on_watchlist": keep_on_watchlist,
     }
