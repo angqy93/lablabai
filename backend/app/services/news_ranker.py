@@ -29,6 +29,31 @@ logger = logging.getLogger(__name__)
 MAX_NEWS_AGE_DAYS = 7
 
 
+# R3: legacy → canonical 5-lens mapping. Inline to avoid a circular import
+# with app.models.schemas at module load time.
+_LEGACY_LENS_TO_NEW: dict[str, str] = {
+    "social": "social",
+    "sentiment": "news",
+    "insider": "news",
+    "news": "news",
+    "technical": "industry",
+    "pricing": "industry",
+    "competitive": "industry",
+    "industry": "industry",
+    "financial": "fundamentals",
+    "fundamentals": "fundamentals",
+    "macro": "context",
+    "workforce": "context",
+    "context": "context",
+}
+
+
+def _normalise_lens_id_safe(value: Any) -> str:
+    if not value:
+        return ""
+    return _LEGACY_LENS_TO_NEW.get(str(value).lower(), str(value).lower())
+
+
 # Stop-word set for headline-keyword overlap (same idea as pipeline._extract_keywords).
 _STOP = {
     "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to", "for",
@@ -394,7 +419,8 @@ def rank_news(
                 "published_at": it["published_at"].isoformat() if it["published_at"] else None,
                 "age_label": _age_label(it["published_at"], it.get("date_raw")),
                 "direction": direction,
-                "lens_id": it["lens_id"],
+                # R3: collapse legacy 9-lens ids to canonical 5-lens ids.
+                "lens_id": _normalise_lens_id_safe(it["lens_id"]),
                 "importance_score": round(score, 4),
             }
         )

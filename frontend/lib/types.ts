@@ -438,6 +438,9 @@ export interface StartScanRequest {
   // H6: when true, skip ecosystem_agent on the backend and use
   // additional_companies as the entire ecosystem.
   use_picker_only?: boolean;
+  // R7 (v0.10.2): subset of 5 canonical lens ids to run. Omit / empty
+  // = all 5 lenses (backward compatible).
+  lenses?: string[];
 }
 
 export interface BriefBottleneck {

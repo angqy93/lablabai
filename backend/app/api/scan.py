@@ -275,8 +275,40 @@ async def trigger_scan(req: ScanRequest, request: Request):
             "message": f"Scraping {len(all_companies)} companies...",
         })
 
+        # R3: generate dynamic LLM queries once per company (for non-SOCIAL
+        # lenses only). Empty dict if the LLM is unreachable — static
+        # templates still fire so the scan never blocks on this.
+        from app.services.query_gen import generate_dynamic_queries, _normalise_requested_lenses
+        try:
+            enabled_lenses = _normalise_requested_lenses(req.lenses)
+            peer_pool = [c.name for c in all_companies]
+            dynamic_queries_by_company: dict[str, dict] = {}
+            for c in all_companies:
+                peers = [n for n in peer_pool if n != c.name][:5]
+                dyn = await generate_dynamic_queries(
+                    company_name=c.name,
+                    company_ticker=c.ticker,
+                    intensity=req.intensity,
+                    ecosystem_peers=peers,
+                    lenses=enabled_lenses,
+                )
+                if dyn:
+                    dynamic_queries_by_company[c.name] = dyn
+            logger.info(
+                "R3 dynamic queries generated for %d/%d companies",
+                len(dynamic_queries_by_company), len(all_companies),
+            )
+        except Exception as exc:  # pragma: no cover - never block on LLM
+            logger.warning("R3 dynamic-query generation failed: %s", exc)
+            dynamic_queries_by_company = {}
+
         scraped: list[dict] = []
-        async for result in scrape_all_companies(all_companies, req.intensity):
+        async for result in scrape_all_companies(
+            all_companies,
+            req.intensity,
+            requested_lenses=req.lenses,
+            dynamic_queries_by_company=dynamic_queries_by_company,
+        ):
             scraped.append(result)
             yield _sse("scrape_done", {
                 "company_name": result["company_name"],
@@ -284,6 +316,53 @@ async def trigger_scan(req: ScanRequest, request: Request):
                 "from_cache": result.get("from_cache", False),
                 "progress": f"{len(scraped)}/{len(all_companies)}",
             })
+
+        # ── Phase 2b (R4/R5/R6): Deep social-sentiment via Bright Data
+        # Datasets. Done in parallel across companies; failures degrade
+        # gracefully to SERP snippets so the scan never blocks here.
+        try:
+            from app.services.social_dataset import (
+                extract_reddit_urls, extract_x_urls,
+                collect_reddit_posts, collect_x_posts,
+                aggregate_social_data, format_social_for_prompt,
+            )
+
+            async def _collect_one(sd: dict) -> None:
+                results = sd.get("results") or []
+                r_urls = extract_reddit_urls(results)
+                x_urls = extract_x_urls(results)
+                if not r_urls and not x_urls:
+                    return
+                reddit_posts, x_posts = await asyncio.gather(
+                    collect_reddit_posts(r_urls),
+                    collect_x_posts(x_urls),
+                    return_exceptions=False,
+                )
+                social = aggregate_social_data(reddit_posts or [], x_posts or [])
+                block = format_social_for_prompt(social)
+                if block:
+                    sd["social_block"] = block
+                    sd["social_data"] = social
+                    logger.info(
+                        "R6 social block built for %s — reddit=%d x=%d",
+                        sd.get("company_name"),
+                        social["reddit"]["volume"],
+                        social["x"]["volume"],
+                    )
+
+            # Only run if dataset IDs are configured (defaults set, so this
+            # is always-on unless explicitly emptied in .env).
+            if (
+                settings.bright_data_reddit_dataset_id
+                or settings.bright_data_x_dataset_id
+            ):
+                yield _sse("phase", {
+                    "phase": "social_collect",
+                    "message": "Collecting deep social sentiment...",
+                })
+                await asyncio.gather(*[_collect_one(sd) for sd in scraped])
+        except Exception as exc:  # pragma: no cover - never block analysis
+            logger.warning("R4/R5/R6 social collection failed: %s", exc)
 
         # ── Phase 3: Signal Extraction (per company) ──
         yield _sse("phase", {

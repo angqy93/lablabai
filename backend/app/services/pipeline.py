@@ -284,8 +284,10 @@ async def scrape_company(
     company: Company,
     intensity: str = "high",
     ecosystem_peers: list[str] | None = None,
+    requested_lenses: list[str] | None = None,
+    dynamic_queries: dict | None = None,
 ) -> dict:
-    """Scrape one company across all lenses. Returns raw results dict."""
+    """Scrape one company across the selected lenses. Returns raw results dict."""
     cached = await get_cached(company.name)
     # B3 fix: pick freshness tier per-lens. We use "confirm" (12h) as the
     # canonical tier for daily scans — short enough for news to feel current,
@@ -309,6 +311,8 @@ async def scrape_company(
         intensity=intensity,
         ecosystem_peers=ecosystem_peers,
         search_name=company.search_name,
+        requested_lenses=requested_lenses,
+        dynamic_queries=dynamic_queries,
     )
     results = await execute_queries(queries)
     result_dicts = [r.model_dump() for r in results]
@@ -333,6 +337,8 @@ async def scrape_company(
 async def scrape_all_companies(
     companies: list[Company],
     intensity: str = "high",
+    requested_lenses: list[str] | None = None,
+    dynamic_queries_by_company: dict[str, dict] | None = None,
 ) -> AsyncIterator[dict]:
     """Scrape all companies in parallel, yielding each as it completes.
 
@@ -351,6 +357,8 @@ async def scrape_all_companies(
             return await scrape_company(
                 c, intensity,
                 ecosystem_peers=[n for n in peer_names if n != c.name],
+                requested_lenses=requested_lenses,
+                dynamic_queries=(dynamic_queries_by_company or {}).get(c.name),
             )
 
     tasks = {asyncio.create_task(_bounded(c)): c for c in companies}
@@ -398,6 +406,14 @@ async def extract_signals_for_company(scrape_data: dict) -> dict:
         f"Total results: {len(results)}\n\n"
         + "\n---\n".join(snippets)
     )
+
+    # R6: prepend deep social-sentiment data (Reddit + X posts/comments via
+    # Bright Data Datasets) when present. Empty string when collection was
+    # skipped or returned nothing — the analyst then falls back to SERP
+    # snippets for SOCIAL signals.
+    social_block = scrape_data.get("social_block") or ""
+    if social_block:
+        message += "\n\n--- " + social_block + "\n"
 
     # Change detection: load previous signals from cache
     cached = await get_cached(company_name)

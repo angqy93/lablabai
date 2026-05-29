@@ -26,6 +26,7 @@ from app.services.news_ranker import (
     aggregate_sentiment,
     rank_news,
 )
+from app.models.schemas import normalise_lens_id
 from app.services.summary_builder import build_summary
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
@@ -271,7 +272,7 @@ async def get_news(
                 "published_at": r.published_at.isoformat() if r.published_at else None,
                 "age_label": _age_from_published(r.published_at),
                 "direction": r.direction or "neutral",
-                "lens_id": r.lens_id or "unknown",
+                "lens_id": normalise_lens_id(r.lens_id) or "unknown",
                 "importance_score": r.importance_score or 0.0,
             }
             for r in rows

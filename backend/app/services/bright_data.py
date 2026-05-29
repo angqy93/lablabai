@@ -81,7 +81,7 @@ def _domain(url: str) -> str:
 async def serp_search(
     query: str,
     search_type: str = "news",
-    num_results: int = 10,
+    num_results: int = 5,
     time_range: str | None = None,
 ) -> list[dict]:
     """Search Google via Bright Data SERP API zone.
@@ -90,6 +90,10 @@ async def serp_search(
         time_range: Google tbs param — "d"=24h, "w"=week, "m"=month.
                     Defaults to "d" for news, None for web.
 
+    R3: num_results default 10 → 5; `site:` queries return 5 highly
+    relevant results, asking for 10 returns diminishing duplicates.
+    R3: tbs time filter now also applied to SERP_WEB (was: news only),
+    so SOCIAL queries with time_range="w" actually honour the week filter.
     M5: gated by _serp_sem so the SERP tier has its own concurrency
     bound independent of the slower article-fetch tier.
     """
@@ -99,6 +103,8 @@ async def serp_search(
         google_url = f"https://www.google.com/search?q={q_encoded}&tbm=nws&hl=en&gl=us&num={num_results}&tbs=qdr:{tbs}"
     else:
         google_url = f"https://www.google.com/search?q={q_encoded}&hl=en&gl=us&num={num_results}"
+        if time_range and time_range not in ("none", ""):
+            google_url += f"&tbs=qdr:{time_range}"
 
     sem = _get_serp_sem() if settings.bright_data_split_sems else None
     async def _do_post():
@@ -147,8 +153,9 @@ async def serp_search(
             seen.add(u)
             unique_urls.append(u)
 
-    # Return as a single result with raw content for the LLM to parse
-    return [{"raw_html": html, "raw_text": text, "article_urls": unique_urls[:10]}]
+    # Return as a single result with raw content for the LLM to parse.
+    # R3: cap at 5 (was 10) — matches the reduced num_results window.
+    return [{"raw_html": html, "raw_text": text, "article_urls": unique_urls[:5]}]
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +237,34 @@ async def browser_fetch(url: str) -> str:
     return await loop.run_in_executor(
         None, partial(_browser_fetch_sync, url, settings.bright_data_browser_wss)
     )
+
+
+# R3: paywall blocklist — Web Unlocker returns the paywall/subscribe
+# page for these domains, not the article body. Skip article scraping
+# (the SERP snippet still carries the headline + 300 chars from Google).
+PAYWALL_DOMAINS: frozenset[str] = frozenset({
+    "ft.com",
+    "bloomberg.com",
+    "digitimes.com",
+    "wsj.com",
+    "barrons.com",
+    "theinformation.com",
+    "seekingalpha.com",
+    "nytimes.com",
+})
+
+
+def _is_paywalled(url: str) -> bool:
+    """Return True if the URL belongs to a known paywalled domain."""
+    domain = _domain(url)
+    if domain in PAYWALL_DOMAINS:
+        return True
+    parts = domain.split(".")
+    if len(parts) > 2:
+        parent = ".".join(parts[-2:])
+        if parent in PAYWALL_DOMAINS:
+            return True
+    return False
 
 
 def _source_credibility(url: str) -> float:
@@ -351,7 +386,17 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
                 logger.warning("M5 article fetch failed for %s: %s", url, exc)
                 return None
 
-        target_urls = list(article_urls[:depth])
+        # R3: skip paywalled domains — the SERP snippet from those sites
+        # already carries the headline + lead paragraph; scraping returns
+        # a subscribe prompt that pollutes the analyst's context.
+        target_urls: list[str] = []
+        for u in article_urls:
+            if len(target_urls) >= depth:
+                break
+            if _is_paywalled(u):
+                logger.debug("Skipping paywalled URL: %s", u)
+                continue
+            target_urls.append(u)
         htmls = await asyncio.gather(*[_fetch_one(u) for u in target_urls])
         for url, html in zip(target_urls, htmls):
             if not html:

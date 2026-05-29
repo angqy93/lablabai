@@ -13,6 +13,7 @@ from app.db.models import (
     Bottleneck, Company, CompanyExposure, CompanyScan, Recommendation, Scan,
 )
 from app.db.repositories import find_company_by_name_or_alias
+from app.models.schemas import normalise_lens_id
 from app.services.evidence_resolver import resolve_signal_evidence
 from app.services.observability import signal_dropped
 
@@ -59,7 +60,7 @@ async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str,
                 lookup[sid] = {
                     "signal_id": sid,
                     "headline": sig.get("headline", ""),
-                    "lens_id": sig.get("lens_id", ""),
+                    "lens_id": normalise_lens_id(sig.get("lens_id", "")),
                     "direction": sig.get("direction", "neutral"),
                     "confidence": sig.get("confidence", 0),
                 }
@@ -82,7 +83,7 @@ async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str,
                 lookup[sid] = {
                     "signal_id": sid,
                     "headline": sig.get("headline", ""),
-                    "lens_id": lens_id,
+                    "lens_id": normalise_lens_id(lens_id),
                     "direction": sig.get("direction", "neutral"),
                     "confidence": sig.get("confidence", 0),
                 }

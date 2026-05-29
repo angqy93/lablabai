@@ -42,6 +42,17 @@ meta:
     age cutoff) and Phase 22.2 (Web Unlocker REST swap in
     browser_fetch). Phase 16.3 was re-surfaced and re-dropped on
     user reaffirmation of "always allow stacking".
+    `v0102_plan:` (2026-05-29) is the second-pass Agent & Scraping
+    Improvement Plan. Adds R1 (Phase 19.1 — /api/news side of the
+    age cutoff, superset of Q1), R2 (Phase 19.3 — snippet in
+    NewsTable), R3 (Phase 21 — consolidate 9→5 lenses + dynamic
+    LLM-generated queries + reduce result counts + paywall skip),
+    R4 (Phase 20.1 — Reddit Dataset deep sentiment), R5 (Phase 20.2
+    — X Dataset deep sentiment), R6 (Phase 20.3 — unified social
+    pipeline + source weight bump), R7 (Phase 23 — lens picker UI +
+    dashboard intelligence redesign). See `v0102_dropped_proposals:`
+    for items in the message brief that overlap existing SPEC
+    entries and were therefore not duplicated.
     `v07_plan:` is pre-materialized dashboard snapshots + multi-day
     history navigation (J1-J7). SHIPPED 2026-05-28; see `v07_shipped:`
     for the per-feature summary and what got tested via Playwright.
@@ -5790,3 +5801,613 @@ v0101_quick_fixes:
       No change to api/scan.py. This block exists solely to record
       that the contradiction was surfaced, reviewed, and resolved in
       favour of the existing behaviour.
+
+# ===========================================================================
+# v0.10.2 PLAN — second-pass Agent & Scraping Improvement Plan (2026-05-29)
+# Source: Downloads/message.txt. Adds news quality (R1, R2), lens
+# consolidation + dynamic queries (R3), deep social sentiment via Bright Data
+# Datasets (R4-R6), and the matching front-end lens picker / intelligence
+# redesign (R7). Implementation order:  R1 → R2 → R3 → R7 → R4 → R5 → R6.
+# R4/R5/R6 depend on R3 (new SOCIAL lens supplies the SERP URLs the Dataset
+# APIs consume). R7 depends on R3 (5-lens names + lens enum). R1 builds on
+# v0101 Q1 (ranker-side cutoff) and adds the API-side cutoff.
+# ===========================================================================
+v0102_plan:
+
+  R1_news_api_age_cutoff_and_latest_scan:
+    priority: P0
+    estimated_hours: 0.5
+    title: GET /api/news defaults to latest scan + max_age_days query param (Phase 19.1)
+    depends_on: [Q1_news_age_cutoff]
+    spec: |
+      # PROBLEM (verified)
+      v0101 Q1 added a 7-day cutoff inside services/news_ranker.rank_news
+      so freshly-ranked items are filtered at write time. It also added
+      a `max_age_days` query param to GET /api/news, AND the default-
+      latest-scan behaviour. So Q1 already covers the bulk of what
+      Phase 19.1 in the source brief asks for.
+      What is NOT yet covered is the explicit confirmation in SPEC that
+      both halves landed and that `?scan_id=<old>` continues to bypass
+      the latest-scan default. R1 exists as the documented superset of
+      Q1: any future regression here is owned by R1, not Q1.
+
+      # DECISION
+      No new code unless the audit below finds a gap. R1 is the SPEC
+      anchor that Phase 19.1 from the source brief is satisfied by
+      Q1's two-sided implementation:
+        - services/news_ranker.py — MAX_NEWS_AGE_DAYS=7 hard cutoff
+          before scoring (items with published_at == None pass)
+        - api/dashboard.py GET /api/news/{primary}:
+            * scan_id defaults to the latest Scan for the primary
+              (was: all scans across history)
+            * new query param `max_age_days` (default 7, range 0-365);
+              filter is `published_at IS NULL OR published_at >= cutoff`
+            * `?scan_id=<explicit>` still scopes to that scan and
+              skips the latest-scan default
+
+      # AUDIT CHECKLIST (run before claiming R1 done)
+      1. grep dashboard.py for `max_age_days` — must see the query
+         param + Pydantic validation.
+      2. Open /api/news/NVIDIA without args → response should be
+         filtered to latest scan and items < 7 days old.
+      3. /api/news/NVIDIA?max_age_days=0 → cutoff disabled (debug).
+      4. /api/news/NVIDIA?scan_id=<old> → returns that scan's items
+         even if older than 7 days (explicit override).
+
+      # ACCEPTANCE
+      - All 4 audit-checklist items pass.
+      - No new code if the audit passes. If a step fails, file a
+        sub-ticket under R1 with the specific gap.
+
+      # FILES AFFECTED
+      - backend/app/api/dashboard.py (verify; patch only if audit fails)
+      - backend/app/services/news_ranker.py (verify; patch only if audit fails)
+
+  R2_news_table_snippet:
+    priority: P1
+    estimated_hours: 0.5
+    title: Show 2-line snippet under each NewsTable headline (Phase 19.3)
+    spec: |
+      # PROBLEM
+      Backend already returns `snippet` per news item (Google's 200-300
+      char SERP snippet). The NewsTable UI renders only `headline` and
+      `source · age_label`. Users must click into each article to see
+      what it covers.
+
+      # DECISION
+      In frontend/components/NewsTable.tsx, render `it.snippet` as a
+      muted 2-line clamp directly under the headline link:
+          <a className="text-sm hover:underline">{it.headline}</a>
+          {it.snippet && (
+            <p className="text-xs mt-0.5 line-clamp-2"
+               style={{ color: "var(--color-ink-muted)" }}>
+              {it.snippet}
+            </p>
+          )}
+      Tailwind's `line-clamp-2` already works (the @tailwindcss/postcss
+      package ships the line-clamp utility). Verify the news item type
+      in lib/types.ts exposes `snippet?: string`. If not, add it.
+
+      # ACCEPTANCE
+      - News rows on a scanned company show headline + 2 lines of
+        snippet text below it, dim grey.
+      - Rows without a snippet (rare) render unchanged (no empty
+        space).
+      - Row height stays compact; long snippets do not blow up the
+        list layout.
+
+      # FILES AFFECTED
+      - frontend/components/NewsTable.tsx (render snippet under headline)
+      - frontend/lib/types.ts (add `snippet?: string` if missing)
+
+  R3_lens_consolidation_9_to_5_plus_dynamic_queries:
+    priority: P0
+    estimated_hours: 6.0
+    title: Consolidate 9→5 lenses + dynamic LLM-generated queries + paywall skip (Phase 21)
+    spec: |
+      # PROBLEM
+      services/query_gen.py currently exposes 9 LensID values
+      (SOCIAL, SENTIMENT, INSIDER, TECHNICAL, PRICING, COMPETITIVE,
+      WORKFORCE, FINANCIAL, MACRO) with 62 hardcoded query templates
+      and 6 BROWSER targets, all broken on Windows (M6
+      thread-affinity). High intensity fires ~81 SERP queries per
+      company and asks Google for 10 results each (810 results), of
+      which the article scrape loop tries ~324 fetches. Many lenses
+      overlap (SENTIMENT/INSIDER both cover institutional moves;
+      TECHNICAL/PRICING/COMPETITIVE all target industry operations).
+      The Web Unlocker also wastes calls on paywalled domains that
+      return only headline + subscribe prompt.
+
+      # DECISION — consolidate to 5 lenses with hybrid static/dynamic queries
+      New LensID enum (5 values):
+          SOCIAL        — URL discovery only (feeds R4/R5)
+          NEWS          — analyst ratings, institutional moves, press
+          INDUSTRY      — production, pricing, market share, competition
+          FUNDAMENTALS  — earnings, guidance, filings, stock data
+          CONTEXT       — macro policy, trade, workforce, executive moves
+      Tier mapping (preserved):
+          SOCIAL, NEWS         → EARLY
+          INDUSTRY             → CONFIRM
+          FUNDAMENTALS, CONTEXT → STRUCTURAL
+
+      Static query templates (~12 total):
+        SOCIAL (2, URL discovery only, time=week):
+          site:reddit.com "{company}"
+          site:x.com "{company}"
+        NEWS (3, time=24h except SA=week):
+          site:reuters.com "{company}"
+          site:cnbc.com "{company}"
+          site:seekingalpha.com "{ticker}"
+        INDUSTRY (2, time=none):
+          site:semianalysis.com "{company}"
+          site:trendforce.com "{company}"
+        FUNDAMENTALS (2, time=24h / month):
+          site:finance.yahoo.com "{ticker}"
+          site:businesswire.com "{company}"
+        CONTEXT (2, time=month / 24h):
+          site:prnewswire.com "{company}"
+          site:linkedin.com/jobs "{company}"
+
+      Dynamic queries — one LLM call before SERP fires:
+        DYNAMIC_QUERY_PROMPT generates `n` queries per non-SOCIAL lens
+        where n is determined by intensity (low=1, medium=2, high=3).
+        Prompt receives: company, ticker, lens name + description,
+        ecosystem peers, recent_signals_summary. Output: plain queries,
+        one per line, double-quoted brand names, time/quarter context
+        included. Cost ~$0.001 per scan. SOCIAL lens is excluded from
+        dynamic generation (URL discovery only; Phase 20 owns the
+        analysis).
+
+      Total query volume:
+          low    ~14  (was 45)
+          medium ~18  (was 63)
+          high   ~22  (was 81)
+
+      Result count + scrape depth:
+        - services/bright_data.py serp_search: default num_results 10→5
+        - services/bright_data.py article_urls cap 10→5
+        - services/bright_data.py serp_search: add tbs time filter to
+          SERP_WEB queries (currently applied only to SERP_NEWS) — so
+          `site:reddit.com` with time_range="w" actually honours the
+          week filter
+        - services/query_gen.py serp_depth: {low:1, medium:2, high:2}
+          (was {low:3, medium:3, high:4})
+
+      Paywall skip list:
+        services/bright_data.py adds PAYWALL_DOMAINS frozenset
+        (ft.com, bloomberg.com, digitimes.com, wsj.com, barrons.com,
+        theinformation.com, seekingalpha.com, nytimes.com) and
+        _is_paywalled(url) helper (matches domain + parent domain).
+        The article scrape loop skips paywalled URLs (logs at DEBUG,
+        continues). SERP snippet for those URLs is still kept — it
+        contains the headline + 300 chars from Google which is what
+        the analyst LLM uses anyway.
+
+      Legacy lens migration:
+        Old signals in DB carry lens_id values "sentiment", "insider",
+        "technical", "pricing", "competitive", "financial", "macro",
+        "workforce". Add LEGACY_LENS_MAP (backend + frontend mirror in
+        R7) so brief.py / dashboard.py group these correctly:
+            sentiment, insider           → news
+            technical, pricing, competitive → industry
+            financial                    → fundamentals
+            macro, workforce             → context
+            social                       → social
+        No DB rewrite — map at read time.
+
+      SOURCE_WEIGHTS updates:
+        - Remove dropped sites: youtube.com, stocktwits.com,
+          news.ycombinator.com, teamblind.com, jobstreet.com
+        - Bump reddit.com 0.50→0.75 and x.com 0.45→0.75 (Phase 20
+          will provide full post + comment + engagement data, which
+          justifies the higher credibility weight; the bump must
+          land in R3 since R3 ships before R4/R5)
+
+      # ACCEPTANCE
+      - LensID enum has exactly 5 values: SOCIAL, NEWS, INDUSTRY,
+        FUNDAMENTALS, CONTEXT.
+      - generate_queries() returns ~14 / ~18 / ~22 ScrapeQuery items
+        for low / medium / high intensity respectively.
+      - Dynamic queries appear in scan logs (one LLM call, ~200 tokens
+        output, <1s wall-clock with gpt-5.4-mini).
+      - SERP results per query log line shows 5, not 10.
+      - article scrape loop skip lines appear for at least one
+        paywalled domain (ft.com, bloomberg.com, etc.) on a real scan.
+      - SERP_WEB queries fired with time_range="w" actually hit
+        Google with &tbs=qdr:w in the URL.
+      - Old scans display correctly: legacy lens_id values render under
+        their new bucket via LEGACY_LENS_MAP.
+
+      # ROLLBACK
+      - .env LENS_DYNAMIC_QUERIES=false skips the LLM call and uses
+        static-only (~12 queries total — matches the lower bound).
+      - The LegacyLensMap is read-only and append-only; rollback to
+        the 9-lens code only requires reverting query_gen.py +
+        schemas.py.
+
+      # FILES AFFECTED
+      - backend/app/models/schemas.py (LensID enum 9→5; LENS_TIER
+        mapping; add LEGACY_LENS_MAP)
+      - backend/app/services/query_gen.py (replace QUERY_TEMPLATES,
+        add generate_dynamic_queries(), update SOURCE_WEIGHTS, reduce
+        serp_depth)
+      - backend/app/services/bright_data.py (num_results default 10→5,
+        article_urls cap 10→5, tbs filter for SERP_WEB,
+        PAYWALL_DOMAINS + _is_paywalled())
+      - backend/app/agents/agent.py (analyst_agent prompt: new 5-lens
+        names; SOCIAL_SENTIMENT placeholder section that R6 will fill)
+      - backend/app/api/brief.py (signal grouping uses LEGACY_LENS_MAP)
+      - backend/app/api/scan.py (call generate_dynamic_queries() before
+        SERP phase)
+      - backend/app/api/dashboard.py (legacy lens_id mapping where
+        signals/news are bucketed)
+      - backend/app/core/config.py (new bright_data_unlocker_zone is
+        already shipped via Q2; verify present)
+
+  R4_reddit_dataset_deep_sentiment:
+    priority: P1
+    estimated_hours: 4.0
+    title: Reddit Dataset API — full post bodies + top comments (Phase 20.1)
+    depends_on: [R3_lens_consolidation_9_to_5_plus_dynamic_queries]
+    spec: |
+      # PROBLEM
+      Current Reddit "sentiment" is fake: a `site:reddit.com` SERP
+      returns 5-10 Google result titles (160-char snippets) and the
+      analyst LLM is asked to extract sentiment from headlines. Real
+      Reddit sentiment lives in post bodies + comments + vote scores.
+
+      # DECISION — Bright Data Dataset v3
+      Pipeline: SOCIAL lens SERP discovers Reddit post URLs (R3) →
+      Reddit Posts Dataset API collects structured posts + comments.
+
+      API: POST https://api.brightdata.com/datasets/v3/scrape
+        ?dataset_id=gd_lvz8ah06191smkebj4&notify=false&include_errors=true
+        body: {"input": [{"url": "https://reddit.com/r/.../comments/..."}, ...]}
+      Cost: ~$1.50 / 1000 records.
+
+      URL filtering — only feed URLs that match
+        reddit.com/r/<sub>/comments/<id>/...
+      so we don't waste records on subreddit landing pages.
+
+      Response handling — APIs return EITHER 200 sync OR 202 async
+      depending on volume/load. One trigger_and_collect() helper:
+        - 200: data is in response body, parse and return
+        - 202: poll GET /datasets/v3/snapshot/{snapshot_id} every 5s
+          for max 12 attempts (60s total); if timeout → fall back to
+          SERP snippets (no crash)
+        - 400: log warning, skip URL, continue with rest
+        - 401/403: log error, abort social, fall back to SERP snippets
+        - 429: wait 10s, retry once; still 429 → fall back
+        - 500+: backoff 5s, retry once; still failing → fall back
+
+      Post-processing: each returned post has `comments[]` with text
+      + upvotes. Trim to top 5 by upvotes in our backend code (the
+      Posts dataset already returns comments — there is NO separate
+      comments dataset that works; gd_lvzdpsdlw09j6t702 is broken
+      with 403 on the Reddit .json endpoint).
+
+      Data storage: collected posts are held in-memory during the
+      scan and formatted into a SOCIAL_SENTIMENT text block for the
+      analyst LLM. The signals the LLM extracts are persisted to
+      CompanyScan.extracted_signals as usual with lens_id="social".
+      NO separate table for the raw posts.
+
+      # ACCEPTANCE
+      - Reddit dataset is hit only when SOCIAL lens fires (R3).
+      - At most 10 post URLs per company (1 SERP page).
+      - Sync + async both work — exercise via a real scan.
+      - Top 5 comments by upvotes appear in the analyst prompt.
+      - If the API returns 401/403 or times out, scan continues with
+        the existing SERP snippets (no exception leaks to the user).
+
+      # FILES AFFECTED
+      - backend/app/services/social_dataset.py (NEW — extract_reddit_urls(),
+        trigger_and_collect(), poll_snapshot())
+      - backend/app/api/scan.py (fire after SERP results, collect before
+        LLM analysis)
+      - backend/app/core/config.py (add bright_data_reddit_dataset_id
+        with default gd_lvz8ah06191smkebj4)
+      - backend/.env.example (BRIGHT_DATA_REDDIT_DATASET_ID)
+
+  R5_x_dataset_deep_sentiment:
+    priority: P1
+    estimated_hours: 2.0
+    title: X (Twitter) Dataset API — full tweets + engagement (Phase 20.2)
+    depends_on: [R3_lens_consolidation_9_to_5_plus_dynamic_queries,
+                 R4_reddit_dataset_deep_sentiment]
+    spec: |
+      # PROBLEM
+      Same as R4 for X: SERP snippet headlines, no engagement data,
+      no reply text. And x.com/search?q=... is behind a login wall —
+      Web Unlocker returns 321 bytes (empty). There is no keyword-
+      search Dataset for X. The only path is SERP → collect by tweet
+      URL.
+
+      # DECISION
+      Pipeline: SOCIAL lens SERP discovers x.com/.../status/... URLs
+      (R3) → X Posts Dataset API collects structured tweets.
+
+      API: POST https://api.brightdata.com/datasets/v3/scrape
+        ?dataset_id=gd_lwxkxvnf1cynvib9co&notify=false&include_errors=true
+      Cost: ~$1.50 / 1000 records.
+
+      URL filtering — only x.com/*/status/<id> URLs (or
+      twitter.com/*/status/<id>). Skip profile pages and search URLs.
+
+      Response handling: reuse R4's trigger_and_collect() — same
+      sync(200) / async(202) pattern, same 60s polling, same
+      fall-back-to-SERP-snippets on failure.
+
+      Data fields returned per tweet: description (full text),
+      likes/replies/reposts/views/bookmarks/quotes, user_posted +
+      followers + is_verified + verification_type (blue/gold),
+      photos[]/videos[]/tagged_users[]/hashtags[]. Reply *counts* are
+      returned; reply *text content* is NOT. The analyst prompt
+      should not be asked to opine on reply sentiment for X.
+
+      Data storage: same in-memory + analyst prompt + persisted
+      signals pattern as R4. No new tables.
+
+      # ACCEPTANCE
+      - Only tweet-status URLs are fed to the dataset (profile and
+        search URLs filtered out at extract_x_urls()).
+      - At most 10 tweet URLs per company.
+      - SOCIAL signals from X appear with lens_id="social" in
+        CompanyScan.extracted_signals.
+      - All failure paths fall back to SERP snippets without crashing
+        the scan.
+
+      # FILES AFFECTED
+      - backend/app/services/social_dataset.py (add extract_x_urls(),
+        reuse trigger_and_collect())
+      - backend/app/api/scan.py (fire X dataset alongside Reddit
+        dataset after SERP)
+      - backend/app/core/config.py (add bright_data_x_dataset_id with
+        default gd_lwxkxvnf1cynvib9co)
+      - backend/.env.example (BRIGHT_DATA_X_DATASET_ID)
+
+  R6_unified_social_sentiment_pipeline:
+    priority: P1
+    estimated_hours: 1.5
+    title: Merge Reddit + X into a single SOCIAL_SENTIMENT analyst input (Phase 20.3)
+    depends_on: [R4_reddit_dataset_deep_sentiment,
+                 R5_x_dataset_deep_sentiment]
+    spec: |
+      # PROBLEM
+      R4 and R5 collect structured posts but each ships an isolated
+      input section to the analyst. The analyst prompt should see a
+      single "SOCIAL_SENTIMENT" block with both platforms, weighted
+      consistently, so it can produce real bullish/bearish verdicts
+      with cross-platform evidence.
+
+      # DECISION
+      Build a small in-memory aggregator in services/social_dataset.py:
+        social_data = {
+            "reddit": {
+                "posts": [...trimmed posts w/ top-5 comments...],
+                "comment_sentiment": <pre-summarised by LLM? or empty>,
+                "volume": len(posts),
+                "avg_score": <avg upvotes>,
+            },
+            "x": {
+                "posts": [...tweets...],
+                "reply_sentiment": <counts only — no text>,
+                "volume": len(tweets),
+                "avg_likes": <avg engagement>,
+            },
+        }
+
+      Feed this as a SOCIAL_SENTIMENT section in the analyst prompt —
+      separate from the existing news / SERP article inputs. The
+      analyst already has a placeholder slot from R3.
+
+      SOURCE_WEIGHTS bump already lands in R3 (reddit 0.50→0.75,
+      x.com 0.45→0.75). No additional weight changes here — R3
+      bumped them precisely so the analyst trusts the deeper data.
+
+      # ACCEPTANCE
+      - Analyst prompt for a real scan contains both `reddit.posts`
+        and `x.posts` arrays under a SOCIAL_SENTIMENT heading.
+      - When only one platform returns data, the prompt still
+        compiles cleanly (the missing platform shows as empty list).
+      - Extracted signals tagged lens_id="social" carry sources
+        spanning both platforms — verifiable via the brief's
+        supporting_signals.
+
+      # FILES AFFECTED
+      - backend/app/services/social_dataset.py (aggregator function)
+      - backend/app/agents/agent.py (analyst_agent SOCIAL_SENTIMENT
+        section consumes both platforms; final wording)
+      - backend/app/api/scan.py (call aggregator after R4+R5 collect)
+
+  R7_lens_picker_ui_and_dashboard_intelligence_redesign:
+    priority: P1
+    estimated_hours: 5.0
+    title: Lens picker in ScanTrigger + dashboard intelligence section with 5-lens labels (Phase 23)
+    depends_on: [R3_lens_consolidation_9_to_5_plus_dynamic_queries]
+    spec: |
+      # PROBLEM
+      1. No lens control — every scan fires all lenses. A trader who
+         doesn't need CONTEXT/macro signals still pays for them.
+      2. MasterBrief / EvidenceChip / ReadacrossPanel render raw
+         lens_id strings ("financial", "sentiment", "insider") as
+         badges. After R3 these are stale and users see unstyled tags.
+      3. ScanTrigger custom-keywords helper text says "Becomes
+         sentiment-lens search terms" — wrong after R3.
+
+      # DECISION — 5 sub-deliverables
+
+      ## R7.a — lens-config shared module (frontend)
+      New frontend/lib/lens-config.ts:
+        LENS_CONFIG: Record<string, { label, icon, color }>
+          social       💬 #8B5CF6 purple
+          news         📰 #3B82F6 blue
+          industry     🏭 #F59E0B amber
+          fundamentals 📊 #10B981 green
+          context      🌍 #EF4444 red
+        LEGACY_LENS_DISPLAY: maps 9 old ids → 5 new (mirror of R3's
+          backend LEGACY_LENS_MAP)
+        getLensDisplay(id) — looks up, falls back to grey 🔍 badge.
+
+      ## R7.b — lens picker in ScanTrigger
+      Below the intensity picker, above keywords:
+        <label>Analysis Lenses</label>
+        5 chip-style toggle buttons (active default).
+        - Click toggles set membership.
+        - Block deselect if it would leave 0 lenses (must keep ≥1).
+        - Helper text: "Deselect lenses you don't need to save API
+          calls and speed up the scan."
+      Add `lenses?: string[]` to StartScanRequest in lib/types.ts and
+      Python ScanRequest. Backend filters QUERY_TEMPLATES in
+      generate_queries() — if `lenses` is None, run all. Backward
+      compatible.
+
+      ## R7.c — replace raw lens_id badges with styled badges
+      MasterBrief.tsx, EvidenceChip.tsx, ReadacrossPanel.tsx,
+      CatalystStrip.tsx, DiffBanner.tsx, NewsTable.tsx all render
+      raw lens_id strings today. Replace each call site with
+      getLensDisplay(s.lens_id) — colored chip with icon + label.
+
+      ## R7.d — lens filter tabs in MasterBrief
+      Above the 4-column grid, add tabs: All | 💬 Social | 📰 News |
+      🏭 Industry | 📊 Fundamentals | 🌍 Context. Tabs are derived
+      from the set of lens_ids actually present in
+      data.bottlenecks[].supporting_signals (only show tabs with
+      data). Click filters bottlenecks to those whose supporting
+      signals include the chosen lens. "All" resets.
+
+      ## R7.e — fix stale text
+      ScanTrigger custom-keywords helper text:
+        "Becomes sentiment-lens search terms" → "Added to all
+        selected lens queries."
+
+      # STOCKCHART MARKER COLORS (optional, low-cost)
+      StockChart.tsx signal markers map lens_id → LENS_CONFIG.color.
+      If a marker carries a legacy lens_id, LEGACY_LENS_DISPLAY
+      resolves it first.
+
+      # UNCHANGED
+      - SummaryCards: narrative_agent produces summary text without
+        lens filtering — no UI change.
+      - PeerImpactMap: no lens_id field — no UI change.
+      - MasterBriefSkeleton: loading state, no data.
+
+      # ACCEPTANCE
+      - ScanTrigger shows 5 active lens chips by default; deselecting
+        4 then submitting hits POST /api/scan with
+        `lenses: ["news"]` (verified via DevTools network tab).
+      - Backend log shows query_gen filtered to just the selected
+        lens(es); query count drops accordingly.
+      - MasterBrief renders colored lens badges (not raw text) on
+        a fresh scan AND on an old scan (legacy lens_id → mapped
+        through LEGACY_LENS_DISPLAY).
+      - Lens filter tabs appear only for lenses that have signals;
+        clicking a tab narrows the grid.
+      - ScanTrigger helper text no longer mentions "sentiment-lens".
+
+      # FILES AFFECTED
+      - frontend/lib/lens-config.ts (NEW)
+      - frontend/lib/types.ts (`lenses?: string[]` on StartScanRequest)
+      - frontend/components/ScanTrigger.tsx (lens picker + helper text)
+      - frontend/components/MasterBrief.tsx (badges + filter tabs)
+      - frontend/components/EvidenceChip.tsx (badge)
+      - frontend/components/ReadacrossPanel.tsx (badge)
+      - frontend/components/CatalystStrip.tsx (badge per catalyst)
+      - frontend/components/DiffBanner.tsx (badge in change descriptions)
+      - frontend/components/NewsTable.tsx (badge between source and headline)
+      - frontend/components/StockChart.tsx (marker colors by lens)
+      - backend/app/models/schemas.py (ScanRequest.lenses)
+      - backend/app/services/query_gen.py (filter QUERY_TEMPLATES by
+        requested_lenses arg)
+      - backend/app/api/scan.py (pass lenses through to generate_queries)
+
+# v0.10.2 execution order
+v0102_priority_order:
+  fast_wins:
+    - R1 verify /api/news cutoff + latest-scan default (0.5h)
+    - R2 NewsTable snippet line-clamp (0.5h)
+  core_refactor:
+    - R3 lens consolidation 9→5 + dynamic queries + paywall skip (6.0h)
+  dataset_apis:
+    - R4 Reddit Dataset deep sentiment (4.0h)
+    - R5 X Dataset deep sentiment (2.0h)
+    - R6 unified SOCIAL_SENTIMENT prompt block (1.5h)
+  frontend:
+    - R7 lens picker + dashboard intelligence redesign (5.0h)
+
+v0102_dropped_proposals:
+  rationale: |
+    The source message brief lists 12+ phases. R1-R7 above adopt the
+    7 that are net-new. The rest overlap items already shipped or
+    explicitly scoped/dropped in earlier SPEC blocks. Listing them
+    here keeps the cross-reference in one place.
+  phase_8_brief_caching: |
+    DROPPED previously (v09_dropped_proposals.phase_8_brief_caching).
+    v0.7 J1 DashboardSnapshot covers the read path; a separate
+    brief_cache JSON column would duplicate the optimisation. No
+    change in v0102.
+  phase_10_11_full_two_phase_pipeline: |
+    PARTIALLY ADDRESSED. Q2 (v0101) shipped the REST swap in
+    browser_fetch. M5 (v010) splits the SERP/article semaphores. The
+    larger ArticleQueue table + crash-recovery + two-phase pipeline
+    described in the source message remains DEFERRED — the planned
+    refactor is now noted as ineligible until M5 ships and we measure
+    the real bottleneck. Revisit once R3+M5 land and we have wall-
+    clock data.
+  phase_13_frontend_parallel_calls: |
+    DROPPED previously (v09_dropped_proposals.phase_13_frontend_parallel_calls).
+    J5 already replaced the waterfall with a single
+    /api/dashboard/{company} snapshot read. No change in v0102.
+  phase_14_responsive_grids_etc: |
+    Most 14.x items shipped in v0.9 (responsive grids, StockChart
+    ResizeObserver, MasterBriefSkeleton, empty-state copy). The few
+    leftovers (14.1 sidebar w-full, 14.2 responsive padding, 14.5
+    disabled-button affordances, 14.7 CatalystStrip min-widths) are
+    LOW priority backlog items — left in the source message's
+    "Identified But Non-Critical" list. Not promoted to v0102.
+  phase_16_2_llm_timeout_raises: |
+    DROPPED previously (v09_dropped_proposals.phase_16_2_llm_timeout_raises).
+    Conflicts with J8's intentional "swallow CancelledError, return ''"
+    behaviour. No change in v0102.
+  phase_16_3_block_duplicate_scans: |
+    DROPPED for the third time. v0101 Q3 already records the second
+    drop; user reaffirmed "always allow stacking" on 2026-05-29.
+  phase_17_1_admin_token_default: |
+    DROPPED previously. Demo intentionally runs without auth.
+  phase_17_3_rate_limiting: |
+    DEFERRED in v0.10 M3 (in-memory token bucket). Source message's
+    slowapi-based proposal is functionally equivalent; M3 is the SPEC
+    anchor.
+  phase_17_4_error_sanitisation: |
+    DEFERRED in v0.10 M2. Source message's `_safe_error_message()`
+    pattern is satisfied by M2's `safe_error()` helper. M2 is the
+    SPEC anchor.
+  phase_18_1_health_check_llm: |
+    PARTIALLY SHIPPED. DB SELECT 1 health check is in place. LLM
+    connectivity check is intentionally skipped to avoid spending
+    LLM budget on health probes. No change in v0102.
+  phase_18_2_request_logging: |
+    DEFERRED in v0.10 M1 (per-request UUID + X-Request-ID header).
+    M1 is the SPEC anchor.
+  phase_18_3_low_confidence_signal_log: |
+    DEFERRED in v0.10 M4 (signal_dropped structured logger). M4 is
+    the SPEC anchor.
+  phase_19_2_show_date_in_news_list: |
+    NO-OP. The age_label column already renders in NewsTable; the
+    real fix was 19.1 (hard age cutoff) which is owned by Q1 + R1.
+  phase_19_4_blocked_sites: |
+    NO-OP. Web Unlocker (Q2) already bypasses Cloudflare/Akamai/etc
+    on the article path. R3's paywall-skip handles the remaining
+    "site returns subscribe prompt" case.
+  phase_22_1_quick_age_cutoff: |
+    SHIPPED as Q1 (v0101). R1 supersedes Q1 as the documented owner
+    of the /api/news side of the cutoff.
+  phase_22_2_web_unlocker_swap: |
+    SHIPPED as Q2 (v0101).
+  identified_but_non_critical_backlog: |
+    The source message ends with a long "Identified But Non-Critical
+    (Backlog)" list (re-scan from dashboard, scan cancel, article
+    detail view, PDF/CSV export, signal drill-down, global search,
+    onboarding, shareable links, custom notes, alerts, side-by-side
+    comparison, settings page). None promoted to v0102. Track in a
+    future v0.11+ product-iteration block when prioritised.

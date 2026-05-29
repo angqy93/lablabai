@@ -18,6 +18,7 @@ import type {
 } from "@/lib/types";
 import { DirectionChip } from "./DirectionChip";
 import { SentimentPulse } from "./SentimentPulse";
+import { getLensDisplay } from "@/lib/lens-config";
 
 type Tab = "news" | "sentiment";
 
@@ -218,10 +219,28 @@ export function NewsTable({ companyName, ticker }: Props) {
             >
               <div className="col-span-2">
                 <div
-                  className="text-xs font-semibold uppercase tracking-wider truncate"
+                  className="text-xs font-semibold uppercase tracking-wider truncate flex items-center gap-1"
                   style={{ color: "var(--color-ink)" }}
                 >
-                  {it.source}
+                  <span className="truncate">{it.source}</span>
+                  {it.lens_id && it.lens_id !== "unknown"
+                    ? (() => {
+                        const lens = getLensDisplay(it.lens_id);
+                        return (
+                          <span
+                            className="shrink-0 px-1 rounded"
+                            style={{
+                              background: `${lens.color}22`,
+                              color: lens.color,
+                              fontSize: "9px",
+                            }}
+                            title={lens.label}
+                          >
+                            {lens.icon}
+                          </span>
+                        );
+                      })()
+                    : null}
                 </div>
                 <div className="text-xs" style={{ color: "var(--color-ink-muted)" }}>
                   {it.age_label}
@@ -237,6 +256,14 @@ export function NewsTable({ companyName, ticker }: Props) {
                 >
                   {it.headline}
                 </a>
+                {it.snippet ? (
+                  <p
+                    className="text-xs mt-0.5 line-clamp-2"
+                    style={{ color: "var(--color-ink-muted)" }}
+                  >
+                    {it.snippet}
+                  </p>
+                ) : null}
               </div>
               <div className="col-span-2 flex justify-end">
                 <DirectionChip direction={it.direction} />
