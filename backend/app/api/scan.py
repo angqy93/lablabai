@@ -60,6 +60,40 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["scan"])
 
 
+# --- M2 ---------------------------------------------------------------------
+# Sanitise SSE error payloads. The wire goes to the browser; the log keeps
+# the full message.
+import re as _re
+
+_SECRET_PATTERNS: tuple[_re.Pattern[str], ...] = (
+    _re.compile(r"(?i)(password\s*=\s*)\S+"),
+    _re.compile(r"(?i)(token\s*=\s*)\S+"),
+    _re.compile(r"(?i)(api[_-]?key\s*=\s*)\S+"),
+    _re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]+"),
+    # connection-URL credentials: scheme://user:pw@host
+    _re.compile(r"(?P<scheme>\w+://)[^:@/\s]+:[^@/\s]+@"),
+)
+
+
+def safe_error(exc: BaseException | str) -> str:
+    """Return a wire-safe representation of an exception.
+
+    - truncates to 200 chars
+    - masks password=, token=, api_key=, Bearer ..., scheme://u:p@ host
+    The full str(exc) still goes to the server log via the caller's
+    logger.exception() — sanitisation is for the SSE stream only.
+    """
+    msg = str(exc) if not isinstance(exc, str) else exc
+    msg = msg[:200]
+    for pat in _SECRET_PATTERNS:
+        if pat.groups and "scheme" in pat.groupindex:
+            msg = pat.sub(lambda m: f"{m.group('scheme')}***:***@", msg)
+        else:
+            msg = pat.sub(lambda m: f"{m.group(1)}***", msg)
+    return msg
+# ---------------------------------------------------------------------------
+
+
 def _sse(event_type: str, data: dict) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -179,7 +213,7 @@ async def trigger_scan(req: ScanRequest):
             })
         except (Exception, asyncio.CancelledError) as exc:
             logger.exception("Ecosystem discovery failed")
-            yield _sse("error", {"phase": "ecosystem", "message": str(exc)})
+            yield _sse("error", {"phase": "ecosystem", "message": safe_error(exc)})
             yield _sse("complete", {"scan_id": sse_scan_id, "status": "failed"})
             try:
                 if db_scan_id is not None:
@@ -271,7 +305,7 @@ async def trigger_scan(req: ScanRequest):
                     await session.rollback()
                 yield _sse("error", {
                     "phase": "analysis",
-                    "message": f"Failed for {company_name}: {exc}",
+                    "message": f"Failed for {company_name}: {safe_error(exc)}",
                 })
                 continue
 
@@ -466,7 +500,7 @@ async def trigger_scan(req: ScanRequest):
 
             except (Exception, asyncio.CancelledError) as exc:
                 logger.exception("Follow-up round %d failed", round_num)
-                yield _sse("error", {"phase": "followup", "message": str(exc)})
+                yield _sse("error", {"phase": "followup", "message": safe_error(exc)})
                 break
 
         # ── Phase 4: Synthesis ──
@@ -480,7 +514,7 @@ async def trigger_scan(req: ScanRequest):
             yield _sse("summary", summary)
         except (Exception, asyncio.CancelledError) as exc:
             logger.exception("Synthesis failed")
-            yield _sse("error", {"phase": "synthesis", "message": str(exc)})
+            yield _sse("error", {"phase": "synthesis", "message": safe_error(exc)})
             summary = None
 
         # ── Phase 4.5: Verification ──
@@ -496,7 +530,7 @@ async def trigger_scan(req: ScanRequest):
                     yield _sse("summary", {**summary, "adjusted": True})
             except (Exception, asyncio.CancelledError) as exc:
                 logger.exception("Verification failed")
-                yield _sse("error", {"phase": "verification", "message": str(exc)})
+                yield _sse("error", {"phase": "verification", "message": safe_error(exc)})
 
         # H2: persist synthesis (Scan.summary + Bottleneck + CompanyExposure).
         if db_scan_id is not None and summary:
@@ -523,7 +557,7 @@ async def trigger_scan(req: ScanRequest):
                 yield _sse("narrative", {"company_name": company_name, **payload})
         except (Exception, asyncio.CancelledError) as exc:
             logger.exception("Narrative generation failed")
-            yield _sse("error", {"phase": "narrative", "message": str(exc)})
+            yield _sse("error", {"phase": "narrative", "message": safe_error(exc)})
 
         # H2: persist narratives onto Scan row.
         if db_scan_id is not None and narratives:
@@ -569,7 +603,7 @@ async def trigger_scan(req: ScanRequest):
             yield _sse("peer_exposures", peer_exposures)
         except (Exception, asyncio.CancelledError) as exc:
             logger.exception("Propagation failed")
-            yield _sse("error", {"phase": "propagation", "message": str(exc)})
+            yield _sse("error", {"phase": "propagation", "message": safe_error(exc)})
 
         # H2: persist propagation (Scan.derived_plays + peer_exposures + DerivedExposure rows).
         if db_scan_id is not None and (derived or peer_exposures):
