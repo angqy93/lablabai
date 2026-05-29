@@ -16,13 +16,26 @@ from google.adk.models import LiteLlm
 
 from app.core.config import settings
 
-# DeepSeek on Azure via LiteLlm
-MODEL = LiteLlm(
-    model=f"azure/{settings.azure_deployment_name}",
-    api_key=settings.azure_api_key,
-    api_base=settings.azure_api_base,
-    api_version=settings.azure_api_version,
-)
+# v0.10 M8: gpt-5.4-mini on Azure AI Foundry (OpenAI-compatible v1
+# endpoint). The /openai/v1 base URL speaks plain OpenAI API, so we
+# route through litellm's `openai/` prefix instead of the `azure/`
+# prefix — the latter rewrites the URL to include
+# /openai/deployments/{name}/ which doesn't exist on this endpoint.
+# DeepSeek-V4-Pro path is preserved: anyone setting an api_base that
+# does NOT contain "/openai/v1" still gets the azure/ behaviour.
+if "/openai/v1" in (settings.azure_api_base or ""):
+    MODEL = LiteLlm(
+        model=f"openai/{settings.azure_deployment_name}",
+        api_key=settings.azure_api_key,
+        api_base=settings.azure_api_base,
+    )
+else:
+    MODEL = LiteLlm(
+        model=f"azure/{settings.azure_deployment_name}",
+        api_key=settings.azure_api_key,
+        api_base=settings.azure_api_base,
+        api_version=settings.azure_api_version,
+    )
 
 # ---------------------------------------------------------------------------
 # Ecosystem Agent — supply chain identification

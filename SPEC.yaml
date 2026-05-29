@@ -4378,6 +4378,61 @@ v010_plan:
       - Rate limit triggers exactly when expected.
       - No new exception types in backend log.
 
+  M8_model_swap_gpt54mini:
+    priority: P0
+    estimated_hours: 0.5
+    title: swap LLM from DeepSeek-V4-Pro to gpt-5.4-mini
+    spec: |
+      # PROBLEM
+      DeepSeek-V4-Pro deployment on the friend-api Azure resource is
+      capped at 20K TPM / 20 RPM. A 9-company scan burns ~150K tokens
+      total, so even fully serialised the scan would exceed the
+      per-minute cap. M2's Semaphore(8) pushes peak demand to ~80K TPM,
+      so analyst calls throttle aggressively and the scan retries for
+      ~22 minutes with multiple per-company RateLimitErrors (observed
+      in scan_id=10).
+
+      # DECISION
+      Switch the analyst + every other agent over to a gpt-5.4-mini
+      deployment on the same Azure account, exposed through Azure AI
+      Foundry's OpenAI-compatible v1 endpoint:
+          AZURE_API_BASE=https://friend-api.services.ai.azure.com/openai/v1
+          AZURE_DEPLOYMENT_NAME=gpt-5.4-mini
+      Quota on this deployment is 425K TPM / 425 RPM — 21x the
+      DeepSeek limit. Semaphore(8) peak (~80K TPM) is now <20% of cap.
+
+      # IMPLEMENTATION
+      The /openai/v1 base URL means the endpoint speaks plain OpenAI
+      API, NOT Azure's /openai/deployments/{name}/?api-version= shape.
+      litellm's azure/ prefix rewrites the URL to the Azure shape and
+      returns 404 ("Resource not found"). Use the openai/ prefix
+      instead, with the v1 URL as api_base:
+          MODEL = LiteLlm(
+              model=f"openai/{settings.azure_deployment_name}",
+              api_key=settings.azure_api_key,
+              api_base=settings.azure_api_base,
+          )
+      app/agents/agent.py picks the prefix automatically based on
+      whether settings.azure_api_base contains "/openai/v1" — so the
+      DeepSeek path is preserved for anyone using the old endpoint.
+
+      # ACCEPTANCE
+      - Smoke test: litellm.completion("openai/gpt-5.4-mini", ...)
+        against the v1 base URL returns content (verified pre-merge).
+      - 5-company medium scan finishes in <10 minutes without any
+        RateLimitError lines in the backend log.
+
+      # ROLLBACK
+      Revert .env back to:
+          AZURE_API_BASE=https://friend-api.openai.azure.com/
+          AZURE_DEPLOYMENT_NAME=DeepSeek-V4-Pro
+      The agent.py prefix-picker auto-selects the azure/ path again.
+
+      # FILES AFFECTED
+      - backend/.env (not committed)
+      - backend/.env.example (update to gpt-5.4-mini default)
+      - backend/app/agents/agent.py (prefix picker)
+
 # v0.10 execution order
 v010_priority_order:
   fast_wins:
@@ -4385,6 +4440,7 @@ v010_priority_order:
     - M2 SSE error sanitisation (1.0h)
     - M3 rate limit on /api/scan (1.0h)
     - M4 signal-drop structured log (2.0h)
+    - M8 swap LLM to gpt-5.4-mini (0.5h)
   perf_refactors:
     - M5 split SERP/article semaphores (4.0h)
     - M6 browser connection pool (6.0h)
