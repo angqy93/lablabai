@@ -157,19 +157,67 @@ async def get_summary(
             "has_data": False,
         }
     # P1.2: prefer the persisted summary_cards if materialized.
-    if latest.summary_cards:
-        return {**latest.summary_cards, "has_data": True}
+    # R7 fix (v0.10.2): an "effectively empty" summary_cards (all empty
+    # strings + null opportunity/risk) means a prior scan ran under the
+    # old social-only filter and produced no cards. Treat it as missing
+    # so the fallback path can re-derive (and pick up Scan.narratives).
+    cards = latest.summary_cards
+    if cards and isinstance(cards, dict):
+        empty_news = not any((cards.get("news_summary") or []))
+        if cards.get("opportunity") or cards.get("risk") or not empty_news:
+            return {**cards, "has_data": True}
     # Fallback: live computation (also used for companies whose materializer
-    # hasn't been run yet). P0.3: facts-only inputs.
-    fact_signals = [
-        s for s in (latest.extracted_signals or [])
-        if (s.get("lens_id") or "").lower() != "social"
-    ]
+    # hasn't been run yet).
+    #
+    # R7 fix (v0.10.2): the old P0.3 social-only filter was dropping every
+    # signal for primaries whose extraction only produced 'social' lens
+    # entries (now common after R3/R6 with deep Reddit+X data feeding the
+    # analyst). Drop the filter — SOCIAL signals are now real signal, not
+    # 160-char SERP noise.
     summary = build_summary(
         company_name=primary_co.name,
         ticker=primary_co.ticker,
-        extracted_signals=fact_signals,
+        extracted_signals=list(latest.extracted_signals or []),
     )
+
+    # R7 fix (v0.10.2): if narrative_agent persisted opportunity/risk text on
+    # the Scan row, prefer those over the auto-derived headlines. The agent
+    # writes richer hook + narrative + why_it_matters than the signal
+    # headline alone provides.
+    parent_scan = (
+        await session.execute(select(Scan).where(Scan.id == latest.scan_id))
+    ).scalar_one_or_none()
+    narratives = (parent_scan.narratives if parent_scan else None) or {}
+    narrative = narratives.get(primary_co.name) if isinstance(narratives, dict) else None
+    if isinstance(narrative, dict):
+        opp = narrative.get("opportunity")
+        if isinstance(opp, dict):
+            summary["opportunity"] = {
+                "title": opp.get("hook") or "Opportunity",
+                "headline": opp.get("hook") or "",
+                "detail": opp.get("narrative") or opp.get("why_it_matters") or "",
+                "upside_label": opp.get("why_it_matters") or "",
+            }
+        rsk = narrative.get("risk")
+        if isinstance(rsk, dict):
+            summary["risk"] = {
+                "title": rsk.get("hook") or "Risk",
+                "headline": rsk.get("hook") or "",
+                "detail": rsk.get("narrative") or rsk.get("why_it_matters") or "",
+                "severity_label": rsk.get("why_it_matters") or "",
+            }
+        # News summary: if narrative_agent provided supporting headlines or
+        # a top-line hook, surface them when the signal-derived list is empty.
+        if not any(summary.get("news_summary") or []):
+            hooks = []
+            for k in ("opportunity", "risk"):
+                section = narrative.get(k)
+                if isinstance(section, dict) and section.get("hook"):
+                    hooks.append(section["hook"])
+            while len(hooks) < 3:
+                hooks.append("")
+            summary["news_summary"] = hooks[:3]
+
     return {**summary, "has_data": True}
 
 

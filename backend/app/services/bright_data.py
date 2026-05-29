@@ -11,6 +11,7 @@ CAPTCHAs and renders JavaScript.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from functools import partial
@@ -127,25 +128,90 @@ async def serp_search(
     else:
         resp = await _do_post()
 
-    # Response is raw HTML from Google; extract text and article URLs
-    html = resp.text
+    # Bright Data SERP zone returns either parsed JSON (current default —
+    # application/json with `organic[]` / `news[]` arrays) OR raw HTML
+    # (older `format=raw` behaviour). Handle both so the upgrade does not
+    # silently empty `article_urls`.
+    body = resp.text
+    ctype = (resp.headers.get("content-type") or "").lower()
+
+    is_json = "application/json" in ctype or body.lstrip().startswith("{")
+    parsed: dict | None = None
+    if is_json:
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = None
+
+    if parsed is not None:
+        # ── JSON path ───────────────────────────────────────────────────
+        # Web SERP carries organic[]; news SERP carries news[]. Some zones
+        # return both. Merge in display order, keeping web first.
+        entries: list[dict] = []
+        for key in ("organic", "news", "top_stories"):
+            arr = parsed.get(key)
+            if isinstance(arr, list):
+                entries.extend(arr)
+
+        urls: list[str] = []
+        text_lines: list[str] = []
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            link = e.get("link") or e.get("url")
+            if isinstance(link, str) and link.startswith("http"):
+                # Skip Google's own UI URLs (shopping, maps, image search).
+                if "google.com" in link or "googleapis.com" in link:
+                    continue
+                urls.append(link)
+            title = (e.get("title") or "").strip()
+            desc = (e.get("description") or e.get("snippet") or "").strip()
+            src = (e.get("source") or "").strip()
+            line = " — ".join([p for p in (src, title, desc) if p])
+            if line:
+                text_lines.append(line)
+
+        # Deduplicate URLs while preserving order.
+        seen: set[str] = set()
+        unique_urls: list[str] = []
+        for u in urls:
+            if u not in seen:
+                seen.add(u)
+                unique_urls.append(u)
+
+        text = "\n".join(text_lines).strip() or json.dumps(parsed)[:2000]
+        # R7 fix: news_ranker._extract_from_raw_content expects a JSON
+        # envelope keyed by "news"/"organic" with link/title/description.
+        # Pass a compact rebuild so persistence can materialise NewsItem
+        # rows from each scrape. Keep raw_text for the analyst prompt.
+        envelope: dict = {}
+        if isinstance(parsed.get("organic"), list):
+            envelope["organic"] = parsed["organic"][:10]
+        if isinstance(parsed.get("news"), list):
+            envelope["news"] = parsed["news"][:10]
+        if isinstance(parsed.get("top_stories"), list):
+            envelope["top_stories"] = parsed["top_stories"][:10]
+        return [{
+            "raw_html": "",
+            "raw_text": text,
+            "article_urls": unique_urls[:5],
+            "organic_results": entries[:10],
+            "envelope_json": json.dumps(envelope) if envelope else "",
+        }]
+
+    # ── HTML fallback (legacy zone behaviour) ──────────────────────────
+    html = body
     text = re.sub(r"<[^>]+>", " ", html)
     text = re.sub(r"\s+", " ", text).strip()
 
-    # Extract actual article URLs from Google SERP HTML
-    # Google wraps results in <a href="https://..."> or /url?q=https://...
     urls: list[str] = []
-    # Pattern 1: /url?q=<actual_url>& (Google redirect links)
     for m in re.finditer(r'/url\?q=(https?://[^&"]+)', html):
         url = m.group(1)
-        # Skip Google's own URLs
         if "google.com" not in url and "googleapis.com" not in url:
             urls.append(url)
-    # Pattern 2: Direct href links to articles
     if not urls:
         for m in re.finditer(r'href="(https?://(?!www\.google\.|accounts\.google\.)[^"]+)"', html):
             urls.append(m.group(1))
-    # Deduplicate while preserving order
     seen: set[str] = set()
     unique_urls: list[str] = []
     for u in urls:
@@ -153,8 +219,6 @@ async def serp_search(
             seen.add(u)
             unique_urls.append(u)
 
-    # Return as a single result with raw content for the LLM to parse.
-    # R3: cap at 5 (was 10) — matches the reduced num_results window.
     return [{"raw_html": html, "raw_text": text, "article_urls": unique_urls[:5]}]
 
 
@@ -242,6 +306,11 @@ async def browser_fetch(url: str) -> str:
 # R3: paywall blocklist — Web Unlocker returns the paywall/subscribe
 # page for these domains, not the article body. Skip article scraping
 # (the SERP snippet still carries the headline + 300 chars from Google).
+#
+# 2026-05-29: added finance.yahoo.com after every Web Unlocker call to that
+# host returned 502 Bad Gateway across a full scan run. The SERP `news`
+# response from Bright Data already carries each Yahoo article's title +
+# description, so scraping the body adds nothing but latency and retries.
 PAYWALL_DOMAINS: frozenset[str] = frozenset({
     "ft.com",
     "bloomberg.com",
@@ -251,6 +320,8 @@ PAYWALL_DOMAINS: frozenset[str] = frozenset({
     "theinformation.com",
     "seekingalpha.com",
     "nytimes.com",
+    "finance.yahoo.com",
+    "yahoo.com",
 })
 
 
@@ -350,6 +421,12 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
         # G1: SERP snippet result #0 — cheap immediate context, kept so the
         # analyst always has something even if every browser_fetch fails.
         snippet_url = article_urls[0] if article_urls else query.query_text
+        # R7 fix: news_ranker.rank_news → _extract_from_raw_content expects a
+        # JSON envelope with news[] / organic[] entries. Prefer the JSON
+        # envelope rebuilt by serp_search; fall back to clean text for older
+        # callers / SERP rows that returned no parsed envelope.
+        envelope_json = item.get("envelope_json") or ""
+        raw_content_for_persist = envelope_json or item["raw_text"][:5000]
         results: list[ScrapeResult] = [
             ScrapeResult(
                 query_id=query.query_id,
@@ -360,7 +437,7 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
                 url=snippet_url,
                 title=f"SERP: {query.query_text[:100]}",
                 snippet=item["raw_text"][:500],
-                raw_content=item["raw_text"][:5000],
+                raw_content=raw_content_for_persist[:8000],
                 source_name=_domain(snippet_url) if snippet_url.startswith("http") else "Google",
                 source_credibility=0.5,
                 article_urls=article_urls[:5],
