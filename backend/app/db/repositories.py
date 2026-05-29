@@ -224,23 +224,43 @@ async def upsert_schedule_config(
 ) -> ScheduleConfig:
     """K1: ensure a ScheduleConfig row exists for `primary_id`.
 
-    Default behaviour (called from a scan launch): bump
-    last_run_at / next_run_at to (now, now + frequency_hours) so the
-    daily cron will fire again ~24h from now. Always enables the row.
+    Three call sites distinguished by argument shape:
 
-    When `scheduled_hour_utc` + `scheduled_minute_utc` are passed (e.g.
-    from the ecosystem-page time-of-day picker), the row is anchored to
-    that wall-clock time instead — next_run_at becomes the next
-    occurrence of HH:MM UTC strictly after `now`. The two columns are
-    persisted so the cron worker can keep rolling forward.
+    1. User picks a clock time on the ecosystem page → caller passes
+       `scheduled_hour_utc` + `scheduled_minute_utc`. The row is
+       (over)written with that anchor; next_run_at jumps to the next
+       HH:MM UTC strictly after `now`.
+
+    2. Scan launch (no clock args) — and a row already exists with a
+       clock anchor: PRESERVE the existing anchor and roll next_run_at
+       forward to the next HH:MM UTC. The user's picked time must NOT
+       be clobbered just because they kicked off an instant scan.
+
+    3. Scan launch (no clock args) — and no row exists (or the existing
+       row has no anchor): fall back to the legacy interval mode,
+       next_run_at = now + frequency_hours.
+
+    Always sets enabled=True (the caller is opting the company in).
     """
     from datetime import datetime, timezone, timedelta
 
     now = datetime.now(timezone.utc)
 
+    # Path 1: explicit clock anchor from the picker.
     if scheduled_hour_utc is not None and scheduled_minute_utc is not None:
         next_run = _next_daily_run_utc(
             now=now, hour=scheduled_hour_utc, minute=scheduled_minute_utc
+        )
+        insert_values = dict(
+            primary_id=primary_id,
+            frequency_hours=frequency_hours,
+            enabled=True,
+            scheduled_hour_utc=scheduled_hour_utc,
+            scheduled_minute_utc=scheduled_minute_utc,
+            last_run_at=None,
+            next_run_at=next_run,
+            created_at=now,
+            updated_at=now,
         )
         update_set = {
             "enabled": True,
@@ -250,34 +270,75 @@ async def upsert_schedule_config(
             "updated_at": now,
         }
     else:
-        next_run = now + timedelta(hours=frequency_hours)
-        update_set = {
-            "enabled": True,
-            "last_run_at": now,
-            "next_run_at": next_run,
-            "updated_at": now,
-        }
+        # Paths 2/3: scan-launch path. Peek at the existing row so we
+        # don't blow away a user-picked clock anchor.
+        existing = (
+            await session.execute(
+                select(ScheduleConfig).where(
+                    ScheduleConfig.primary_id == primary_id
+                )
+            )
+        ).scalar_one_or_none()
+
+        if (
+            existing is not None
+            and existing.scheduled_hour_utc is not None
+            and existing.scheduled_minute_utc is not None
+        ):
+            # Path 2: preserve clock anchor, only advance next_run_at.
+            next_run = _next_daily_run_utc(
+                now=now,
+                hour=existing.scheduled_hour_utc,
+                minute=existing.scheduled_minute_utc,
+            )
+            insert_values = dict(
+                primary_id=primary_id,
+                frequency_hours=frequency_hours,
+                enabled=True,
+                scheduled_hour_utc=existing.scheduled_hour_utc,
+                scheduled_minute_utc=existing.scheduled_minute_utc,
+                last_run_at=now,
+                next_run_at=next_run,
+                created_at=now,
+                updated_at=now,
+            )
+            update_set = {
+                "enabled": True,
+                "last_run_at": now,
+                "next_run_at": next_run,
+                "updated_at": now,
+            }
+        else:
+            # Path 3: legacy interval mode.
+            next_run = now + timedelta(hours=frequency_hours)
+            insert_values = dict(
+                primary_id=primary_id,
+                frequency_hours=frequency_hours,
+                enabled=True,
+                scheduled_hour_utc=None,
+                scheduled_minute_utc=None,
+                last_run_at=now,
+                next_run_at=next_run,
+                created_at=now,
+                updated_at=now,
+            )
+            update_set = {
+                "enabled": True,
+                "last_run_at": now,
+                "next_run_at": next_run,
+                "updated_at": now,
+            }
 
     stmt = (
         pg_insert(ScheduleConfig.__table__)
-        .values(
-            primary_id=primary_id,
-            frequency_hours=frequency_hours,
-            enabled=True,
-            scheduled_hour_utc=scheduled_hour_utc,
-            scheduled_minute_utc=scheduled_minute_utc,
-            last_run_at=now if scheduled_hour_utc is None else None,
-            next_run_at=next_run,
-            created_at=now,
-            updated_at=now,
-        )
+        .values(**insert_values)
         .on_conflict_do_update(
             constraint="uq_schedule_primary",
             set_=update_set,
         )
         .returning(ScheduleConfig.__table__)
     )
-    row = (await session.execute(stmt)).first()
+    await session.execute(stmt)
     # Re-fetch the ORM object so caller can read .frequency_hours etc.
     return (
         await session.execute(
