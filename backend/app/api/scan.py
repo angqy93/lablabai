@@ -18,9 +18,10 @@ import json
 import logging
 import uuid
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from app.core.config import settings
 from app.models.schemas import ScanRequest
 from app.services.cache import save_extracted_signals
 from app.db.engine import SessionLocal
@@ -98,8 +99,44 @@ def _sse(event_type: str, data: dict) -> str:
     return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+# --- M3 rate limiter --------------------------------------------------------
+# Sliding-window per-IP limiter. Pure-Python dict + deque, no slowapi dep.
+import time as _time
+from collections import deque as _deque
+
+_RATE_WINDOW_SEC = 60.0
+_rate_hits: dict[str, _deque] = {}
+_rate_lock = asyncio.Lock()
+
+
+async def _enforce_rate_limit(request: Request) -> None:
+    limit = settings.rate_limit_scans_per_minute
+    if limit <= 0:
+        return  # disabled
+    ip = (request.client.host if request.client else "unknown") or "unknown"
+    now = _time.monotonic()
+    cutoff = now - _RATE_WINDOW_SEC
+    async with _rate_lock:
+        dq = _rate_hits.setdefault(ip, _deque())
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            oldest = dq[0]
+            retry_after = max(1, int(round(_RATE_WINDOW_SEC - (now - oldest))))
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Too many scans from this IP — limit is "
+                    f"{limit}/min. Retry in {retry_after}s."
+                ),
+                headers={"Retry-After": str(retry_after)},
+            )
+        dq.append(now)
+# ---------------------------------------------------------------------------
+
+
 @router.post("/scan")
-async def trigger_scan(req: ScanRequest):
+async def trigger_scan(req: ScanRequest, request: Request):
     """Full scan pipeline with SSE streaming.
 
     SSE events:
@@ -114,6 +151,10 @@ async def trigger_scan(req: ScanRequest):
       complete        — {scan_id, total_signals, total_companies}
       error           — {phase, message}
     """
+
+    # M3: per-IP sliding-window throttle. Raises 429 before the session
+    # is opened. No-op when settings.rate_limit_scans_per_minute = 0.
+    await _enforce_rate_limit(request)
 
     # L5a: lift the session out of stream() so safe_stream's finally
     # block can close it even when the inner generator is cancelled mid

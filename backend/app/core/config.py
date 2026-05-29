@@ -18,6 +18,19 @@ class Settings(BaseSettings):
     # override to 5 for the demo so judges see the worker fire quickly.
     cron_enabled: bool = True
     cron_tick_seconds: int = 60
+    # M3: per-IP throttle on POST /api/scan. 0 disables; default is loose
+    # enough for hackathon judges to play but tight enough to stop a
+    # runaway client from burning the Azure DeepSeek quota.
+    rate_limit_scans_per_minute: int = 3
+    # M5: split SERP / article semaphores in bright_data. False reverts
+    # to the single-semaphore path. Caps tuned for the demo Bright Data
+    # zone — bump if you upgrade the plan.
+    bright_data_split_sems: bool = True
+    bright_data_serp_concurrency: int = 8
+    bright_data_article_concurrency: int = 4
+    # M6: pre-warmed Playwright CDP pool. 0 disables (one-shot CDP per
+    # fetch — the v0.9 behaviour).
+    browser_pool_size: int = 2
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 
