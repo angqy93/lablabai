@@ -560,6 +560,13 @@ export interface DashboardSnapshotResponse {
     customers: CompanyMeta[];
     suppliers: CompanyMeta[];
     adjacent: CompanyMeta[];
+    // J7: scan's server-side picker selection, carried in the snapshot.
+    picker_selection?: {
+      competitors: string[];
+      customers: string[];
+      suppliers: string[];
+      adjacent: string[];
+    } | null;
   };
   brief?: Omit<BriefResponse, "scan_id" | "primary" | "scan_completed_at" | "has_brief">;
   summary_cards?: SummaryResponse;

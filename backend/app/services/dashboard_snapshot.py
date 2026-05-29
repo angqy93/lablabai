@@ -131,6 +131,10 @@ async def build_dashboard_snapshot(
         "customers": _project_peers(groups.get("customer", [])),
         "suppliers": _project_peers(groups.get("supplier", [])),
         "adjacent": _project_peers(groups.get("adjacent", [])),
+        # J7: carry the scan's picker selection into the snapshot so the
+        # dashboard filters the peer map/sidebar by what THIS scan picked
+        # (server source of truth) instead of falling back to localStorage.
+        "picker_selection": scan.picker_selection,
     }
 
     # 4. Bottlenecks + evidence.
