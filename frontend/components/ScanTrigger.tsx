@@ -233,17 +233,18 @@ export function ScanTrigger({
               <button
                 key={lens.id}
                 onClick={() => toggleLens(lens.id)}
-                className="px-3 py-1.5 rounded-md text-xs transition flex items-center gap-1.5"
+                className="px-3 py-1.5 rounded-md text-xs capitalize transition"
                 style={{
-                  background: active ? lens.color : "var(--color-bg-card)",
+                  background: active
+                    ? "var(--color-primary)"
+                    : "var(--color-bg-card)",
                   color: active ? "#fff" : "var(--color-ink)",
                   border: "1px solid var(--color-border-soft)",
                   opacity: active ? 1 : 0.55,
                 }}
                 title={lens.description}
               >
-                <span>{lens.icon}</span>
-                <span>{lens.label}</span>
+                {lens.label}
               </button>
             );
           })}
