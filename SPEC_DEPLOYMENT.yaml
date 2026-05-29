@@ -12,8 +12,8 @@
 
 meta:
   doc: SPEC_DEPLOYMENT
-  version: 0.1.0
-  shipped_version: 0.1.0      # SHIPPED 2026-05-29 — see d1_shipped + DEPLOYMENT_LIVE.md
+  version: 0.1.1
+  shipped_version: 0.1.1      # SHIPPED 2026-05-29 — D1 deploy + D1.1 CI/CD wiring
   last_updated: 2026-05-29
   owner: TingJuin.Lim@studentambassadors.com
   note: |
@@ -576,14 +576,7 @@ d1_shipped:
       blocker: portal-only, can't be set via az CLI without preview ext
     - id: F2
       title: Activate GitHub Actions CI/CD
-      details: |
-        Workflows are in .github/workflows/deploy-backend.yml and
-        deploy-frontend.yml. They need repo secrets:
-          AZURE_CREDENTIALS (service principal JSON)
-          VERCEL_TOKEN
-          VERCEL_ORG_ID = team_VklstFYXxGxY3k3SzW2Czro1
-          VERCEL_PROJECT_ID (from frontend/.vercel/project.json after pull)
-        SP creation command is in the workflow header.
+      status: SHIPPED in d11_shipped on 2026-05-29.
     - id: F3
       title: Seed 6 watchlist schedules
       details: |
@@ -592,9 +585,97 @@ d1_shipped:
         09:00-11:30 UTC.
 
 # ---------------------------------------------------------------------------
+# D1.1 shipped — CI/CD wiring (push-to-master auto-deploy)
+# ---------------------------------------------------------------------------
+d11_shipped:
+  date: 2026-05-29
+  goal: every `git push origin master` auto-redeploys the affected layer.
+  triggers:
+    backend: push touches backend/** OR .github/workflows/deploy-backend.yml
+    frontend: push touches frontend/** OR .github/workflows/deploy-frontend.yml
+    nothing: pushes that only touch docs / SPECs do not redeploy
+
+  service_principal:
+    name: constraintalpha-gha
+    clientId: ed86dadb-5b8e-4451-83fd-64e1e0b80875
+    principalId: 20294c93-371e-4288-a401-1b8578216a76
+    created_by_command: |
+      az ad sp create-for-rbac \
+        --name constraintalpha-gha \
+        --role contributor \
+        --scopes /subscriptions/c4bc65fd-64ae-4cdb-b1fb-eae03b8b04c0/resourceGroups/constraintalpha-rg \
+        --json-auth
+    secret_rotation: |
+      clientSecret expires 2027-05-29 (1 year default). Rotate with:
+        az ad sp credential reset \
+          --id ed86dadb-5b8e-4451-83fd-64e1e0b80875 --years 1
+      Then update the AZURE_CREDENTIALS GitHub secret with the new JSON.
+
+  role_assignments:
+    final_state:
+      - role: Contributor
+        scope: /subscriptions/.../resourceGroups/constraintalpha-rg
+        purpose: manage Container App + env (update image, env vars, secrets)
+      - role: AcrPush
+        scope: /subscriptions/.../rg-penanglens/.../registries/penanglenscr
+        purpose: push image bytes (data plane)
+      - role: Contributor
+        scope: /subscriptions/.../rg-penanglens/.../registries/penanglenscr
+        purpose: resolve registry by name + run `az acr build` (management plane)
+
+  github_secrets:
+    repo: angqy93/lablabai
+    required:
+      - name: AZURE_CREDENTIALS
+        type: JSON blob from `az ad sp create-for-rbac --json-auth`
+      - name: VERCEL_TOKEN
+        value_source: https://vercel.com/account/tokens
+      - name: VERCEL_ORG_ID
+        value: team_VklstFYXxGxY3k3SzW2Czro1
+      - name: VERCEL_PROJECT_ID
+        value: prj_bAmF72Mab8NMxJHeGJLfVhH10Tf7
+        value_source: frontend/.vercel/project.json after `vercel link`
+
+  workflow_files:
+    - .github/workflows/deploy-backend.yml
+    - .github/workflows/deploy-frontend.yml
+
+  issues_resolved_during_wiring:
+    - id: I4
+      title: az acr build failed with "registry 'penanglenscr' not found"
+      detail: |
+        The SP was created with Contributor ONLY on constraintalpha-rg,
+        but penanglenscr lives in rg-penanglens. `az acr build` does a
+        cross-RG resource lookup before invoking the build task — that
+        lookup needs management-plane visibility on the registry. The
+        first AcrPush role (data plane) was insufficient.
+      fix: |
+        Added a second role assignment: Contributor scoped to the
+        penanglenscr registry resource (not the whole rg-penanglens).
+        Smallest scope that grants both name resolution and the
+        Microsoft.ContainerRegistry/registries/build/action permission.
+      verification: |
+        Re-ran the deploy-backend workflow from GH Actions UI — image
+        built + Container App updated + /health returned 200.
+
+  defaults_for_future_workflows:
+    runner_node_version: 20 (deprecation warnings ok until June 2026)
+    azure_login_action: azure/login@v2 (still current)
+    checkout_action: actions/checkout@v4 (still current)
+    build_strategy: cloud-side `az acr build` (no Docker on runner)
+
+# ---------------------------------------------------------------------------
 # Changelog (append new lines at the top; don't rewrite history)
 # ---------------------------------------------------------------------------
 changelog:
+  - 2026-05-29 0.1.1 SHIPPED — CI/CD wiring
+    Created service principal `constraintalpha-gha`. Granted three role
+    assignments (Contributor on constraintalpha-rg, AcrPush +
+    Contributor on penanglenscr registry). Added GitHub repo secrets
+    (AZURE_CREDENTIALS, VERCEL_TOKEN, VERCEL_ORG_ID,
+    VERCEL_PROJECT_ID). deploy-backend.yml and deploy-frontend.yml are
+    now active; push to master auto-redeploys the affected layer.
+    Resolved I4 (az acr build cross-RG visibility) — see d11_shipped.
   - 2026-05-29 0.1.0 SHIPPED
     Backend live at constraintalpha-backend.wonderfulmushroom-83dcc5bd
     .southeastasia.azurecontainerapps.io. Frontend live at

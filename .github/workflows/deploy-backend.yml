@@ -1,17 +1,27 @@
 # Deploy backend to Azure Container Apps.
 # Trigger: push to master that touches backend/.
 #
-# Setup needed BEFORE this workflow can run:
-#   1. Create an AAD service principal scoped to the resource group:
+# Wired up 2026-05-29 — see SPEC_DEPLOYMENT.yaml d11_shipped for full
+# setup history (SP identity, role assignments, secret rotation date).
+#
+# To re-create the SP from scratch (e.g. after losing it):
+#   1. Create the SP with Contributor on our resource group:
 #        az ad sp create-for-rbac --name constraintalpha-gha \
 #          --role contributor \
 #          --scopes /subscriptions/c4bc65fd-64ae-4cdb-b1fb-eae03b8b04c0/resourceGroups/constraintalpha-rg \
-#          --sdk-auth
-#   2. Add the JSON output as repo secret AZURE_CREDENTIALS.
-#   3. Grant the SP push rights to the shared ACR:
-#        az role assignment create --assignee <appId-from-step-1> \
+#          --json-auth
+#      (--sdk-auth is deprecated; use --json-auth on recent CLI.)
+#   2. Paste the JSON output as repo secret AZURE_CREDENTIALS.
+#   3. Grant the SP push + management on the shared ACR:
+#        az role assignment create --assignee <clientId> \
 #          --role AcrPush \
-#          --scope /subscriptions/c4bc65fd-64ae-4cdb-b1fb-eae03b8b04c0/resourceGroups/rg-penanglens/providers/Microsoft.ContainerRegistry/registries/penanglenscr
+#          --scope /subscriptions/.../rg-penanglens/.../registries/penanglenscr
+#        az role assignment create --assignee <clientId> \
+#          --role Contributor \
+#          --scope /subscriptions/.../rg-penanglens/.../registries/penanglenscr
+#      AcrPush alone is NOT enough — `az acr build` does a management-
+#      plane lookup that needs Contributor (or Reader) on the registry
+#      resource itself. See d11_shipped issue I4.
 
 name: deploy-backend
 

@@ -127,13 +127,19 @@ az containerapp update --name constraintalpha-backend `
 2. **Dockerfile fix**: builder venv now lives at `/app/.venv` so
    shebangs survive the COPY to runtime stage. The first build (0.1.0)
    crashed with "uvicorn: not found"; 0.1.1 onwards is the good image.
-3. **CI/CD scaffold present** at `.github/workflows/` but not active
-   yet — needs `AZURE_CREDENTIALS`, `VERCEL_TOKEN`, `VERCEL_ORG_ID`,
-   `VERCEL_PROJECT_ID` repo secrets. Setup commands in workflow
-   headers.
+3. **CI/CD is now active** (wired up 2026-05-29). Repo secrets
+   configured: `AZURE_CREDENTIALS`, `VERCEL_TOKEN`, `VERCEL_ORG_ID`,
+   `VERCEL_PROJECT_ID`. Push to master auto-redeploys the affected
+   layer. See SPEC_DEPLOYMENT.yaml d11_shipped for SP identity + role
+   assignments + rotation date.
 4. **CORS_ORIGINS** allows three URLs — the stable alias plus the two
    deployment-specific URLs from tonight's two deploys. Add new URLs
    if you take a custom domain.
+5. **CI/CD lesson learned (I4)**: `az acr build` against the shared
+   `penanglenscr` registry needs BOTH `AcrPush` AND `Contributor` role
+   assignments on the registry resource. The AcrPush role alone (data
+   plane) lets you push image bytes but doesn't let the SP find the
+   registry by name. If you ever recreate the SP, grant both roles.
 
 ## Cost reality check
 
