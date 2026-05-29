@@ -1,6 +1,8 @@
 """ConstraintAlpha API — FastAPI entry point."""
 
+import logging
 import os
+import uuid
 from contextlib import asynccontextmanager
 
 from app.core.config import settings
@@ -62,6 +64,22 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+_req_logger = logging.getLogger("constraintalpha.request")
+
+
+@app.middleware("http")
+async def add_request_id(request, call_next):
+    """M1: stamp a short uuid on every request so SSE-stream errors can
+    be correlated back to the originating HTTP call in the log."""
+    rid = uuid.uuid4().hex[:8]
+    request.state.request_id = rid
+    _req_logger.info("[req-%s] %s %s", rid, request.method, request.url.path)
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = rid
+    _req_logger.info("[req-%s] -> %s", rid, response.status_code)
+    return response
 
 app.include_router(scan_router)
 app.include_router(companies_router)
