@@ -15,15 +15,45 @@
 | **Vercel project dashboard** | https://vercel.com/juin03s-projects/frontend |
 | **Azure portal — Container App** | search "constraintalpha-backend" in https://portal.azure.com |
 
-## Secrets — STORE THESE IN YOUR PASSWORD MANAGER
+## Secrets
 
-```
-ADMIN_TOKEN = 3UK0aLV8hnQYCbE9PI0kMv2gblL7w3cu
+The `ADMIN_TOKEN` is stored in the Container App as a secret (`admin-token`)
+and injected into the running app as the `ADMIN_TOKEN` env var. The server
+side needs no action from you.
+
+If you need the plaintext value (e.g. to call `/api/admin/*` from curl):
+
+```powershell
+az containerapp secret show `
+  --name constraintalpha-backend `
+  --resource-group constraintalpha-rg `
+  --secret-name admin-token `
+  --query value -o tsv
 ```
 
-Used as `X-Admin-Token` header for `/api/admin/*` endpoints. Already
-injected into the Container App's env so the server side is good — you
-only need this if you want to hit admin endpoints by hand.
+Save the output to your password manager. **Do NOT paste it into this
+file or any other committed doc.**
+
+To rotate the token:
+
+```powershell
+# 1. Generate a new random 32-char token (PowerShell):
+$bytes = New-Object byte[] 24
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$new = ([Convert]::ToBase64String($bytes) -replace '[+/=]','').Substring(0,32)
+Write-Output $new
+
+# 2. Update the Container App secret:
+az containerapp secret set `
+  --name constraintalpha-backend `
+  --resource-group constraintalpha-rg `
+  --secrets "admin-token=$new"
+
+# 3. Roll a new revision so the running app picks it up:
+az containerapp update `
+  --name constraintalpha-backend `
+  --resource-group constraintalpha-rg
+```
 
 ## What's running
 
