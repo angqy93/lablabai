@@ -28,10 +28,35 @@ logger = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 90.0
 BROWSER_TIMEOUT = 90_000  # ms for Playwright
 # G1: bumped 5 -> 8 to absorb the extra browser_fetch load from per-SERP
-# article scraping.
+# article scraping. Still exported for back-compat with callers that
+# import MAX_CONCURRENT; M5 uses it only as the SERP cap.
 MAX_CONCURRENT = 8
 MAX_RETRIES = 2
 RETRY_DELAY = 3.0
+
+# --- M5 split semaphores ---------------------------------------------------
+# SERP API calls are cheap (HTTPS POST → ~1-3s). Article browser_fetch
+# is expensive (Playwright CDP → ~3-15s). Before M5 a single semaphore
+# wrapped both, so a busy article phase blocked new SERP queries from
+# starting. Now each tier has its own bound; release the SERP slot the
+# moment serp_search() returns so the next query can fire.
+_serp_sem: asyncio.Semaphore | None = None
+_article_sem: asyncio.Semaphore | None = None
+
+
+def _get_serp_sem() -> asyncio.Semaphore:
+    global _serp_sem
+    if _serp_sem is None:
+        _serp_sem = asyncio.Semaphore(settings.bright_data_serp_concurrency)
+    return _serp_sem
+
+
+def _get_article_sem() -> asyncio.Semaphore:
+    global _article_sem
+    if _article_sem is None:
+        _article_sem = asyncio.Semaphore(settings.bright_data_article_concurrency)
+    return _article_sem
+# ---------------------------------------------------------------------------
 
 # SERP API endpoint
 BRIGHT_DATA_API = "https://api.brightdata.com/request"
@@ -64,6 +89,9 @@ async def serp_search(
     Args:
         time_range: Google tbs param — "d"=24h, "w"=week, "m"=month.
                     Defaults to "d" for news, None for web.
+
+    M5: gated by _serp_sem so the SERP tier has its own concurrency
+    bound independent of the slower article-fetch tier.
     """
     q_encoded = quote_plus(query)
     if search_type == "news":
@@ -72,17 +100,26 @@ async def serp_search(
     else:
         google_url = f"https://www.google.com/search?q={q_encoded}&hl=en&gl=us&num={num_results}"
 
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        resp = await client.post(
-            BRIGHT_DATA_API,
-            headers=_headers(),
-            json={
-                "zone": settings.bright_data_serp_zone,
-                "url": google_url,
-                "format": "raw",
-            },
-        )
-        resp.raise_for_status()
+    sem = _get_serp_sem() if settings.bright_data_split_sems else None
+    async def _do_post():
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            resp = await client.post(
+                BRIGHT_DATA_API,
+                headers=_headers(),
+                json={
+                    "zone": settings.bright_data_serp_zone,
+                    "url": google_url,
+                    "format": "raw",
+                },
+            )
+            resp.raise_for_status()
+            return resp
+
+    if sem is not None:
+        async with sem:
+            resp = await _do_post()
+    else:
+        resp = await _do_post()
 
     # Response is raw HTML from Google; extract text and article URLs
     html = resp.text
@@ -247,14 +284,29 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
             )
         ]
 
-        # G1: scrape top-N actual articles. Depth comes from the ScrapeQuery
-        # (set by query_gen from scan intensity: low=1, medium=2, high=3).
+        # G1 + M5: scrape top-N articles. Depth comes from the ScrapeQuery
+        # (low=1, medium=2, high=3). Article fetches run in parallel,
+        # each gated by _article_sem so the system never exceeds the
+        # configured browser concurrency cap.
         depth = max(0, int(query.serp_scrape_depth or 0))
-        for url in article_urls[:depth]:
+        article_sem = (
+            _get_article_sem() if settings.bright_data_split_sems else None
+        )
+
+        async def _fetch_one(url: str) -> str | None:
             try:
-                html = await browser_fetch(url)
+                if article_sem is not None:
+                    async with article_sem:
+                        return await browser_fetch(url)
+                return await browser_fetch(url)
             except Exception as exc:
-                logger.warning("G1 article fetch failed for %s: %s", url, exc)
+                logger.warning("M5 article fetch failed for %s: %s", url, exc)
+                return None
+
+        target_urls = list(article_urls[:depth])
+        htmls = await asyncio.gather(*[_fetch_one(u) for u in target_urls])
+        for url, html in zip(target_urls, htmls):
+            if not html:
                 continue
             text = re.sub(r"<[^>]+>", " ", html)
             text = re.sub(r"\s+", " ", text).strip()
@@ -310,26 +362,46 @@ async def execute_queries(
     queries: list[ScrapeQuery],
     concurrency: int = MAX_CONCURRENT,
 ) -> list[ScrapeResult]:
-    """Execute many queries with bounded concurrency.
+    """Execute many queries.
 
     G1: deduplicates ScrapeResults by URL so the same article surfacing
     from multiple SERP queries is only scraped + emitted once.
+
+    M5: when bright_data_split_sems=True (default), per-query bounding
+    is handled inside serp_search (_serp_sem) and the article-fetch
+    loop (_article_sem) so the outer semaphore is dropped — letting the
+    fast SERP tier overlap with the slow article tier instead of one
+    blocking the other. When split_sems=False (rollback path) we keep
+    the original single-semaphore behaviour with `concurrency` as cap.
     """
-    sem = asyncio.Semaphore(concurrency)
     seen_urls: set[str] = set()
     lock = asyncio.Lock()
 
-    async def _bounded(q: ScrapeQuery) -> list[ScrapeResult]:
-        async with sem:
+    if settings.bright_data_split_sems:
+        async def _bounded(q: ScrapeQuery) -> list[ScrapeResult]:
             results = await execute_query(q)
-        unique: list[ScrapeResult] = []
-        async with lock:
-            for r in results:
-                if r.url in seen_urls:
-                    continue
-                seen_urls.add(r.url)
-                unique.append(r)
-        return unique
+            unique: list[ScrapeResult] = []
+            async with lock:
+                for r in results:
+                    if r.url in seen_urls:
+                        continue
+                    seen_urls.add(r.url)
+                    unique.append(r)
+            return unique
+    else:
+        sem = asyncio.Semaphore(concurrency)
+
+        async def _bounded(q: ScrapeQuery) -> list[ScrapeResult]:
+            async with sem:
+                results = await execute_query(q)
+            unique: list[ScrapeResult] = []
+            async with lock:
+                for r in results:
+                    if r.url in seen_urls:
+                        continue
+                    seen_urls.add(r.url)
+                    unique.append(r)
+            return unique
 
     nested = await asyncio.gather(*[_bounded(q) for q in queries])
     return [r for batch in nested for r in batch]
