@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     # M6: pre-warmed Playwright CDP pool. 0 disables (one-shot CDP per
     # fetch — the v0.9 behaviour).
     browser_pool_size: int = 2
+    # Phase 22.2: Bright Data Web Unlocker zone. When set, browser_fetch
+    # routes article scraping through the REST API (same endpoint as
+    # SERP) instead of Playwright CDP. This bypasses the Windows
+    # thread-affinity bug that made the CDP path return empty content.
+    # Empty string falls back to the legacy CDP path.
+    bright_data_unlocker_zone: str = ""
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

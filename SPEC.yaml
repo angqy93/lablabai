@@ -38,6 +38,10 @@ meta:
     code on 2026-05-29; phases 8/10/11/13/16.2/16.3/17.1/17.3/17.4/
     17.5/18.2/18.3 from the source improvement brief were
     intentionally dropped — see v09_dropped_proposals for rationale.
+    `v0101_quick_fixes:` (2026-05-29) ships Phase 22.1 (7-day news
+    age cutoff) and Phase 22.2 (Web Unlocker REST swap in
+    browser_fetch). Phase 16.3 was re-surfaced and re-dropped on
+    user reaffirmation of "always allow stacking".
     `v07_plan:` is pre-materialized dashboard snapshots + multi-day
     history navigation (J1-J7). SHIPPED 2026-05-28; see `v07_shipped:`
     for the per-feature summary and what got tested via Playwright.
@@ -5666,3 +5670,123 @@ v03_priority_order:
     - P2.3 Signal calibration (backtest)
     - P2.4 Catalyst calendar
     - P2.5 Second-order beneficiaries — the moat
+
+# ===========================================================================
+# v0.10.1 — QUICK FIXES (Phase 22 from the source improvement plan)
+# Two small, independent backend fixes shipped 2026-05-29 to clear the two
+# most-visible scrape bugs without waiting on the larger Phase 10+11
+# pipeline rewrite. Phase 16.3 (block duplicate scans) was reconsidered and
+# DROPPED again — user reaffirmed the v0.8 "always allow stacking" decision.
+# ===========================================================================
+v0101_quick_fixes:
+
+  Q1_news_age_cutoff:
+    priority: P0
+    estimated_hours: 0.25
+    title: Hard 7-day age cutoff for news (Phase 22.1)
+    spec: |
+      # PROBLEM (verified)
+      Articles from months ago surface in the news list because:
+        1. Google's tbs=qdr:d is a soft filter — high-authority evergreen
+           pages slip through.
+        2. Financial / macro lenses widen the window to "w"/"m" by
+           design.
+        3. /api/news returns NewsItem rows across ALL prior scans for
+           a company by default, so a 20-day-old row from yesterday's
+           scan shows next to today's freshly-scraped row.
+      _recency_weight() penalises old items to 0.2 but never drops
+      them — they outrank low-credibility recent items on score.
+
+      # DECISION
+      Two-sided hard cutoff:
+        - services/news_ranker.py: add module-level
+          MAX_NEWS_AGE_DAYS = 7 and reject items with
+          published_at < (now - 7d) BEFORE scoring. Items with
+          published_at == None pass through (the existing 0.5
+          recency_weight already gates them).
+        - api/dashboard.py: GET /api/news/{company} now defaults to
+          the latest Scan when no scan_id is supplied, and adds
+          ?max_age_days=7 (range 0-365) which OR-filters
+          published_at IS NULL OR published_at >= cutoff. Setting
+          max_age_days=0 disables the cutoff for debugging.
+
+      # ACCEPTANCE
+      - Default /api/news/NVIDIA never returns items older than 7d.
+      - Items dated "2 weeks ago" are dropped; items dated "5 days
+        ago" remain.
+      - Items with unparseable date strings ("9 hours ago" that the
+        SERP parser missed) still appear.
+      - ?scan_id=<old> still returns that scan's items (scoped, not
+        cross-scan).
+
+      # FILES AFFECTED
+      - backend/app/services/news_ranker.py (constant + 5-line filter)
+      - backend/app/api/dashboard.py (default-latest-scan + max_age_days)
+
+  Q2_web_unlocker_rest_swap:
+    priority: P0
+    estimated_hours: 0.5
+    title: browser_fetch() prefers Bright Data Web Unlocker REST (Phase 22.2)
+    spec: |
+      # PROBLEM (verified)
+      browser_fetch() in services/bright_data.py uses Playwright sync
+      over a thread executor to reach Bright Data's Scraping Browser
+      via CDP WebSocket. On Windows this hits the M6 thread-affinity
+      bug — connections hang or return empty content. Every
+      _execute_query_inner G1 article loop call ends up wasting a
+      thread slot for no scraped text, so the analyst LLM sees only
+      the 500-char SERP snippet.
+
+      # DECISION
+      Add a REST-based article_fetch() that POSTs to the existing
+      Bright Data endpoint (https://api.brightdata.com/request) with
+      the Web Unlocker zone. Pure async httpx — no Playwright, no
+      thread pool, no event-loop tangles.
+
+      browser_fetch() becomes a router:
+        if settings.bright_data_unlocker_zone:
+            return await article_fetch(url)   # REST path
+        else:
+            # legacy: pre-warmed BrowserPool then one-shot CDP
+            ...
+
+      Config: add bright_data_unlocker_zone setting (default empty
+      string so deployments without the zone fall through to the
+      existing CDP path). When the operator sets
+      BRIGHT_DATA_UNLOCKER_ZONE=web_unlocker1 in .env, all article
+      fetches route through REST.
+
+      # WHAT THIS SHIPS NOW vs. PHASE 10+11 LATER
+      Q2 is the smallest viable subset of Phase 10+11. It fixes the
+      symptom (empty article content on Windows). The larger
+      Phase 10+11 work — ArticleQueue table, two-phase pipeline,
+      crash recovery, separate concurrency pool — is still planned
+      but deferred. Q2 does not block or conflict with that work;
+      Phase 10+11 will reuse article_fetch() unchanged.
+
+      # ACCEPTANCE
+      - With BRIGHT_DATA_UNLOCKER_ZONE set: article fetches succeed
+        on Windows with non-empty raw_content.
+      - With BRIGHT_DATA_UNLOCKER_ZONE empty: behaviour is identical
+        to v0.10 (CDP via BrowserPool → one-shot fallback).
+      - execute_query()'s 401/403/429 retry logic still wraps the
+        REST path because article_fetch() raises_for_status().
+
+      # FILES AFFECTED
+      - backend/app/core/config.py (add bright_data_unlocker_zone)
+      - backend/app/services/bright_data.py (new article_fetch();
+        router added to browser_fetch())
+
+  Q3_phase_16_3_reconsidered_and_dropped_again:
+    priority: NONE
+    estimated_hours: 0
+    title: Phase 16.3 (block duplicate scans) — DROPPED a second time
+    spec: |
+      The source improvement plan flagged Phase 16.3 as CRITICAL on
+      2026-05-29. We re-asked the user given the v09 "always allow
+      stacking" decision (see v09_dropped_proposals lines 4066-4069
+      and L5 SCOPE line 3890). User reaffirmed:
+        "Keep always allow stacking" (2026-05-29).
+      No change to api/scan.py. This block exists solely to record
+      that the contradiction was surfaced, reviewed, and resolved in
+      favour of the existing behaviour.
