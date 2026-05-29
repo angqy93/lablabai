@@ -176,7 +176,21 @@ async def _tick() -> None:
         spawned: list[tuple[ScanRequest, str]] = []
         for sched, primary in due:
             # Advance BEFORE firing so a crash mid-scan doesn't loop.
-            next_run = now + timedelta(hours=sched.frequency_hours)
+            # Clock-anchored daily schedules roll forward to the next
+            # HH:MM UTC; legacy interval schedules use frequency_hours.
+            if (
+                sched.scheduled_hour_utc is not None
+                and sched.scheduled_minute_utc is not None
+            ):
+                from app.db.repositories import _next_daily_run_utc
+
+                next_run = _next_daily_run_utc(
+                    now=now,
+                    hour=sched.scheduled_hour_utc,
+                    minute=sched.scheduled_minute_utc,
+                )
+            else:
+                next_run = now + timedelta(hours=sched.frequency_hours)
             sched.last_run_at = now
             sched.next_run_at = next_run
             sched.updated_at = now

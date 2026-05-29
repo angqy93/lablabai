@@ -193,43 +193,87 @@ async def list_companies_with_latest_scan(
 # ---------------------------------------------------------------------------
 
 
+def _next_daily_run_utc(
+    *,
+    now,
+    hour: int,
+    minute: int,
+):
+    """Return the next datetime in UTC at HH:MM strictly after `now`.
+
+    If today's HH:MM is still in the future, that's the next run.
+    Otherwise roll forward by one day.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    candidate = now.replace(
+        hour=hour, minute=minute, second=0, microsecond=0, tzinfo=timezone.utc
+    )
+    if candidate <= now:
+        candidate = candidate + timedelta(days=1)
+    return candidate
+
+
 async def upsert_schedule_config(
     session: AsyncSession,
     *,
     primary_id: int,
     frequency_hours: int = 24,
+    scheduled_hour_utc: int | None = None,
+    scheduled_minute_utc: int | None = None,
 ) -> ScheduleConfig:
-    """K1: ensure a ScheduleConfig row exists for `primary_id` and bump
-    last_run_at / next_run_at to (now, now + frequency_hours).
+    """K1: ensure a ScheduleConfig row exists for `primary_id`.
 
-    Idempotent — preserves `frequency_hours` on existing rows so an
-    operator can change cadence without it being clobbered by a scan.
-    Always sets enabled=True (this gets called from scan launch — Peter
-    explicitly wants the company in his watchlist).
+    Default behaviour (called from a scan launch): bump
+    last_run_at / next_run_at to (now, now + frequency_hours) so the
+    daily cron will fire again ~24h from now. Always enables the row.
+
+    When `scheduled_hour_utc` + `scheduled_minute_utc` are passed (e.g.
+    from the ecosystem-page time-of-day picker), the row is anchored to
+    that wall-clock time instead — next_run_at becomes the next
+    occurrence of HH:MM UTC strictly after `now`. The two columns are
+    persisted so the cron worker can keep rolling forward.
     """
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timezone, timedelta
 
     now = datetime.now(timezone.utc)
-    next_run = now + timedelta(hours=frequency_hours)
+
+    if scheduled_hour_utc is not None and scheduled_minute_utc is not None:
+        next_run = _next_daily_run_utc(
+            now=now, hour=scheduled_hour_utc, minute=scheduled_minute_utc
+        )
+        update_set = {
+            "enabled": True,
+            "scheduled_hour_utc": scheduled_hour_utc,
+            "scheduled_minute_utc": scheduled_minute_utc,
+            "next_run_at": next_run,
+            "updated_at": now,
+        }
+    else:
+        next_run = now + timedelta(hours=frequency_hours)
+        update_set = {
+            "enabled": True,
+            "last_run_at": now,
+            "next_run_at": next_run,
+            "updated_at": now,
+        }
+
     stmt = (
         pg_insert(ScheduleConfig.__table__)
         .values(
             primary_id=primary_id,
             frequency_hours=frequency_hours,
             enabled=True,
-            last_run_at=now,
+            scheduled_hour_utc=scheduled_hour_utc,
+            scheduled_minute_utc=scheduled_minute_utc,
+            last_run_at=now if scheduled_hour_utc is None else None,
             next_run_at=next_run,
             created_at=now,
             updated_at=now,
         )
         .on_conflict_do_update(
             constraint="uq_schedule_primary",
-            set_={
-                "enabled": True,
-                "last_run_at": now,
-                "next_run_at": next_run,
-                "updated_at": now,
-            },
+            set_=update_set,
         )
         .returning(ScheduleConfig.__table__)
     )

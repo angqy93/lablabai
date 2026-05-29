@@ -171,6 +171,31 @@ export const api = {
       throw new Error(`API ${res.status} watchlist remove: ${text.slice(0, 200)}`);
     }
   },
+  setSchedule: async (
+    company: string,
+    hour_utc: number,
+    minute_utc: number
+  ) => {
+    const res = await fetch(
+      `${BASE}/api/watchlist/${encodeURIComponent(company)}/schedule`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hour_utc, minute_utc, enabled: true }),
+      }
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`API ${res.status} schedule: ${text.slice(0, 200)}`);
+    }
+    return (await res.json()) as {
+      primary: string;
+      scheduled_hour_utc: number;
+      scheduled_minute_utc: number;
+      enabled: boolean;
+      next_run_at: string | null;
+    };
+  },
   directory: (q: string, opts: { curatedOnly?: boolean; limit?: number } = {}) => {
     const params = new URLSearchParams();
     params.set("q", q);

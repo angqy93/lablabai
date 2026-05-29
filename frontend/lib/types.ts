@@ -304,6 +304,8 @@ export interface WatchlistItem {
   next_run_at_utc: string | null;
   frequency_hours: number;
   schedule_enabled: boolean;
+  scheduled_hour_utc: number | null;
+  scheduled_minute_utc: number | null;
 }
 
 export interface SignalFirstSeenItem {
@@ -437,20 +439,6 @@ export interface StartScanRequest {
   // additional_companies as the entire ecosystem.
   use_picker_only?: boolean;
 }
-
-// G8: one SSE phase the /scanning page tracks visually.
-export type ScanPhaseId =
-  | "ecosystem"
-  | "scraping"
-  | "analysis"
-  | "reinforcement"
-  | "followup"
-  | "synthesis"
-  | "verification"
-  | "narrative"
-  | "propagation"
-  | "complete"
-  | "error";
 
 export interface BriefBottleneck {
   layer: string | null;

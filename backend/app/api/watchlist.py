@@ -13,12 +13,16 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.engine import get_session
 from app.db.models import Company, Scan, ScheduleConfig
-from app.db.repositories import find_company_by_name_or_alias
+from app.db.repositories import (
+    find_company_by_name_or_alias,
+    upsert_schedule_config,
+)
 
 router = APIRouter(prefix="/api/watchlist", tags=["watchlist"])
 
@@ -106,6 +110,12 @@ async def list_watchlist(session: AsyncSession = Depends(get_session)):
             ),
             "frequency_hours": sched.frequency_hours if sched else 24,
             "schedule_enabled": sched.enabled if sched else False,
+            "scheduled_hour_utc": (
+                sched.scheduled_hour_utc if sched else None
+            ),
+            "scheduled_minute_utc": (
+                sched.scheduled_minute_utc if sched else None
+            ),
         })
 
     # Sort: scanned_today desc, then last_scan_at desc, then name asc.
@@ -145,3 +155,48 @@ async def remove_from_watchlist(
         session.add(sched)
     await session.commit()
     return Response(status_code=204)
+
+
+class ScheduleUpdate(BaseModel):
+    """User-facing daily-cron clock setting from the ecosystem page."""
+
+    hour_utc: int = Field(..., ge=0, le=23)
+    minute_utc: int = Field(..., ge=0, le=59)
+    enabled: bool = True
+
+
+@router.put("/{company}/schedule")
+async def set_schedule(
+    company: str,
+    body: ScheduleUpdate,
+    session: AsyncSession = Depends(get_session),
+):
+    """Save a daily cron time for `company` in UTC.
+
+    The cron worker will fire the next scan at HH:MM UTC. Also flips
+    the company's cron_enabled flag so it shows up on the watchlist.
+    No admin token required — this is the user-facing setting from
+    the /ecosystem page.
+    """
+    primary = await find_company_by_name_or_alias(session, company)
+    if primary is None:
+        raise HTTPException(404, detail=f"Company not found: {company}")
+    primary.cron_enabled = True
+    session.add(primary)
+    sched = await upsert_schedule_config(
+        session,
+        primary_id=primary.id,
+        scheduled_hour_utc=body.hour_utc,
+        scheduled_minute_utc=body.minute_utc,
+    )
+    if not body.enabled:
+        sched.enabled = False
+        session.add(sched)
+    await session.commit()
+    return {
+        "primary": primary.name,
+        "scheduled_hour_utc": sched.scheduled_hour_utc,
+        "scheduled_minute_utc": sched.scheduled_minute_utc,
+        "enabled": sched.enabled,
+        "next_run_at": sched.next_run_at.isoformat() if sched.next_run_at else None,
+    }
