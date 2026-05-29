@@ -234,7 +234,7 @@ function BriefBottlenecksColumn({ bottlenecks }: { bottlenecks: BriefBottleneck[
                   <span className="text-sm font-semibold truncate">
                     {b.layer || "Unknown layer"}
                   </span>
-                  <span className="text-[10px] uppercase tracking-wider opacity-70">
+                  <span className="text-[10px] uppercase tracking-wider opacity-70 shrink-0 whitespace-nowrap ml-2">
                     {sev}% · {TREND_ARROW[b.trend || "stable"]} {b.trend || "stable"}
                   </span>
                 </div>
@@ -262,37 +262,56 @@ function BriefBottlenecksColumn({ bottlenecks }: { bottlenecks: BriefBottleneck[
                 )}
                 {b.supporting_signals && b.supporting_signals.length > 0 ? (
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {b.supporting_signals.slice(0, 3).map((s) => (
-                      <span
-                        key={s.signal_id}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px]"
-                        style={{
-                          background: "rgba(255,255,255,0.10)",
-                          color: "rgba(255,255,255,0.85)",
-                        }}
-                        title={s.signal_id}
-                      >
-                        {s.lens_id && (() => {
-                          const lens = getLensDisplay(s.lens_id);
-                          return (
-                            <span
-                              className="uppercase tracking-wider text-[9px] px-1 py-0.5 rounded"
-                              style={{ background: `${lens.color}33`, color: "#fff" }}
-                            >
-                              {lens.icon} {lens.label}
-                            </span>
-                          );
-                        })()}
-                        <span className="truncate max-w-[200px]">{s.headline}</span>
-                      </span>
-                    ))}
+                    {b.supporting_signals
+                      .filter((s) =>
+                        (s.headline && !/^sig_[a-z0-9_]+$/i.test(s.headline)) ||
+                        s.lens_id
+                      )
+                      .slice(0, 3)
+                      .map((s) => (
+                        <span
+                          key={s.signal_id}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px]"
+                          style={{
+                            background: "rgba(255,255,255,0.10)",
+                            color: "rgba(255,255,255,0.85)",
+                          }}
+                          title={s.headline || undefined}
+                        >
+                          {s.lens_id && (() => {
+                            const lens = getLensDisplay(s.lens_id);
+                            return (
+                              <span
+                                className="uppercase tracking-wider text-[9px] px-1 py-0.5 rounded"
+                                style={{ background: `${lens.color}33`, color: "#fff" }}
+                              >
+                                {lens.icon} {lens.label}
+                              </span>
+                            );
+                          })()}
+                          {s.headline && (
+                            <span className="truncate max-w-[200px]">{s.headline}</span>
+                          )}
+                        </span>
+                      ))}
                     {b.supporting_signals.length > 3 && (
-                      <span className="text-[10px] opacity-60">
-                        +{b.supporting_signals.length - 3}
+                      <span
+                        className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] opacity-60 cursor-default"
+                        style={{ background: "rgba(255,255,255,0.12)" }}
+                        title={`${b.supporting_signals.length - 3} more supporting findings`}
+                      >
+                        +{b.supporting_signals.length - 3} more
                       </span>
                     )}
                   </div>
-                ) : null}
+                ) : (
+                  <span
+                    className="text-[9px] uppercase tracking-wider opacity-40 mt-1.5 inline-block"
+                    title="This bottleneck has no linked signal evidence"
+                  >
+                    No evidence linked
+                  </span>
+                )}
                 {b.supporting_signal_evidence &&
                 b.supporting_signal_evidence.length > 0 ? (
                   <div className="mt-1.5">

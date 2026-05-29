@@ -100,7 +100,7 @@ def _resolve_signals(
             continue
         out.append(lookup.get(sid, {
             "signal_id": sid,
-            "headline": sid,
+            "headline": "",
             "lens_id": "",
             "direction": "neutral",
             "confidence": 0,

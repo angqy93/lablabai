@@ -45,7 +45,19 @@ async def get_calibration(
         )
     ).scalar_one_or_none()
     if target is None:
-        raise HTTPException(404, detail=f"Signal not in history: {signal_id}")
+        return {
+            "signal": {"signal_id": signal_id, "signal_type": None, "direction": None, "headline": None},
+            "similar_count": 0,
+            "tight_count": 0,
+            "matured_count_30d": 0,
+            "matured_count_90d": 0,
+            "avg_return_30d": None,
+            "avg_return_90d": None,
+            "hit_rate_30d": None,
+            "examples": [],
+            "has_calibration": False,
+            "is_matured": False,
+        }
 
     # Match by (signal_type, direction) — this is the coarse-grained universe.
     stmt = (

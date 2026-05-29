@@ -84,7 +84,6 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
     LensID.NEWS: [
         {"q": 'site:reuters.com "{company}"', "src": SourceType.SERP_NEWS, "time_range": "d"},
         {"q": 'site:cnbc.com "{company}"', "src": SourceType.SERP_NEWS, "time_range": "d"},
-        {"q": 'site:seekingalpha.com "{ticker}"', "src": SourceType.SERP_NEWS, "time_range": "w"},
     ],
     # ── INDUSTRY: production, pricing, market share, competition.
     LensID.INDUSTRY: [

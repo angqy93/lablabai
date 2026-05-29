@@ -245,6 +245,14 @@ export interface SummaryNewsBullet {
   source_urls: string[];
 }
 
+export interface TopNewsItem {
+  headline: string;
+  url: string;
+  source: string;
+  age_label: string | null;
+  direction: Direction;
+}
+
 export interface SummaryResponse {
   company_name: string;
   ticker: string | null;
@@ -253,6 +261,7 @@ export interface SummaryResponse {
   opportunity: SummaryCard | null;
   risk: SummaryCard | null;
   has_data: boolean;
+  top_news?: TopNewsItem[];
 }
 
 export function isNarrativeCard(c: SummaryCard | null | undefined): c is SummaryCardNarrative {
@@ -323,6 +332,13 @@ export interface NewsCountsResponse {
   jobs: number;
   other: number;
   total: number;
+  by_lens?: {
+    social: number;
+    news: number;
+    industry: number;
+    fundamentals: number;
+    context: number;
+  };
 }
 
 export interface SentimentTone {
@@ -561,6 +577,7 @@ export interface DashboardSnapshotResponse {
   };
   brief?: Omit<BriefResponse, "scan_id" | "primary" | "scan_completed_at" | "has_brief">;
   summary_cards?: SummaryResponse;
+  top_news?: TopNewsItem[];
   narrative?: Record<string, SummaryResponse>;
   news_top_50?: NewsItem[];
   stock_chart?: {
@@ -594,4 +611,12 @@ export interface ScanCalendarEntry {
 export interface ScanCalendarResponse {
   company_name: string;
   dates: ScanCalendarEntry[];
+}
+
+export interface PeerViewResponse {
+  summary: SummaryResponse;
+  news_items: NewsItem[];
+  catalysts: CatalystItem[];
+  signal_markers: SignalFirstSeenItem[];
+  readacross: ReadacrossResponse | null;
 }

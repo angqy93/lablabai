@@ -98,7 +98,7 @@ async def build_dashboard_snapshot(
                 entry
                 or {
                     "signal_id": sid,
-                    "headline": sid,
+                    "headline": "",
                     "lens_id": "",
                     "direction": "neutral",
                     "confidence": 0,
@@ -267,21 +267,67 @@ async def build_dashboard_snapshot(
     }
 
     # 8. summary_cards (from primary's CompanyScan).
-    primary_cs = (
+    # Fetch the full row so we can fall back to extracted_signals when
+    # summary_cards hasn't been materialized yet (mirrors /api/summary logic).
+    primary_cs_row = (
         await session.execute(
-            select(CompanyScan.summary_cards).where(
+            select(CompanyScan).where(
                 CompanyScan.scan_id == scan.id,
                 CompanyScan.company_id == primary.id,
             )
         )
     ).scalar_one_or_none()
-    summary_cards = primary_cs or {
-        "news_summary": ["", "", ""],
-        "opportunity": None,
-        "risk": None,
-    }
 
-    # 9. News (top 50 fact-class for primary).
+    _raw_cards = primary_cs_row.summary_cards if primary_cs_row else None
+    _has_real = bool(
+        (_raw_cards or {}).get("opportunity")
+        or (_raw_cards or {}).get("risk")
+        or any((_raw_cards or {}).get("news_summary") or [])
+    )
+
+    if _has_real:
+        summary_cards = _raw_cards
+    else:
+        # Fallback: derive from extracted_signals + Scan.narratives.
+        from app.services.summary_builder import build_summary as _build_summary
+
+        _extracted = list((primary_cs_row.extracted_signals or []) if primary_cs_row else [])
+        _derived = _build_summary(
+            company_name=primary.name,
+            ticker=primary.ticker,
+            extracted_signals=_extracted,
+        )
+        _narratives = (scan.narratives or {}) if isinstance(scan.narratives, dict) else {}
+        _narrative = _narratives.get(primary.name)
+        if isinstance(_narrative, dict):
+            _opp = _narrative.get("opportunity")
+            if isinstance(_opp, dict):
+                _derived["opportunity"] = {
+                    "hook": _opp.get("hook") or "",
+                    "narrative": _opp.get("narrative") or "",
+                    "why_it_matters": _opp.get("why_it_matters") or "",
+                    "source_urls": _opp.get("source_urls") or [],
+                }
+            _rsk = _narrative.get("risk")
+            if isinstance(_rsk, dict):
+                _derived["risk"] = {
+                    "hook": _rsk.get("hook") or "",
+                    "narrative": _rsk.get("narrative") or "",
+                    "why_it_matters": _rsk.get("why_it_matters") or "",
+                    "source_urls": _rsk.get("source_urls") or [],
+                }
+            if not any(_derived.get("news_summary") or []):
+                _hooks = [
+                    _narrative[k]["hook"]
+                    for k in ("opportunity", "risk")
+                    if isinstance(_narrative.get(k), dict) and _narrative[k].get("hook")
+                ]
+                while len(_hooks) < 3:
+                    _hooks.append("")
+                _derived["news_summary"] = _hooks[:3]
+        summary_cards = _derived
+
+    # 9. News (top 50 fact-class for primary) + top 5 news/analyst for summary card.
     news_rows = list(
         (
             await session.execute(
@@ -314,6 +360,19 @@ async def build_dashboard_snapshot(
         }
         for r in news_rows
     ]
+
+    # Top 5 news/analyst articles for the News Summary card.
+    top_news = [
+        {
+            "headline": r.headline,
+            "url": r.url,
+            "source": r.source or "",
+            "age_label": None,  # snapshot age; not computed at build time
+            "direction": r.direction or "neutral",
+        }
+        for r in news_rows
+        if r.source_class in ("news", "analyst")
+    ][:5]
 
     # 10. Stock chart — quotes + signal first-seen markers for the primary.
     tickers = [primary.ticker] if primary.ticker else []
@@ -438,6 +497,7 @@ async def build_dashboard_snapshot(
         "ecosystem": ecosystem_payload,
         "brief": brief_payload,
         "summary_cards": summary_cards,
+        "top_news": top_news,
         "narrative": scan.narratives or {},
         "news_top_50": news_top_50,
         "stock_chart": stock_chart_payload,

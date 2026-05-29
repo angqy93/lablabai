@@ -13,11 +13,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+from datetime import datetime as _dt, timezone
 from functools import partial
+from pathlib import Path
 from urllib.parse import quote_plus
 
 import httpx
+import trafilatura
 from playwright.sync_api import sync_playwright
 
 from app.core.config import settings
@@ -25,6 +29,31 @@ from app.models.schemas import ScrapeQuery, ScrapeResult, SourceType
 from app.services.query_gen import SOURCE_WEIGHTS
 
 logger = logging.getLogger(__name__)
+
+# Debug output directory — set SCRAPE_DEBUG=1 env var to enable.
+# Files land in <project_root>/scrape_debug/
+_DEBUG_ENABLED = os.environ.get("SCRAPE_DEBUG", "0") not in ("0", "", "false", "False")
+_DEBUG_DIR = Path(__file__).parent.parent.parent.parent / "scrape_debug"
+
+
+def _dbg(filename: str, content: str) -> None:
+    """Write debug file. Silent no-op on any error."""
+    if not _DEBUG_ENABLED:
+        return
+    try:
+        _DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        (_DEBUG_DIR / filename).write_text(content, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _dbg_prefix(query: "ScrapeQuery") -> str:
+    ts = _dt.now(timezone.utc).strftime("%H%M%S")
+    co = re.sub(r"[^a-zA-Z0-9]", "_", (query.company_name or "")[:12])
+    lid = (query.lens_id or "x")[:8]
+    qid = (query.query_id or "")[:12]
+    return f"{ts}_{co}_{lid}_{qid}"
+
 
 REQUEST_TIMEOUT = 90.0
 BROWSER_TIMEOUT = 90_000  # ms for Playwright
@@ -73,6 +102,36 @@ def _headers() -> dict[str, str]:
 def _domain(url: str) -> str:
     m = re.search(r"https?://(?:www\.)?([^/]+)", url)
     return m.group(1) if m else "unknown"
+
+
+def _html_to_text(html: str, url: str = "") -> str:
+    """Extract clean article text via trafilatura, falling back to regex strip."""
+    text = trafilatura.extract(
+        html,
+        url=url or None,
+        include_comments=False,
+        include_tables=True,
+        favor_recall=True,
+    )
+    if text:
+        return text
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()
+
+
+def _article_to_raw_content(html: str, url: str) -> str:
+    """Wrap trafilatura-extracted text in the SERP JSON envelope format so
+    _extract_from_raw_content() in news_ranker.py can parse it like a
+    SERP search result and produce NewsItem rows."""
+    text = _html_to_text(html, url=url)
+    return json.dumps({
+        "organic": [{
+            "link": url,
+            "title": text[:200],
+            "description": text,
+            "source": _domain(url),
+            "date": "",
+        }]
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -246,10 +305,8 @@ def _browser_fetch_sync(url: str, wss: str) -> str:
 async def article_fetch(url: str) -> str:
     """Fetch a URL via Bright Data Web Unlocker (REST API).
 
-    Phase 22.2: pure async httpx — no Playwright, no thread pool, no
-    Windows event-loop hazards. Returns rendered page text (HTML
-    stripped + whitespace collapsed). Raises on HTTP error so the
-    execute_query retry wrapper can react.
+    Returns raw HTML so callers can run trafilatura on it.
+    Raises on HTTP error so the execute_query retry wrapper can react.
     """
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         resp = await client.post(
@@ -264,9 +321,13 @@ async def article_fetch(url: str) -> str:
         resp.raise_for_status()
 
     html = resp.text
-    text = re.sub(r"<[^>]+>", " ", html)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    # Write raw HTML for debugging regardless of SCRAPE_DEBUG so article
+    # content issues are always diagnosable.
+    if _DEBUG_ENABLED:
+        domain = re.sub(r"[^a-zA-Z0-9]", "_", _domain(url)[:20])
+        ts = _dt.now(timezone.utc).strftime("%H%M%S_%f")[:10]
+        _dbg(f"{ts}_{domain}_unlocker.html", html)
+    return html
 
 
 async def browser_fetch(url: str) -> str:
@@ -322,7 +383,16 @@ PAYWALL_DOMAINS: frozenset[str] = frozenset({
     "nytimes.com",
     "finance.yahoo.com",
     "yahoo.com",
+    # Social platforms: Web Unlocker returns empty/blocked pages.
+    # These are handled by the Bright Data Dataset API instead.
+    "x.com",
+    "twitter.com",
+    "reddit.com",
 })
+
+# Social platform domain sets for Dataset API routing.
+_X_DOMAINS: frozenset[str] = frozenset({"x.com", "twitter.com"})
+_REDDIT_DOMAINS: frozenset[str] = frozenset({"reddit.com", "www.reddit.com"})
 
 
 def _is_paywalled(url: str) -> bool:
@@ -351,6 +421,95 @@ def _source_credibility(url: str) -> float:
         if parent in SOURCE_WEIGHTS:
             return SOURCE_WEIGHTS[parent]
     return 0.5  # default
+
+
+# ---------------------------------------------------------------------------
+# Bright Data Datasets v3 API — structured data for X / Reddit
+# ---------------------------------------------------------------------------
+
+_DATASETS_API = "https://api.brightdata.com/datasets/v3/scrape"
+
+
+async def _dataset_fetch(dataset_id: str, urls: list[str]) -> list[dict]:
+    """POST to Bright Data Datasets v3 API (synchronous with notify=false).
+
+    Returns a list of result dicts. Error records (missing url / error key)
+    are filtered out. Returns [] on any failure so the caller can continue
+    with other results.
+    """
+    if not dataset_id or not urls:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await client.post(
+                f"{_DATASETS_API}?dataset_id={dataset_id}&notify=false&include_errors=true",
+                headers=_headers(),
+                json={"input": [{"url": u} for u in urls]},
+            )
+            resp.raise_for_status()
+        # Bright Data returns NDJSON (one JSON object per line), NOT a JSON array.
+        # resp.json() fails with "Extra data" — parse line by line instead.
+        _dbg(
+            f"{_dt.now(timezone.utc).strftime('%H%M%S')}_{dataset_id[:12]}_raw_response.txt",
+            resp.text[:50000],
+        )
+        data: list[dict] = []
+        for line in resp.text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    data.append(obj)
+            except json.JSONDecodeError:
+                pass
+        return [r for r in data if r.get("url") and not r.get("error")]
+    except Exception as exc:
+        logger.warning("Dataset fetch failed (dataset=%s, urls=%s): %s", dataset_id, urls, exc)
+        return []
+
+
+def _tweet_to_raw_content(tweet: dict) -> str:
+    """Map a Bright Data X Dataset tweet object to a SERP JSON envelope."""
+    url = tweet.get("url", "")
+    text = tweet.get("description") or ""
+    engagement = (
+        f"Likes: {tweet.get('likes', 0)}, Reposts: {tweet.get('reposts', 0)}, "
+        f"Views: {tweet.get('views', 0)}, Replies: {tweet.get('replies', 0)}"
+    )
+    full_text = f"{text}\n\n{engagement}".strip()
+    author = tweet.get("name") or tweet.get("user_posted") or ""
+    return json.dumps({
+        "organic": [{
+            "link": url,
+            "title": f"{author}: {text[:150]}".strip(": "),
+            "description": full_text,
+            "source": "x.com",
+            "date": tweet.get("date_posted") or "",
+        }]
+    })
+
+
+def _reddit_post_to_raw_content(post: dict) -> str:
+    """Map a Bright Data Reddit Dataset post object to a SERP JSON envelope."""
+    url = post.get("url", "")
+    title = post.get("title") or ""
+    body = post.get("selftext") or post.get("description") or ""
+    engagement = (
+        f"Score: {post.get('score', 0)}, Comments: {post.get('num_comments', 0)}, "
+        f"Upvote ratio: {post.get('upvote_ratio', '')}"
+    )
+    full_text = "\n\n".join(p for p in (title, body, engagement) if p).strip()
+    return json.dumps({
+        "organic": [{
+            "link": url,
+            "title": title[:200],
+            "description": full_text,
+            "source": "reddit.com",
+            "date": post.get("date_posted") or post.get("created_utc") or "",
+        }]
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -421,12 +580,30 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
         # G1: SERP snippet result #0 — cheap immediate context, kept so the
         # analyst always has something even if every browser_fetch fails.
         snippet_url = article_urls[0] if article_urls else query.query_text
-        # R7 fix: news_ranker.rank_news → _extract_from_raw_content expects a
-        # JSON envelope with news[] / organic[] entries. Prefer the JSON
-        # envelope rebuilt by serp_search; fall back to clean text for older
-        # callers / SERP rows that returned no parsed envelope.
+        # Always produce a JSON envelope so news_ranker._extract_from_raw_content
+        # can parse it. Prefer the envelope rebuilt by serp_search; if it is
+        # empty (HTML SERP fallback, or no organic/news keys) build one from
+        # the raw_text so the item is never silently discarded downstream.
         envelope_json = item.get("envelope_json") or ""
-        raw_content_for_persist = envelope_json or item["raw_text"][:5000]
+        if envelope_json:
+            raw_content_for_persist = envelope_json
+        else:
+            raw_content_for_persist = json.dumps({
+                "organic": [{
+                    "link": snippet_url,
+                    "title": f"SERP: {query.query_text[:100]}",
+                    "description": item["raw_text"],
+                    "source": _domain(snippet_url) if snippet_url.startswith("http") else "Google",
+                    "date": "",
+                }]
+            })
+        pfx = _dbg_prefix(query)
+        _dbg(
+            f"{pfx}_serp_raw.txt",
+            f"QUERY: {query.query_text}\nLENS: {query.lens_id}\nSOURCE_TYPE: {query.source_type}\n"
+            f"ARTICLE_URLS: {article_urls}\nENVELOPE_JSON_LEN: {len(envelope_json)}\n"
+            f"RAW_TEXT:\n{item.get('raw_text', '')[:10000]}",
+        )
         results: list[ScrapeResult] = [
             ScrapeResult(
                 query_id=query.query_id,
@@ -437,7 +614,7 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
                 url=snippet_url,
                 title=f"SERP: {query.query_text[:100]}",
                 snippet=item["raw_text"][:500],
-                raw_content=raw_content_for_persist[:8000],
+                raw_content=raw_content_for_persist,
                 source_name=_domain(snippet_url) if snippet_url.startswith("http") else "Google",
                 source_credibility=0.5,
                 article_urls=article_urls[:5],
@@ -463,11 +640,67 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
                 logger.warning("M5 article fetch failed for %s: %s", url, exc)
                 return None
 
+        # Route social platform URLs to Dataset API instead of Web Unlocker.
+        # (x.com / twitter.com / reddit.com are in PAYWALL_DOMAINS so they
+        # would be skipped by the existing check — handle them first.)
+        x_urls = [u for u in article_urls if _domain(u) in _X_DOMAINS]
+        reddit_urls = [u for u in article_urls if _domain(u) in _REDDIT_DOMAINS]
+        other_urls = [
+            u for u in article_urls
+            if _domain(u) not in _X_DOMAINS and _domain(u) not in _REDDIT_DOMAINS
+        ]
+
+        if x_urls and settings.bright_data_x_dataset_id:
+            tweets = await _dataset_fetch(settings.bright_data_x_dataset_id, x_urls)
+            _dbg(f"{pfx}_x_dataset.json", json.dumps(tweets, indent=2, ensure_ascii=False))
+            for tw in tweets:
+                url = tw.get("url", "")
+                if not url:
+                    continue
+                rc = _tweet_to_raw_content(tw)
+                results.append(ScrapeResult(
+                    query_id=f"{query.query_id}_x{len(results)}",
+                    company_name=query.company_name,
+                    lens_id=query.lens_id,
+                    tier=query.tier,
+                    source_type=query.source_type,
+                    url=url,
+                    title=(tw.get("description") or "")[:150],
+                    snippet=(tw.get("description") or "")[:500],
+                    raw_content=rc,
+                    source_name="x.com",
+                    source_credibility=0.75,
+                    article_urls=[url],
+                ))
+
+        if reddit_urls and settings.bright_data_reddit_dataset_id:
+            posts = await _dataset_fetch(settings.bright_data_reddit_dataset_id, reddit_urls)
+            _dbg(f"{pfx}_reddit_dataset.json", json.dumps(posts, indent=2, ensure_ascii=False))
+            for post in posts:
+                url = post.get("url", "")
+                if not url:
+                    continue
+                rc = _reddit_post_to_raw_content(post)
+                results.append(ScrapeResult(
+                    query_id=f"{query.query_id}_rd{len(results)}",
+                    company_name=query.company_name,
+                    lens_id=query.lens_id,
+                    tier=query.tier,
+                    source_type=query.source_type,
+                    url=url,
+                    title=(post.get("title") or "")[:150],
+                    snippet=(post.get("selftext") or post.get("description") or "")[:500],
+                    raw_content=rc,
+                    source_name="reddit.com",
+                    source_credibility=0.70,
+                    article_urls=[url],
+                ))
+
         # R3: skip paywalled domains — the SERP snippet from those sites
         # already carries the headline + lead paragraph; scraping returns
         # a subscribe prompt that pollutes the analyst's context.
         target_urls: list[str] = []
-        for u in article_urls:
+        for u in other_urls:
             if len(target_urls) >= depth:
                 break
             if _is_paywalled(u):
@@ -477,9 +710,16 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
         htmls = await asyncio.gather(*[_fetch_one(u) for u in target_urls])
         for url, html in zip(target_urls, htmls):
             if not html:
+                _dbg(f"{pfx}_art{len(results)}_EMPTY.txt", f"URL: {url}\n(empty response)")
                 continue
-            text = re.sub(r"<[^>]+>", " ", html)
-            text = re.sub(r"\s+", " ", text).strip()
+            text = _html_to_text(html, url=url)
+            art_rc = _article_to_raw_content(html, url)
+            _dbg(
+                f"{pfx}_art{len(results)}_content.txt",
+                f"URL: {url}\nTEXT_LEN: {len(text)}\nHTML_LEN: {len(html)}\n"
+                f"ENVELOPE_LEN: {len(art_rc)}\n\nTEXT:\n{text[:5000]}\n\n"
+                f"HTML (first 3000):\n{html[:3000]}",
+            )
             if not text:
                 continue
             results.append(
@@ -492,12 +732,35 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
                     url=url,
                     title=text[:150],
                     snippet=text[:500],
-                    raw_content=text[:5000],
+                    raw_content=art_rc,
                     source_name=_domain(url),
                     source_credibility=_source_credibility(url),
                     article_urls=[url],
                 )
             )
+        def _rc_summary(r: ScrapeResult) -> str:
+            rc = r.raw_content or ""
+            is_j = rc.lstrip().startswith("{")
+            valid_j = False
+            if is_j:
+                try:
+                    json.loads(rc)
+                    valid_j = True
+                except Exception:
+                    pass
+            return (
+                f"URL: {r.url}\n"
+                f"RC_LEN: {len(rc)}  is_json={is_j}  json_valid={valid_j}\n"
+                f"SNIPPET: {r.snippet[:200]}"
+            )
+
+        _dbg(
+            f"{pfx}_results_summary.txt",
+            f"QUERY: {query.query_text}\nLENS: {query.lens_id}\n"
+            f"RESULTS_COUNT: {len(results)}\n\n" + "\n---\n".join(
+                _rc_summary(r) for r in results
+            ),
+        )
         return results
 
     # All page scraping → Scraping Browser (handles CAPTCHAs + JS)
@@ -506,9 +769,16 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
         SourceType.BROWSER,
         SourceType.WEB_UNLOCKER,
     ):
+        pfx = _dbg_prefix(query)
         html = await browser_fetch(query.query_text)
-        text = re.sub(r"<[^>]+>", " ", html)
-        text = re.sub(r"\s+", " ", text).strip()
+        text = _html_to_text(html, url=query.query_text)
+        rc = _article_to_raw_content(html, url=query.query_text)
+        _dbg(
+            f"{pfx}_browser.txt",
+            f"URL: {query.query_text}\nLENS: {query.lens_id}\n"
+            f"HTML_LEN: {len(html)}\nTEXT_LEN: {len(text)}\nRC_LEN: {len(rc)}\n\n"
+            f"TEXT:\n{text[:8000]}\n\nHTML (first 3000):\n{html[:3000]}",
+        )
         return [
             ScrapeResult(
                 query_id=query.query_id,
@@ -519,7 +789,7 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
                 url=query.query_text,
                 title=text[:150],
                 snippet=text[:500],
-                raw_content=text[:5000],
+                raw_content=rc,
                 source_name=_domain(query.query_text),
                 source_credibility=_source_credibility(query.query_text),
             )

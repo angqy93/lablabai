@@ -11,6 +11,7 @@ import type {
   EvidenceRecord,
   NewsCountsResponse,
   NewsResponse,
+  PeerViewResponse,
   ScanCalendarResponse,
   SignalFirstSeenItem,
   QuotesResponse,
@@ -90,7 +91,7 @@ export const api = {
   },
   news: (
     company: string,
-    opts: { limit?: number; classes?: SourceClass[]; primary?: string } = {}
+    opts: { limit?: number; classes?: SourceClass[]; primary?: string; lens?: string } = {}
   ) => {
     const params = new URLSearchParams();
     params.set("limit", String(opts.limit ?? 10));
@@ -99,6 +100,9 @@ export const api = {
     }
     if (opts.primary) {
       params.set("primary", opts.primary);
+    }
+    if (opts.lens) {
+      params.set("lens", opts.lens);
     }
     return getJSON<NewsResponse>(
       `/api/news/${encodeURIComponent(company)}?${params.toString()}`
@@ -113,6 +117,10 @@ export const api = {
   readacross: (primary: string, peer: string) =>
     getJSON<ReadacrossResponse>(
       `/api/readacross/${encodeURIComponent(primary)}/${encodeURIComponent(peer)}`
+    ),
+  peer: (primary: string, peer: string) =>
+    getJSON<PeerViewResponse>(
+      `/api/peer/${encodeURIComponent(primary)}/${encodeURIComponent(peer)}`
     ),
   brief: (primary: string) =>
     getJSON<BriefResponse>(`/api/brief/${encodeURIComponent(primary)}`),

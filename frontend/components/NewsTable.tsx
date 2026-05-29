@@ -1,39 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import {
-  FileDown,
-  SlidersHorizontal,
-  Newspaper,
-  MessagesSquare,
-} from "lucide-react";
+import { FileDown } from "lucide-react";
 import { api } from "@/lib/api";
-import type {
-  Direction,
-  NewsCountsResponse,
-  NewsResponse,
-  SentimentResponse,
-  SourceClass,
-} from "@/lib/types";
+import type { NewsCountsResponse, NewsResponse } from "@/lib/types";
+import { LENS_OPTIONS, type CanonicalLensId } from "@/lib/lens-config";
 import { DirectionChip } from "./DirectionChip";
-import { SentimentPulse } from "./SentimentPulse";
 import { getLensDisplay } from "@/lib/lens-config";
 
-type Tab = "news" | "sentiment";
-
-const TAB_DEFS: Array<{
-  key: Tab;
-  label: string;
-  icon: React.ReactNode;
-  classes?: SourceClass[];
-}> = [
-  // F11: Filings + Workforce tabs removed (no real content; the
-  // filing source_class is always empty and Workforce was LinkedIn /
-  // Glassdoor pages that don't move verdicts).
-  { key: "news", label: "News & Analyst", icon: <Newspaper size={14} />, classes: ["news", "analyst"] },
-  { key: "sentiment", label: "Sentiment", icon: <MessagesSquare size={14} /> },
-];
+type Tab = CanonicalLensId;
 
 interface Props {
   companyName: string;
@@ -44,16 +20,10 @@ export function NewsTable({ companyName, ticker }: Props) {
   const router = useRouter();
   const [tab, setTab] = useState<Tab>("news");
   const [data, setData] = useState<NewsResponse | null>(null);
-  const [sentiment, setSentiment] = useState<SentimentResponse | null>(null);
   const [counts, setCounts] = useState<NewsCountsResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [directionFilter, setDirectionFilter] = useState<Direction | "all">("all");
 
-  useEffect(() => {
-    setDirectionFilter("all");
-  }, [tab, companyName]);
-
-  // F9: fetch tab counts once per company.
+  // Fetch lens counts once per company.
   useEffect(() => {
     let cancelled = false;
     api
@@ -65,50 +35,27 @@ export function NewsTable({ companyName, ticker }: Props) {
     };
   }, [companyName]);
 
+  // Fetch news items for the active lens tab.
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-
-    async function load() {
-      try {
-        if (tab === "sentiment") {
-          const r = await api.sentiment(companyName);
-          if (!cancelled) {
-            setSentiment(r);
-            setData(null);
-          }
-        } else {
-          const def = TAB_DEFS.find((t) => t.key === tab)!;
-          const r = await api.news(companyName, { limit: 15, classes: def.classes });
-          if (!cancelled) {
-            setData(r);
-            setSentiment(null);
-          }
-        }
-      } catch {
-        if (!cancelled) {
-          setData(null);
-          setSentiment(null);
-        }
-      } finally {
+    api
+      .news(companyName, { limit: 15, lens: tab })
+      .then((r) => {
+        if (!cancelled) setData(r);
+      })
+      .catch(() => {
+        if (!cancelled) setData(null);
+      })
+      .finally(() => {
         if (!cancelled) setLoading(false);
-      }
-    }
-
-    load();
+      });
     return () => {
       cancelled = true;
     };
   }, [tab, companyName]);
 
   const items = data?.items ?? [];
-  const filtered = useMemo(
-    () =>
-      directionFilter === "all"
-        ? items
-        : items.filter((i) => i.direction === directionFilter),
-    [items, directionFilter]
-  );
 
   return (
     <div className="card p-6">
@@ -128,61 +75,43 @@ export function NewsTable({ companyName, ticker }: Props) {
             </span>
           ) : null}
         </h2>
-        <div className="flex items-center gap-2">
-          {/* L4d: PDF export is not built yet. Badge it "Soon" rather than
-              dangling a disabled button without explanation. */}
-          <button
-            className="btn-ghost flex items-center gap-2 opacity-60 cursor-not-allowed"
-            disabled
-            title="PDF export coming soon"
+        <button
+          className="btn-ghost flex items-center gap-2 opacity-60 cursor-not-allowed"
+          disabled
+          title="PDF export coming soon"
+        >
+          <FileDown size={14} /> Export PDF
+          <span
+            className="text-[9px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded"
+            style={{ background: "var(--color-bg-card-alt)", color: "var(--color-ink-muted)" }}
           >
-            <FileDown size={14} /> Export PDF
-            <span
-              className="text-[9px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded"
-              style={{ background: "var(--color-bg-card-alt)", color: "var(--color-ink-muted)" }}
-            >
-              Soon
-            </span>
-          </button>
-          {tab !== "sentiment" && (
-            <div className="relative">
-              <FilterMenu value={directionFilter} onChange={setDirectionFilter} />
-            </div>
-          )}
-        </div>
+            Soon
+          </span>
+        </button>
       </div>
 
+      {/* 5 lens tabs */}
       <div
-        className="flex items-center gap-1 mb-5 -mx-1 border-b"
+        className="flex items-center gap-1 mb-5 -mx-1 border-b overflow-x-auto"
         style={{ borderColor: "var(--color-border-soft)" }}
       >
-        {TAB_DEFS.map((t) => {
-          const count =
-            t.key === "news"
-              ? (counts?.news ?? 0) + (counts?.analyst ?? 0)
-              : t.key === "sentiment"
-              ? counts?.social ?? 0
-              : null;
+        {LENS_OPTIONS.map((lens) => {
+          const count = counts?.by_lens?.[lens.id] ?? null;
+          const active = tab === lens.id;
           return (
             <button
-              key={t.key}
-              onClick={() => setTab(t.key)}
-              className="px-3 py-2 text-sm flex items-center gap-2 -mb-px transition"
+              key={lens.id}
+              onClick={() => setTab(lens.id)}
+              className="px-3 py-2 text-sm flex items-center gap-1.5 -mb-px transition shrink-0"
               style={{
-                color:
-                  tab === t.key
-                    ? "var(--color-primary)"
-                    : "var(--color-ink-muted)",
-                borderBottom:
-                  tab === t.key
-                    ? "2px solid var(--color-primary)"
-                    : "2px solid transparent",
-                fontWeight: tab === t.key ? 600 : 500,
+                color: active ? lens.color : "var(--color-ink-muted)",
+                borderBottom: active ? `2px solid ${lens.color}` : "2px solid transparent",
+                fontWeight: active ? 600 : 500,
               }}
             >
-              {t.icon}
-              {t.label}
-              {counts && count !== null ? (
+              <span>{lens.icon}</span>
+              {lens.label}
+              {count !== null ? (
                 <span
                   className="text-xs tabular-nums"
                   style={{ color: "var(--color-ink-muted)" }}
@@ -197,19 +126,13 @@ export function NewsTable({ companyName, ticker }: Props) {
 
       {loading ? (
         <div className="py-10 text-center text-sm" style={{ color: "var(--color-ink-muted)" }}>
-          Loading {tab}…
+          Loading…
         </div>
-      ) : tab === "sentiment" ? (
-        sentiment ? (
-          <SentimentPulse data={sentiment} />
-        ) : (
-          <EmptyHint text="No sentiment data available." />
-        )
-      ) : filtered.length === 0 ? (
-        <EmptyHint text="No news items match the current filter." />
+      ) : items.length === 0 ? (
+        <EmptyHint text="No items found for this lens." />
       ) : (
         <ul className="flex flex-col">
-          {filtered.map((it, idx) => (
+          {items.map((it, idx) => (
             <li
               key={it.id}
               className="grid grid-cols-12 gap-3 items-center py-3"
@@ -293,52 +216,5 @@ function EmptyHint({ text }: { text: string }) {
     <div className="py-10 text-center text-sm" style={{ color: "var(--color-ink-muted)" }}>
       {text}
     </div>
-  );
-}
-
-interface FilterProps {
-  value: Direction | "all";
-  onChange: (v: Direction | "all") => void;
-}
-
-function FilterMenu({ value, onChange }: FilterProps) {
-  const [open, setOpen] = useState(false);
-  const options: Array<{ value: Direction | "all"; label: string }> = [
-    { value: "all", label: "All directions" },
-    { value: "positive", label: "Bullish only" },
-    { value: "negative", label: "Bearish only" },
-    { value: "neutral", label: "Neutral only" },
-  ];
-  return (
-    <>
-      <button
-        className="btn-ghost flex items-center gap-2"
-        onClick={() => setOpen((o) => !o)}
-      >
-        <SlidersHorizontal size={14} /> Filters
-      </button>
-      {open ? (
-        <div
-          className="absolute right-0 mt-2 z-10 card p-2 flex flex-col"
-          style={{ minWidth: "180px" }}
-        >
-          {options.map((o) => (
-            <button
-              key={o.value}
-              onClick={() => {
-                onChange(o.value);
-                setOpen(false);
-              }}
-              className={`text-left text-sm px-3 py-2 rounded-lg ${
-                value === o.value ? "nav-item-active" : ""
-              }`}
-              style={{ color: "var(--color-ink)" }}
-            >
-              {o.label}
-            </button>
-          ))}
-        </div>
-      ) : null}
-    </>
   );
 }
