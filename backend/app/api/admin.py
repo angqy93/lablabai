@@ -8,12 +8,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.engine import get_session
-from app.db.models import ScheduleConfig
+from app.db.models import CompanyScan, NewsItem, Scan, ScheduleConfig
 from app.db.repositories import find_company_by_name_or_alias
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -135,4 +135,57 @@ async def put_schedule(
         "frequency_hours": sc.frequency_hours,
         "enabled": sc.enabled,
         "next_run_at": sc.next_run_at.isoformat() if sc.next_run_at else None,
+    }
+
+
+@router.post(
+    "/company/{name}/wipe", dependencies=[Depends(_require_admin)]
+)
+async def wipe_company_history(
+    name: str,
+    session: AsyncSession = Depends(get_session),
+):
+    """Delete a company's scan history without removing the company itself.
+
+    Use case: a primary that was scanned and later abandoned, or a peer
+    that accumulated orphan CompanyScan/NewsItem rows (those rows carry
+    scan_id=NULL when the company appeared only as a peer, so the Scan
+    cascade misses them and the dashboard keeps showing stale data).
+
+    Deletes (in this order):
+      1. Scan rows where primary_id == company.id
+         (cascades CompanyScan/NewsItem/Bottleneck/CompanyExposure/
+         DerivedExposure/DashboardSnapshot/Recommendation/SignalHistory
+         that reference those scans).
+      2. Remaining CompanyScan rows where company_id == company.id
+         (the orphan peer rows with scan_id=NULL).
+      3. Remaining NewsItem rows where company_id == company.id.
+
+    Preserves the Company row, ScheduleConfig (cron anchor), EcosystemEdge
+    rows, and Catalyst rows. Returns a row-count summary so callers can
+    confirm what got removed.
+    """
+    co = await find_company_by_name_or_alias(session, name)
+    if co is None:
+        raise HTTPException(404, detail=f"Company not found: {name}")
+
+    scans_deleted = (
+        await session.execute(delete(Scan).where(Scan.primary_id == co.id))
+    ).rowcount or 0
+    cs_deleted = (
+        await session.execute(
+            delete(CompanyScan).where(CompanyScan.company_id == co.id)
+        )
+    ).rowcount or 0
+    news_deleted = (
+        await session.execute(
+            delete(NewsItem).where(NewsItem.company_id == co.id)
+        )
+    ).rowcount or 0
+    await session.commit()
+    return {
+        "primary": co.name,
+        "scans_deleted": scans_deleted,
+        "company_scans_deleted": cs_deleted,
+        "news_items_deleted": news_deleted,
     }
