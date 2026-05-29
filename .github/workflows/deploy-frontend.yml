@@ -1,0 +1,51 @@
+# Deploy frontend to Vercel.
+# Trigger: push to master that touches frontend/.
+#
+# Setup needed BEFORE this workflow can run:
+#   1. Add repo secret VERCEL_TOKEN (https://vercel.com/account/tokens)
+#   2. Add repo secret VERCEL_ORG_ID = team_VklstFYXxGxY3k3SzW2Czro1
+#   3. Add repo secret VERCEL_PROJECT_ID — read from
+#        frontend/.vercel/project.json after the first manual deploy.
+
+name: deploy-frontend
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'frontend/**'
+      - '.github/workflows/deploy-frontend.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+  VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+  VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Vercel CLI
+        run: npm install --global vercel@latest
+
+      - name: Pull Vercel project info
+        working-directory: frontend
+        run: vercel pull --yes --environment=production --token=$VERCEL_TOKEN
+
+      - name: Build
+        working-directory: frontend
+        run: vercel build --prod --token=$VERCEL_TOKEN
+
+      - name: Deploy
+        working-directory: frontend
+        run: vercel deploy --prebuilt --prod --token=$VERCEL_TOKEN

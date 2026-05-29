@@ -1,0 +1,697 @@
+# ConstraintAlpha — SPEC_DEPLOYMENT.yaml
+# Single source of truth for how ConstraintAlpha is deployed.
+# Mirrors the role of SPEC.yaml but scoped to deployment infrastructure.
+# Reading order for any deployment task: GUARDRAIL.md, SPEC.yaml, then this.
+#
+# Versioning convention (same as SPEC.yaml):
+#   * `meta.version` increments per planned iteration (D1, D2 ...).
+#   * `dXX_plan:` blocks describe the next iteration.
+#   * `dXX_shipped:` blocks describe what actually landed and on what date.
+#   * Any drift between this file and reality MUST be reflected by updating
+#     this file in the same commit that changed reality.
+
+meta:
+  doc: SPEC_DEPLOYMENT
+  version: 0.1.1
+  shipped_version: 0.1.1      # SHIPPED 2026-05-29 — D1 deploy + D1.1 CI/CD wiring
+  last_updated: 2026-05-29
+  owner: TingJuin.Lim@studentambassadors.com
+  note: |
+    v0.1 (D1-D7) ships the first end-to-end production deployment:
+    backend on Azure Container Apps, frontend on Vercel, DB on Neon,
+    container image built by `az acr build` (cloud-side, no Docker
+    Desktop needed). Frontend already runs locally — only env wiring
+    + `vercel deploy` is new on that side.
+
+    SCOPE: 2-week demo, cron-only (no manual scan), 6 watchlist
+    companies × 4 competitors each. min_replicas=1 keeps the container
+    up 24/7 so the in-process cron worker fires and the frontend gets
+    no cold starts. Reusing the existing `penanglenscr` ACR instead of
+    creating a new one ($5/mo saved).
+
+# ---------------------------------------------------------------------------
+# Target topology — what runs where
+# ---------------------------------------------------------------------------
+topology:
+  frontend:
+    platform: Vercel
+    tier: Hobby (free)
+    framework: Next.js 15 App Router
+    runtime: Node 20 (Vercel default)
+    region: auto (Vercel CDN edge)
+    source_dir: ./frontend
+    env_vars_needed:
+      - NEXT_PUBLIC_API_BASE_URL   # points at the Container App ingress URL
+    notes: |
+      Pure SSR + client-component build. No serverless function timeout
+      concerns because the frontend never holds a 12-min connection —
+      the SSE scan stream goes directly from browser to the backend.
+
+  backend:
+    platform: Azure Container Apps
+    sku: Consumption plan (per-second billing)
+    cpu: 0.5 vCPU
+    memory: 1.0 GiB
+    replicas:
+      min: 1     # MANDATORY — in-process cron worker dies on scale-to-zero
+      max: 1     # MANDATORY for now — multi-replica fires cron N times
+    ingress:
+      external: true
+      target_port: 8000
+      transport: auto  # HTTP/2 supported -> SSE streams correctly
+      timeout_minutes: 30  # default; covers the 12-min scan with margin
+    revisions: multiple   # zero-downtime updates via traffic split
+    source_dir: ./backend
+    notes: |
+      - Always-on (min_replicas=1) so cron_worker.py keeps ticking.
+      - Single replica (max_replicas=1) so cron fires once per schedule.
+      - HTTP/2 ingress preserves SSE streaming end-to-end (verified via
+        the M1 ASGI middleware that fixed BaseHTTPMiddleware buffering).
+
+  container_registry:
+    platform: Azure Container Registry
+    name: penanglenscr   # REUSED — already exists in rg-penanglens
+    sku: Basic
+    admin_enabled: true   # already enabled on the existing registry
+    repository: constraintalpha-backend   # new repo inside the shared registry
+    full_image_ref: penanglenscr.azurecr.io/constraintalpha-backend:<tag>
+    notes: |
+      Reusing the existing penanglenscr registry (Basic, southeastasia,
+      already $5/mo committed) instead of creating a new one. Saves $5/mo.
+      Our image lives in its own repository so it never collides with the
+      existing agent / visionml / admin-portal images. 10 GB Basic limit
+      easily covers our ~150 MB image alongside the existing repos.
+
+  database:
+    platform: Neon Postgres
+    tier: Free
+    region: AWS us-east-1 (existing)
+    notes: |
+      DATABASE_URL must be the POOLED connection string (Neon offers two —
+      the `-pooler` variant is required for asyncpg). The async engine in
+      app/db/engine.py expects ssl=require which the property
+      Settings.database_url_async already rewrites from sslmode=require.
+
+  observability:
+    platform: Azure Log Analytics + Container Apps console logs
+    tier: Free (5 GB/mo ingestion)
+    notes: |
+      The M1 [req-XXXXXXXX] middleware already produces structured per-request
+      lines. They land in Container Apps logs unchanged. `az containerapp
+      logs tail` streams them.
+
+# ---------------------------------------------------------------------------
+# Azure account snapshot (queried 2026-05-29)
+# ---------------------------------------------------------------------------
+azure_account:
+  tenant: Student Ambassadors (84c31ca0-ac3b-4eae-ad11-519d80233e6f)
+  subscription_name: Visual Studio Enterprise Subscription
+  subscription_id: c4bc65fd-64ae-4cdb-b1fb-eae03b8b04c0
+  user: TingJuin.Lim@studentambassadors.com
+  monthly_credit_usd: 150   # VS Enterprise (Student Ambassadors) benefit
+  credit_rollover: false    # use-it-or-lose-it; resets each calendar month
+  resource_providers_registered:
+    Microsoft.App: true
+    Microsoft.ContainerRegistry: true
+    Microsoft.OperationalInsights: true
+  existing_resource_groups:
+    - friend (eastus)
+    - chinhin-testing (eastus)
+    - juin (japaneast)
+    - rg-penanglens (southeastasia)
+    - meetflow-rg (eastasia)
+    - myapp-demo-01_group (malaysiawest)
+    - usmtrade-cmt322 (malaysiawest)
+
+  recommended_region:
+    primary: southeastasia
+    rationale: |
+      - User is in Malaysia; Singapore (southeastasia) is the lowest-latency
+        Azure region.
+      - Container Apps is fully available in southeastasia (confirmed via
+        `az provider show Microsoft.App`).
+      - User already has `rg-penanglens` in southeastasia, suggesting prior
+        comfort with the region.
+      - Azure AI Foundry endpoint (friend-api.services.ai.azure.com) is
+        typically hosted in East US 2 / Sweden Central — egress from
+        southeastasia is still inside the Azure backbone and free for our
+        traffic volume.
+  alt_region: eastasia (Hong Kong) — backup if southeastasia capacity
+    constrained.
+
+# ---------------------------------------------------------------------------
+# Build strategy — `az acr build` (cloud-side build), NOT local Docker
+# ---------------------------------------------------------------------------
+build_strategy:
+  tool: az acr build
+  why: |
+    Decided 2026-05-29. Docker Desktop on Windows is heavyweight (~4 GB
+    install, WSL2 dependency, licensing risk for "large" orgs). `az acr
+    build` uploads only source code (~1-2 MB with our .dockerignore) and
+    runs the build on Azure's infrastructure — same flow from laptop or
+    GitHub Actions. No Docker Desktop, no local image cache to manage.
+  upload_size_target: under 5 MB   # enforced by .dockerignore
+  build_runtime_target: under 4 minutes per build on ACR Basic
+  caveat: |
+    Cannot test the built image locally before deploying. If we ever need
+    that, install Docker Desktop and switch to `docker build` + `docker
+    push` — Dockerfile contents stay identical.
+
+# ---------------------------------------------------------------------------
+# Files included in the container image (whitelist mindset)
+# ---------------------------------------------------------------------------
+# Goal: ship the smallest image that runs the FastAPI app + Alembic.
+# The .dockerignore enforces this — any file not listed here MUST be in
+# .dockerignore. Update this list whenever a new top-level path matters.
+image_payload:
+  source_root: ./backend
+  required_files:
+    - pyproject.toml         # uv reads this for deps
+    - uv.lock                # frozen dep versions for reproducible build
+    - main.py                # FastAPI entrypoint
+    - alembic.ini            # migration config
+    - app/                   # all application code
+    - migrations/            # Alembic revision scripts
+  optional_files:
+    - README.md              # tiny, harmless; keep for image provenance
+  excluded_files: |
+    See .dockerignore in backend/. Categories excluded:
+      * .venv/             — local virtualenv (1+ GB, rebuilt inside container)
+      * __pycache__/, *.pyc — Python bytecode caches
+      * .pytest_cache/, .coverage, htmlcov/  — test artifacts
+      * .env, .env.*       — secrets injected via Container App secrets
+      * scripts/           — local-only mocks (mock_extraction*, test_scrape.py)
+      * test_scrape.py     — local scratch script
+      * tj-v1.txt          — 937 KB scratch dump
+      * 2026-*-local-command-caveatcaveat-*.txt  — transcript dump
+      * *.md (except README.md) — docs live in the parent repo
+      * .git/, .github/, .vscode/, .idea/  — VCS + IDE metadata
+      * data/cache/, data/cache_archive/  — runtime cache (rebuilt at runtime)
+      * logs/, *.log       — runtime logs
+      * *.db, *.sqlite*    — legacy SQLite files (we use Neon now)
+
+# ---------------------------------------------------------------------------
+# Environment variables — must be set in Container App secrets/env
+# ---------------------------------------------------------------------------
+env_vars:
+  secrets:   # set via `az containerapp secret set` and referenced as secretref:
+    - name: BRIGHT_DATA_API_KEY
+      source: backend/.env
+    - name: AZURE_API_KEY
+      source: backend/.env
+    - name: DATABASE_URL
+      source: Neon pooled connection string
+      transform: settings.database_url_async rewrites driver + ssl param
+    - name: ADMIN_TOKEN
+      source: regenerate strong random secret for prod (do NOT reuse dev)
+  plain_env:
+    - BRIGHT_DATA_SERP_ZONE=serp_api1
+    - BRIGHT_DATA_UNLOCKER_ZONE=<your unlocker zone>
+    - AZURE_API_BASE=https://friend-api.services.ai.azure.com/openai/v1
+    - AZURE_API_VERSION=2024-12-01-preview
+    - AZURE_DEPLOYMENT_NAME=gpt-5.4-mini
+    - CRON_ENABLED=true
+    - CRON_TICK_SECONDS=60
+    - BROWSER_POOL_SIZE=0       # force REST path; never local Chromium
+    - CORS_ORIGINS=https://<vercel-app>.vercel.app
+    - SCAN_WATCHDOG_MINUTES=35
+    - RATE_LIMIT_SCANS_PER_MINUTE=0   # demo scope: cron-only, public scan disabled
+  unused_in_production:
+    - BRIGHT_DATA_BROWSER_WSS   # CDP path disabled; safe to omit
+
+# ---------------------------------------------------------------------------
+# Cron strategy in production
+# ---------------------------------------------------------------------------
+cron:
+  mode: in_process
+  rationale: |
+    cron_worker.py runs inside the FastAPI lifespan. With min_replicas=1
+    on Container Apps the worker is always alive. The watchdog
+    (_sweep_orphaned_scans) flips orphaned scans to 'failed' if the
+    container ever restarts mid-scan. K3 already handles crash-safety
+    by advancing next_run_at BEFORE firing.
+  scale_constraint: |
+    DO NOT raise max_replicas above 1 without first externalising cron
+    (see D5 below). Multi-replica deployments would fire each schedule
+    once per replica.
+  external_cron_alternative: |
+    When we outgrow single-replica, the cleanest path is a GitHub
+    Actions workflow on a `cron:` schedule that POSTs to
+    /api/admin/scan/{primary} with X-Admin-Token. Set CRON_ENABLED=false
+    in Container App env at that point.
+
+# ---------------------------------------------------------------------------
+# Budget — 2-week demo period (the actual deployment window)
+# ---------------------------------------------------------------------------
+budget:
+  currency: USD
+  forecast_basis: |
+    - 6 watchlist companies × 1 cron run/day = 6 scans/day.
+    - Each scan analyses primary + 4 competitors (5 companies per scan).
+    - Scan duration ~12 min on gpt-5.4-mini, mostly waiting on I/O.
+    - NO MANUAL SCANS — production deploy sets
+      RATE_LIMIT_SCANS_PER_MINUTE=0 to disable the public POST /api/scan
+      path. Frontend visitors only read existing snapshots.
+    - 24/7 always-on with min_replicas=1 so cron worker keeps ticking
+      and Vercel frontend gets zero cold-start latency on page loads.
+    - Reusing penanglenscr Container Registry — $0 incremental ACR cost.
+    - Container Apps Consumption plan bills vCPU-seconds + GiB-seconds
+      + per-request. Free tier shaves ~$5/mo off compute.
+  line_items:
+    - service: Azure Container Apps (0.5 vCPU / 1 GiB, 24/7)
+      estimate_usd_15d: 9        # ~$18/mo prorated to 15 days
+      assumptions: |
+        Free tier (180k vCPU-sec + 360k GiB-sec) absorbed. Active scan
+        time (~72 min/day) billed at full active rate; remaining 23 hrs
+        at idle rate.
+    - service: Azure Container Registry (Basic) — REUSED
+      estimate_usd_15d: 0
+      assumptions: |
+        penanglenscr already exists and is already being paid for by the
+        penanglens project. Our image goes in a separate repository at no
+        incremental cost. If penanglens project is later deleted we'd
+        inherit the $5/mo.
+    - service: Log Analytics workspace
+      estimate_usd_15d: 0
+      assumptions: stays under 5 GB/mo free ingestion
+    - service: Bandwidth egress
+      estimate_usd_15d: 0
+      assumptions: well under 100 GB/mo free egress
+    - service: Azure AI Foundry (gpt-5.4-mini)
+      estimate_usd_15d: 2-4
+      assumptions: |
+        84 scans (6/day × 14 days) × ~50K tokens each ≈ 4.2M tokens.
+        gpt-5.4-mini: ~$0.15/1M input + ~$0.60/1M output.
+        Already paid out of the same subscription credit.
+    - service: Bright Data SERP + Web Unlocker
+      estimate_usd_15d: external
+      assumptions: Not on Azure — billed directly by Bright Data.
+    - service: Vercel Hobby
+      estimate_usd_15d: 0
+    - service: Neon Free
+      estimate_usd_15d: 0
+  totals:
+    azure_only_estimate_usd_15d: 9        # Container Apps compute only
+    azure_with_llm_estimate_usd_15d: 11-13
+    azure_credit_available_usd: 150       # monthly; 2 weeks = ~$75 prorated
+    azure_out_of_pocket_usd: 0
+    grand_total_out_of_pocket_usd: 0
+  full_month_reference:
+    azure_compute_only_usd: 18            # if we ran 30 days at same shape
+    azure_with_llm_usd: 23-28
+    note: |
+      Used as comparison; the actual scope is 2 weeks. Multiply 15d
+      numbers by 2 for a 30-day projection.
+  headroom_notes: |
+    ~$66/mo of credit unused even after this deploy. Headroom for:
+      * Upsize Container App to 1 vCPU / 2 GiB (~$36/mo) if scans run hot.
+      * Run a parallel staging Container App for blue/green deploys.
+      * Add Azure Cache for Redis (Basic C0 ~$16/mo) when v0.2 needs
+        cross-replica state.
+    Credit does NOT roll over month-to-month. Set a Cost Management
+    budget alert at $100/mo so we see drift well before the cliff.
+  pre_existing_subscription_spend:
+    note: |
+      Audited 2026-05-29. These resources are billing the same subscription
+      and should be evaluated independently of this project:
+        - penanglens-db (Postgres B1ms, MY West)        ~$15-18/mo
+        - meetflow-plan (App Service B1, East Asia)     ~$13/mo
+        - penanglenscr (ACR Basic, southeastasia)       ~$5/mo  [REUSED]
+      Total pre-existing fixed costs: ~$33/mo. Our deploy adds ~$9 (15d) on
+      top.
+
+# ---------------------------------------------------------------------------
+# D1 plan — first production deployment
+# ---------------------------------------------------------------------------
+d1_plan:
+  goal: ship the first end-to-end production deploy and prove the URL works.
+  prerequisites:
+    - az login completed
+    - Neon production DATABASE_URL on hand
+    - Bright Data API key + SERP zone + Unlocker zone on hand
+    - Azure API key + AZURE_API_BASE confirmed working locally
+  steps:
+    D1:
+      title: Add .dockerignore + Dockerfile to backend/
+      details: |
+        - backend/.dockerignore enforces the image_payload whitelist above.
+        - backend/Dockerfile uses python:3.12-slim + uv sync --frozen
+          --no-dev. Multi-stage NOT needed at this size.
+      verify: |
+        ls -la backend/ | findstr "Dockerfile .dockerignore"
+
+    D2:
+      title: Create resource group + Container Apps environment (REUSE existing ACR)
+      details: |
+        # New resource group for our project (keeps cleanup easy later).
+        az group create --name constraintalpha-rg --location southeastasia
+
+        # New Container Apps environment in the same region as the ACR
+        # we're reusing (penanglenscr is in southeastasia).
+        az containerapp env create \
+          --name constraintalpha-env --resource-group constraintalpha-rg \
+          --location southeastasia
+
+        # NO `az acr create` — we reuse penanglenscr (already exists,
+        # already paid by the penanglens project, SKU Basic, southeastasia).
+      verify: |
+        az containerapp env show --name constraintalpha-env -g constraintalpha-rg
+        az acr show --name penanglenscr --query "{Name:name, SKU:sku.name, Location:location}"
+
+    D3:
+      title: First cloud-side build into the shared penanglenscr ACR
+      details: |
+        az acr build --registry penanglenscr \
+          --image constraintalpha-backend:0.1.0 \
+          --file backend/Dockerfile backend/
+
+        # Image lands at:
+        #   penanglenscr.azurecr.io/constraintalpha-backend:0.1.0
+        # Existing penanglens images (agent, visionml, admin-portal) are
+        # untouched — different repository names.
+      verify: |
+        az acr repository show-tags --name penanglenscr \
+          --repository constraintalpha-backend
+      success_criteria:
+        - build finishes under 4 minutes
+        - context upload under 5 MB (proves .dockerignore works)
+        - existing repos in penanglenscr unchanged
+
+    D4:
+      title: Create the Container App with secrets + env
+      details: |
+        # Pull ACR admin credentials (admin already enabled on penanglenscr)
+        $acrCreds = az acr credential show --name penanglenscr | ConvertFrom-Json
+
+        az containerapp create \
+          --name constraintalpha-backend \
+          --resource-group constraintalpha-rg \
+          --environment constraintalpha-env \
+          --image penanglenscr.azurecr.io/constraintalpha-backend:0.1.0 \
+          --target-port 8000 --ingress external \
+          --min-replicas 1 --max-replicas 1 \
+          --cpu 0.5 --memory 1.0Gi \
+          --registry-server penanglenscr.azurecr.io \
+          --registry-username $acrCreds.username \
+          --registry-password $acrCreds.passwords[0].value \
+          --secrets <see env_vars.secrets above> \
+          --env-vars <see env_vars.plain_env above>
+      verify: |
+        $fqdn = az containerapp show --name constraintalpha-backend \
+          -g constraintalpha-rg --query "properties.configuration.ingress.fqdn" -o tsv
+        curl "https://$fqdn/health"
+        # expect {"status":"ok","checks":{"database":"ok"}}
+      success_criteria:
+        - /health returns 200 with database:ok
+        - cron worker logs visible via `az containerapp logs tail`
+        - 24/7 always-on (min_replicas=1 confirmed in portal)
+
+    D5:
+      title: Wire Vercel frontend → backend
+      details: |
+        - Push frontend/ to Vercel
+        - Set NEXT_PUBLIC_API_BASE_URL=https://<container-app-fqdn>
+        - Update backend CORS_ORIGINS to the Vercel URL (no localhost in prod)
+      verify: ecosystem page loads + a scan runs to completion from prod.
+      success_criteria:
+        - no CORS errors in browser console
+        - SSE events stream live during /api/scan call
+
+    D6:
+      title: Run Alembic migrations against Neon
+      details: |
+        From laptop (one-time):
+        cd backend
+        DATABASE_URL=<prod neon url> uv run alembic upgrade head
+        Alternative: run alembic as a Container App job (D2+ idea).
+      verify: tables exist, /api/companies returns 200
+
+    D7:
+      title: Document the deploy + redeploy commands in HANDOFF.md
+      details: |
+        Add a "Redeploy a code change" section listing the 2 commands:
+          az acr build --registry penanglenscr \
+            --image constraintalpha-backend:<bumped> --file backend/Dockerfile backend/
+          az containerapp update --name constraintalpha-backend \
+            --resource-group constraintalpha-rg \
+            --image penanglenscr.azurecr.io/constraintalpha-backend:<bumped>
+      verify: someone else can redeploy by following the doc alone.
+
+# ---------------------------------------------------------------------------
+# Dropped / deferred for D1 (rationale recorded so we don't redo the decision)
+# ---------------------------------------------------------------------------
+d1_dropped:
+  - id: D-GHA
+    title: GitHub Actions CI/CD pipeline
+    why_deferred: |
+      D1 ships from the laptop using az acr build. Wiring GHA needs an
+      AAD service principal + repo secrets + workflow YAML. Worth doing
+      in D2 when the manual flow is proven. Until then `az acr build` +
+      `az containerapp update` from the developer's laptop is fine.
+  - id: D-MI
+    title: Managed identity for ACR pull instead of admin user
+    why_deferred: |
+      ACR `--admin-enabled true` is acceptable for a hackathon. Managed
+      identity removes the admin password from rotation but adds setup
+      friction. Promote to D2 once GHA is wired.
+  - id: D-CUSTOM-DOMAIN
+    title: Custom domain + managed certificate
+    why_deferred: |
+      The *.azurecontainerapps.io URL is fine for demo + early users.
+      Custom domain is a 1-hour task whenever we have a brand domain.
+  - id: D-LIVE-PROBES
+    title: Container App liveness/readiness probes beyond default
+    why_deferred: |
+      Default TCP probe on port 8000 is enough. /health is already
+      degraded-mode-safe (returns 200 even when DB is down), so adding
+      it as a liveness probe would risk restart loops during Neon
+      hiccups. Revisit once we have real production traffic.
+  - id: D-AUTOSCALE
+    title: KEDA autoscaling rules
+    why_deferred: |
+      max_replicas=1 today (cron worker is the constraint). Autoscale
+      is meaningful only after we externalise cron. Pair with D-GHA in
+      the v0.2 deployment iteration.
+  - id: D-LOG-ALERTS
+    title: Log-based alerts (Action Group + alert rules)
+    why_deferred: |
+      No on-call yet. Console logs + manual review during the demo
+      period is acceptable. Add when paying users land.
+
+# ---------------------------------------------------------------------------
+# Open risks
+# ---------------------------------------------------------------------------
+risks:
+  - id: R1
+    title: 12-minute scans hold the HTTP connection
+    impact: |
+      Container Apps default ingress timeout is 30 min — comfortable
+      headroom. Risk shows up only if a future scan exceeds 25 min
+      (e.g. high intensity + 8 companies).
+    mitigation: monitor scan p99 duration; consider chunked progress
+      reports if p99 climbs above 20 min.
+
+  - id: R2
+    title: Single-replica deployment has no HA
+    impact: ~20-second blip on every revision update (rolling restart).
+    mitigation: Container Apps revisions feature gives zero-downtime by
+      keeping the old revision until the new one is healthy.
+
+  - id: R3
+    title: Neon free tier compute hours (191/mo) cap
+    impact: SQL throttled or paused if exceeded.
+    mitigation: monitor in Neon console; bump to Launch ($19/mo) if
+      utilisation > 80% any single month.
+
+  - id: R4
+    title: Azure credit exhaustion mid-month
+    impact: Surprise charges to the credit card on file.
+    mitigation: Set a Cost Management budget alert at $100 (66% of
+      credit) so we see it well before the cliff.
+
+  - id: R5
+    title: Bright Data quota exhaustion
+    impact: Scans return empty results; analyst hallucinates from cold cache.
+    mitigation: Bright Data dashboard already has soft cap email alerts.
+      Confirm they're routed to TingJuin's inbox.
+
+# ---------------------------------------------------------------------------
+# Changelog (append new lines at the top; don't rewrite history)
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# D1 shipped — what actually landed on 2026-05-29
+# ---------------------------------------------------------------------------
+d1_shipped:
+  date: 2026-05-29
+  image_tag: 0.1.1
+  backend_fqdn: constraintalpha-backend.wonderfulmushroom-83dcc5bd.southeastasia.azurecontainerapps.io
+  frontend_stable_alias: https://frontend-weld-mu-39.vercel.app
+  frontend_deployment_url: https://frontend-b4wxuzlad-juin03s-projects.vercel.app
+  resource_group: constraintalpha-rg
+  container_app_env: constraintalpha-env
+  acr_used: penanglenscr (reused)
+  log_analytics_workspace: workspace-constraintalphargCfim (auto-created)
+  alembic_head: e2f4a8c1d9b7
+  admin_token_generated: true
+  verified:
+    - GET /health -> 200 {"status":"ok","checks":{"database":"ok"}}
+    - GET /api/companies -> 200 with Access-Control-Allow-Origin header
+    - frontend / -> 200
+    - cron worker booted (logs show "cron worker started (interval=60s)")
+    - M1 request-id middleware emits [req-XXXXXXXX] log lines
+  issues_resolved_during_deploy:
+    - id: I1
+      title: PowerShell ate `&channel_binding=require` from DATABASE_URL
+      impact: |
+        First `az containerapp create` call only got the URL up to the
+        first `&`. Three secrets and twelve env vars all failed to
+        attach. Pydantic settings rejected the boot with required-field
+        errors.
+      fix: |
+        Set env vars via `az containerapp update --set-env-vars` using
+        PowerShell array splatting (no &-as-pipeline interpretation),
+        and added the missing `admin-token` secret separately. The
+        truncated `channel_binding=require` is harmless — config.py
+        strips it from the URL anyway.
+    - id: I2
+      title: Dockerfile builder venv path mismatch
+      impact: |
+        First image (0.1.0) crashed with "uvicorn: not found" because
+        venv shebangs embed absolute paths to /build/.venv/bin/python,
+        which doesn't exist in the runtime stage after COPY.
+      fix: |
+        Build venv at /app/.venv in both stages so shebangs survive.
+        Also switched CMD to `python -m uvicorn` for extra safety. Image
+        0.1.1 boots cleanly.
+    - id: I3
+      title: Vercel blocked Next.js 15.1.6 (CVE-2025-66478)
+      impact: First Vercel deploy refused to ship the build artifact.
+      fix: |
+        Bumped frontend/package.json to next@15.5.18, regenerated
+        package-lock.json, redeployed. No code changes needed.
+  follow_ups:
+    - id: F1
+      title: Set Cost Management budget alert at $100/mo
+      owner: TingJuin
+      blocker: portal-only, can't be set via az CLI without preview ext
+    - id: F2
+      title: Activate GitHub Actions CI/CD
+      status: SHIPPED in d11_shipped on 2026-05-29.
+    - id: F3
+      title: Seed 6 watchlist schedules
+      details: |
+        User to do via UI tomorrow — backend is up, but ScheduleConfig
+        rows are empty so cron has nothing to fire. Stagger times
+        09:00-11:30 UTC.
+
+# ---------------------------------------------------------------------------
+# D1.1 shipped — CI/CD wiring (push-to-master auto-deploy)
+# ---------------------------------------------------------------------------
+d11_shipped:
+  date: 2026-05-29
+  goal: every `git push origin master` auto-redeploys the affected layer.
+  triggers:
+    backend: push touches backend/** OR .github/workflows/deploy-backend.yml
+    frontend: push touches frontend/** OR .github/workflows/deploy-frontend.yml
+    nothing: pushes that only touch docs / SPECs do not redeploy
+
+  service_principal:
+    name: constraintalpha-gha
+    clientId: ed86dadb-5b8e-4451-83fd-64e1e0b80875
+    principalId: 20294c93-371e-4288-a401-1b8578216a76
+    created_by_command: |
+      az ad sp create-for-rbac \
+        --name constraintalpha-gha \
+        --role contributor \
+        --scopes /subscriptions/c4bc65fd-64ae-4cdb-b1fb-eae03b8b04c0/resourceGroups/constraintalpha-rg \
+        --json-auth
+    secret_rotation: |
+      clientSecret expires 2027-05-29 (1 year default). Rotate with:
+        az ad sp credential reset \
+          --id ed86dadb-5b8e-4451-83fd-64e1e0b80875 --years 1
+      Then update the AZURE_CREDENTIALS GitHub secret with the new JSON.
+
+  role_assignments:
+    final_state:
+      - role: Contributor
+        scope: /subscriptions/.../resourceGroups/constraintalpha-rg
+        purpose: manage Container App + env (update image, env vars, secrets)
+      - role: AcrPush
+        scope: /subscriptions/.../rg-penanglens/.../registries/penanglenscr
+        purpose: push image bytes (data plane)
+      - role: Contributor
+        scope: /subscriptions/.../rg-penanglens/.../registries/penanglenscr
+        purpose: resolve registry by name + run `az acr build` (management plane)
+
+  github_secrets:
+    repo: angqy93/lablabai
+    required:
+      - name: AZURE_CREDENTIALS
+        type: JSON blob from `az ad sp create-for-rbac --json-auth`
+      - name: VERCEL_TOKEN
+        value_source: https://vercel.com/account/tokens
+      - name: VERCEL_ORG_ID
+        value: team_VklstFYXxGxY3k3SzW2Czro1
+      - name: VERCEL_PROJECT_ID
+        value: prj_bAmF72Mab8NMxJHeGJLfVhH10Tf7
+        value_source: frontend/.vercel/project.json after `vercel link`
+
+  workflow_files:
+    - .github/workflows/deploy-backend.yml
+    - .github/workflows/deploy-frontend.yml
+
+  issues_resolved_during_wiring:
+    - id: I4
+      title: az acr build failed with "registry 'penanglenscr' not found"
+      detail: |
+        The SP was created with Contributor ONLY on constraintalpha-rg,
+        but penanglenscr lives in rg-penanglens. `az acr build` does a
+        cross-RG resource lookup before invoking the build task — that
+        lookup needs management-plane visibility on the registry. The
+        first AcrPush role (data plane) was insufficient.
+      fix: |
+        Added a second role assignment: Contributor scoped to the
+        penanglenscr registry resource (not the whole rg-penanglens).
+        Smallest scope that grants both name resolution and the
+        Microsoft.ContainerRegistry/registries/build/action permission.
+      verification: |
+        Re-ran the deploy-backend workflow from GH Actions UI — image
+        built + Container App updated + /health returned 200.
+
+  defaults_for_future_workflows:
+    runner_node_version: 20 (deprecation warnings ok until June 2026)
+    azure_login_action: azure/login@v2 (still current)
+    checkout_action: actions/checkout@v4 (still current)
+    build_strategy: cloud-side `az acr build` (no Docker on runner)
+
+# ---------------------------------------------------------------------------
+# Changelog (append new lines at the top; don't rewrite history)
+# ---------------------------------------------------------------------------
+changelog:
+  - 2026-05-29 0.1.1 SHIPPED — CI/CD wiring
+    Created service principal `constraintalpha-gha`. Granted three role
+    assignments (Contributor on constraintalpha-rg, AcrPush +
+    Contributor on penanglenscr registry). Added GitHub repo secrets
+    (AZURE_CREDENTIALS, VERCEL_TOKEN, VERCEL_ORG_ID,
+    VERCEL_PROJECT_ID). deploy-backend.yml and deploy-frontend.yml are
+    now active; push to master auto-redeploys the affected layer.
+    Resolved I4 (az acr build cross-RG visibility) — see d11_shipped.
+  - 2026-05-29 0.1.0 SHIPPED
+    Backend live at constraintalpha-backend.wonderfulmushroom-83dcc5bd
+    .southeastasia.azurecontainerapps.io. Frontend live at
+    https://frontend-weld-mu-39.vercel.app. /health 200, DB ok, cron
+    worker ticking, CORS wired. Three issues resolved live (PowerShell
+    URL escape, Dockerfile venv path, Vercel CVE block). See
+    DEPLOYMENT_LIVE.md for ops commands.
+  - 2026-05-29 0.1.0-plan (revision 2)
+    Scoped to 2-week demo: cron-only (no manual scans), 6 watchlist
+    companies × 4 competitors, 24/7 always-on. Reusing existing
+    penanglenscr ACR (saves $5/mo). RATE_LIMIT_SCANS_PER_MINUTE=0
+    disables public scan API. Budget now ~$9 for the 15-day window
+    ($11-13 incl LLM tokens), fully covered by the $150/mo VS
+    Enterprise credit. Audited pre-existing subscription spend
+    (~$33/mo from penanglens-db, meetflow-plan, penanglenscr).
+  - 2026-05-29 0.1.0-plan (revision 1)
+    Doc created. D1 plan and budget locked in. Azure account
+    confirmed (Visual Studio Enterprise via Student Ambassadors,
+    $150/mo credit, southeastasia chosen as primary region).
