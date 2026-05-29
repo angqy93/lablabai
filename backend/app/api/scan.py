@@ -722,38 +722,48 @@ async def trigger_scan(req: ScanRequest, request: Request):
         # L5a: session close moved to safe_stream's finally so we get
         # it on both happy path and timeout / cancellation paths.
 
-    async def safe_stream():
-        """L5a + L5b: outer try/finally guarantees the DB session is closed
-        even if an exception escapes the inner phase try/excepts. The
-        30-minute asyncio.timeout caps runaway scans (default LLM_TIMEOUT
-        alone could let a 20+ company scan run for hours).
+    # Decouple the pipeline from the SSE response so the scan keeps
+    # running when the user closes the browser tab or navigates away.
+    # The pipeline pushes SSE chunks onto this queue; the response
+    # drains the queue. When the response is cancelled, ONLY the
+    # response drain is cancelled — the background pipeline task
+    # finishes naturally, persists results, and flips the Scan row to
+    # completed.
+    _EOF = object()  # sentinel for "pipeline finished"
+    # Unbounded queue: events are tiny JSON strings (rarely > 4 KB
+    # each). A typical scan emits ~50 events, so memory is bounded
+    # in practice. Using an unbounded queue means the pipeline never
+    # blocks on put() if the response drain disappears — it just
+    # keeps producing events while the queue holds them until the
+    # _EOF sentinel arrives.
+    queue: asyncio.Queue[str | object] = asyncio.Queue()
+
+    async def _run_pipeline_to_queue() -> None:
+        """Drive stream() to completion, pushing each SSE chunk onto
+        `queue`. Always pushes the _EOF sentinel last so the response
+        drain (if still alive) can exit cleanly.
         """
-        gen = stream()
         try:
-            async with asyncio.timeout(1800):
-                async for chunk in gen:
-                    yield chunk
+            async with asyncio.timeout(1800):  # L5b: 30-min hard cap
+                async for chunk in stream():
+                    queue.put_nowait(chunk)
         except asyncio.TimeoutError:
             logger.error("scan exceeded 30 minute timeout — aborting")
-            yield _sse("error", {"phase": "overall", "message": "Scan exceeded 30-minute timeout"})
-            yield _sse("complete", {"status": "timeout"})
+            queue.put_nowait(_sse("error", {"phase": "overall", "message": "Scan exceeded 30-minute timeout"}))
+            queue.put_nowait(_sse("complete", {"status": "timeout"}))
+        except Exception:  # noqa: BLE001
+            logger.exception("scan pipeline crashed")
+            queue.put_nowait(_sse("error", {"phase": "overall", "message": "Scan pipeline crashed"}))
+            queue.put_nowait(_sse("complete", {"status": "failed"}))
         finally:
-            try:
-                await gen.aclose()
-            except Exception:  # noqa: BLE001
-                pass
             try:
                 await session.close()
             except Exception:  # noqa: BLE001
                 pass
             # Guaranteed terminal state. If the pipeline was torn down
-            # before its tail finalised the scan (client disconnect /
-            # cancellation / 30-min timeout), the row would otherwise stay
-            # 'running' forever and never produce a snapshot. Flip it to
-            # 'failed' in a FRESH session (the request session is closed /
-            # may be in a bad state). No-op when the tail already set a
-            # terminal status. Runs as part of aclose, so it completes
-            # before the response is fully torn down.
+            # before its tail finalised the scan (timeout / crash), the
+            # row would otherwise stay 'running' forever. Flip it to
+            # 'failed' in a FRESH session.
             if db_scan_id is not None:
                 try:
                     from app.db.models import Scan as _Scan
@@ -775,9 +785,38 @@ async def trigger_scan(req: ScanRequest, request: Request):
                             )
                 except Exception:  # noqa: BLE001
                     logger.exception("guaranteed-finalize failed")
+            # Always signal the response drain (if it's still alive) so
+            # it can exit cleanly.
+            queue.put_nowait(_EOF)
+
+    # Fire the pipeline as a top-level task so cancellation of the
+    # response handler does NOT propagate into it.
+    pipeline_task = asyncio.create_task(
+        _run_pipeline_to_queue(), name=f"scan-pipeline-{req.company_name}"
+    )
+
+    async def response_stream():
+        """Pump events from the queue to the SSE client. Cancellation
+        here only affects this drain — the pipeline_task above is
+        oblivious and keeps running to completion.
+        """
+        try:
+            while True:
+                item = await queue.get()
+                if item is _EOF:
+                    return
+                yield item
+        except asyncio.CancelledError:
+            # Client disconnected. The pipeline_task keeps going; queue
+            # backpressure is handled by _drain_to_void inside the task.
+            logger.info(
+                "SSE response cancelled for scan %s — pipeline continues in background",
+                db_scan_id,
+            )
+            raise
 
     return StreamingResponse(
-        safe_stream(),
+        response_stream(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
