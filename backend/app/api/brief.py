@@ -14,6 +14,7 @@ from app.db.models import (
 )
 from app.db.repositories import find_company_by_name_or_alias
 from app.services.evidence_resolver import resolve_signal_evidence
+from app.services.observability import signal_dropped
 
 
 async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str, dict]:
@@ -38,9 +39,22 @@ async def _build_signal_lookup(session: AsyncSession, scan_id: int) -> dict[str,
         if isinstance(es, list) and es and isinstance(es[0], dict) and "lens_id" in es[0]:
             for sig in es:
                 if not isinstance(sig, dict):
+                    # M4: malformed entry slipped past upsert validation
+                    signal_dropped(
+                        reason="brief_invalid_sig_shape",
+                        scan_id=scan_id,
+                        detail=type(sig).__name__,
+                    )
                     continue
                 sid = sig.get("signal_id") or sig.get("id")
                 if not sid:
+                    # M4: signal extracted without an id — cannot be cited
+                    # downstream by bottlenecks or contradictions.
+                    signal_dropped(
+                        reason="brief_missing_signal_id",
+                        scan_id=scan_id,
+                        detail=sig.get("headline", "")[:80],
+                    )
                     continue
                 lookup[sid] = {
                     "signal_id": sid,

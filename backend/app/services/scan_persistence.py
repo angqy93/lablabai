@@ -35,6 +35,7 @@ from app.db.repositories import (
     upsert_company,
 )
 from app.services.news_ranker import rank_news
+from app.services.observability import signal_dropped
 from app.services.summary_builder import build_summary
 
 logger = logging.getLogger(__name__)
@@ -185,11 +186,25 @@ async def upsert_company_scan(
         flat_signals = []
         for lens in lenses:
             if not isinstance(lens, dict):
+                # M4: malformed lens — likely an analyst LLM hiccup.
+                signal_dropped(
+                    reason="persist_invalid_lens_shape",
+                    scan_id=scan_id,
+                    company=company.name,
+                    detail=type(lens).__name__,
+                )
                 continue
             lens_id = lens.get("lens_id")
             for sig in lens.get("signals", []) or []:
                 if isinstance(sig, dict):
                     flat_signals.append({**sig, "lens_id": lens_id})
+                else:
+                    signal_dropped(
+                        reason="persist_invalid_sig_shape",
+                        scan_id=scan_id,
+                        company=company.name,
+                        detail=type(sig).__name__,
+                    )
     elif isinstance(extracted_signals, list):
         flat_signals = extracted_signals
     else:
@@ -310,6 +325,12 @@ async def persist_synthesis(
     for e in (summary or {}).get("exposures", []) or []:
         exposure_company = e.get("company_name")
         if not exposure_company:
+            # M4: synthesis returned an exposure without a company_name
+            signal_dropped(
+                reason="exposure_missing_company_name",
+                scan_id=scan_id,
+                detail=str(e)[:80],
+            )
             continue
         cid = company_name_to_id.get(exposure_company)
         if cid is None:
@@ -317,6 +338,13 @@ async def persist_synthesis(
                 session, exposure_company
             )
             if resolved is None:
+                # M4: synthesis referenced a company not in directory
+                # or current ecosystem — exposure has nothing to anchor.
+                signal_dropped(
+                    reason="exposure_unresolved_company",
+                    scan_id=scan_id,
+                    company=exposure_company,
+                )
                 continue
             cid = resolved.id
         session.add(
