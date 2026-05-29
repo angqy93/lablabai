@@ -4282,6 +4282,26 @@ v010_plan:
   M6_browser_pool:
     priority: P1
     estimated_hours: 6.0
+    status: SHIPPED_BUT_DISABLED
+    rollback_note: |
+      Shipped as commit e6b41a5 but disabled at runtime via
+      BROWSER_POOL_SIZE=0 in .env after testing surfaced a Playwright
+      sync-API thread-affinity bug on Windows: each pool slot is
+      pinned to the thread that called sync_playwright().__enter__(),
+      and the fetch path (ThreadPoolExecutor) runs on a DIFFERENT
+      thread, so every browser.new_page() call raises
+      `greenlet.error: cannot switch to a different thread`.
+      Fetches fall through to the v0.9 one-shot CDP path (working),
+      so the scan still completes — but the perf win is zero.
+
+      Fix path (deferred to v0.10.1 / M6.v2):
+        Option A — single persistent thread per slot, with a queue
+                   feeding it work. No ThreadPoolExecutor.
+        Option B — rewrite the whole bright_data fetch path on
+                   playwright.async_api.
+      Option B is the correct long-term answer (matches FastAPI's
+      event-loop model) but is a ~1-day refactor. Option A is ~2h
+      and good enough until then.
     title: pre-warmed Playwright CDP browser pool (Phase 11)
     spec: |
       # PROBLEM

@@ -78,19 +78,57 @@ app.add_middleware(
 
 
 _req_logger = logging.getLogger("constraintalpha.request")
+# M1: bridge our module loggers to uvicorn's handler so [req-XXXXXXXX],
+# BrowserPool, signal_drop and other module logger.info() calls actually
+# print. Without this they bubble up to the root logger which uvicorn
+# silently disables, and the lines vanish.
+_uv_logger = logging.getLogger("uvicorn")
+if _uv_logger.handlers:
+    _root = logging.getLogger()
+    for _h in _uv_logger.handlers:
+        if _h not in _root.handlers:
+            _root.addHandler(_h)
+    _root.setLevel(logging.INFO)
 
 
-@app.middleware("http")
-async def add_request_id(request, call_next):
-    """M1: stamp a short uuid on every request so SSE-stream errors can
-    be correlated back to the originating HTTP call in the log."""
-    rid = uuid.uuid4().hex[:8]
-    request.state.request_id = rid
-    _req_logger.info("[req-%s] %s %s", rid, request.method, request.url.path)
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = rid
-    _req_logger.info("[req-%s] -> %s", rid, response.status_code)
-    return response
+class RequestIdMiddleware:
+    """M1: pure-ASGI middleware so SSE responses still stream.
+
+    Starlette's BaseHTTPMiddleware buffers streaming responses into
+    memory, which broke /api/scan's SSE under the @app.middleware
+    decorator. Implementing the ASGI protocol directly keeps the
+    streaming contract intact while still stamping headers + logs.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        rid = uuid.uuid4().hex[:8]
+        scope.setdefault("state", {})["request_id"] = rid
+        method = scope.get("method", "?")
+        path = scope.get("path", "?")
+        _req_logger.info("[req-%s] %s %s", rid, method, path)
+
+        rid_bytes = rid.encode("ascii")
+
+        async def _send(event):
+            if event["type"] == "http.response.start":
+                headers = list(event.get("headers") or [])
+                headers.append((b"x-request-id", rid_bytes))
+                event = {**event, "headers": headers}
+                _req_logger.info(
+                    "[req-%s] -> %s", rid, event.get("status", "?"),
+                )
+            await send(event)
+
+        await self.app(scope, receive, _send)
+
+
+app.add_middleware(RequestIdMiddleware)
 
 app.include_router(scan_router)
 app.include_router(companies_router)
