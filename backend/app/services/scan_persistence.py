@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re as _re
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -29,7 +30,20 @@ from app.db.models import (
     DerivedExposure,
     NewsItem,
     Scan,
+    SignalHistory,
 )
+
+_SH_STOP = {
+    "the", "a", "an", "is", "are", "and", "or", "of", "for", "to", "in", "on",
+    "at", "as", "by", "from", "with", "into", "out", "this", "that", "its",
+    "be", "been", "has", "have", "had", "new", "more", "most", "some",
+}
+
+
+def _sh_keywords(text: str) -> list[str]:
+    return sorted(
+        {w.lower() for w in _re.findall(r"[a-zA-Z]{4,}", text or "")} - _SH_STOP
+    )
 from app.db.repositories import (
     find_company_by_name_or_alias,
     upsert_company,
@@ -248,8 +262,13 @@ async def upsert_company_scan(
         limit=200,
         class_filter=("news", "analyst", "filing", "social", "jobs", "other"),
         suppress_low_value=True,
+        company_name=company.name,
     )
     rows = [_to_news_row(scan_id, company.id, it) for it in items]
+    logger.info(
+        "rank_news → %d news items for %s (scan=%s, raw_results=%d)",
+        len(rows), company.name, scan_id, len(raw_results or []),
+    )
     if rows:
         stmt = (
             pg_insert(NewsItem.__table__)
@@ -283,6 +302,39 @@ async def upsert_company_scan(
     if cs_row is not None:
         cs_row.summary_cards = summary
         session.add(cs_row)
+
+    # Populate SignalHistory so calibration API and signal charts have data.
+    # on_conflict_do_nothing keeps this idempotent across re-scans.
+    sh_rows = []
+    for sig in flat_signals:
+        sid = sig.get("signal_id")
+        if not sid:
+            continue
+        sh_rows.append(
+            {
+                "signal_id": sid,
+                "company_id": company.id,
+                "scan_id": scan_id,
+                "lens_id": sig.get("lens_id"),
+                "signal_type": sig.get("signal_type"),
+                "direction": sig.get("direction"),
+                "confidence": sig.get("confidence"),
+                "headline": (sig.get("headline") or "")[:500],
+                "headline_keywords": _sh_keywords(sig.get("headline", "")),
+                "first_seen_at": datetime.now(timezone.utc),
+                "price_t0": None,
+            }
+        )
+    if sh_rows:
+        # ON CONFLICT DO NOTHING without index_elements = ignore any constraint
+        # violation (works even when the DB has no compound unique constraint on
+        # signal_id + company_id; still deduplicates against any existing rows).
+        await session.execute(
+            pg_insert(SignalHistory.__table__)
+            .values(sh_rows)
+            .on_conflict_do_nothing()
+        )
+
     await session.flush()
     return company
 

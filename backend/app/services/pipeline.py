@@ -15,9 +15,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os as _os
 import re as _re
 import uuid as _uuid
 from collections import Counter
+from datetime import datetime as _dt, timezone as _tz
+from pathlib import Path as _Path
 from typing import AsyncIterator
 
 from google.adk.runners import Runner
@@ -43,6 +46,33 @@ from app.services.cache import get_cached, is_fresh, save_cached
 from app.services.query_gen import generate_queries, LENS_TIER, resolve_search_name
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Debug file output — gated by SCRAPE_DEBUG=1 env var
+# ---------------------------------------------------------------------------
+_SCAN_DEBUG = _os.environ.get("SCRAPE_DEBUG", "0") not in ("0", "", "false", "False")
+_SCAN_DEBUG_DIR = _Path(__file__).parent.parent.parent.parent / "scrape_debug"
+
+
+def _dbg_scan(filename: str, content: str) -> None:
+    """Write a debug file. Silent no-op on any error — never breaks the scan."""
+    if not _SCAN_DEBUG:
+        return
+    try:
+        _SCAN_DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+        (_SCAN_DEBUG_DIR / filename).write_text(content, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _dbg_ts() -> str:
+    return _dt.now(_tz.utc).strftime("%H%M%S")
+
+
+def _dbg_co(name: str) -> str:
+    return _re.sub(r"[^a-zA-Z0-9]", "_", (name or "")[:15])
+
+# ---------------------------------------------------------------------------
 
 _session_service = InMemorySessionService()
 _APP = "constraintalpha"
@@ -293,17 +323,60 @@ async def scrape_company(
     # canonical tier for daily scans — short enough for news to feel current,
     # long enough not to thrash the API budget.
     if cached and await is_fresh(company.name, tier="confirm"):
-        logger.info("Cache hit for %s", company.name)
-        # B2 fix: include the counters from the cached snapshot so SSE
-        # `scrape_done` events don't report 0 results.
-        return {
-            "company_name": company.name,
-            "company_ticker": company.ticker,
-            "results": cached.get("results", []),
-            "query_count": cached.get("query_count", 0),
-            "result_count": cached.get("result_count", len(cached.get("results", []))),
-            "from_cache": True,
-        }
+        # Validate that cached raw_results have usable JSON envelopes.
+        # If all raw_content fields are plain text / truncated JSON (saved before
+        # the [:8000] cap was removed), bypass the cache and re-scrape fresh so
+        # rank_news() can produce NewsItem rows.
+        cached_results = cached.get("results", [])
+        valid_json_count = 0
+        for _r in cached_results:
+            _rc = (_r.get("raw_content") or "").strip()
+            if _rc.startswith("{"):
+                try:
+                    json.loads(_rc)
+                    valid_json_count += 1
+                except Exception:
+                    pass
+        if cached_results and valid_json_count == 0:
+            logger.info(
+                "Cache for %s has 0 valid-JSON results (stale/truncated) — bypassing",
+                company.name,
+            )
+            # Fall through to fresh scrape below — do NOT return here.
+        else:
+            logger.info("Cache hit for %s", company.name)
+            # Debug: write cache-hit file so user knows why no fresh scrape happened.
+            if _SCAN_DEBUG:
+                by_lens: dict[str, list] = {}
+                for r in cached_results:
+                    by_lens.setdefault(r.get("lens_id") or "unknown", []).append(r)
+                lines = [
+                    f"COMPANY: {company.name}  *** CACHE HIT — using data from previous scrape ***",
+                    f"Cached results: {len(cached_results)}  query_count={cached.get('query_count', 0)}\n",
+                    "Per-lens breakdown (json_envelope = raw_content is parseable JSON):",
+                ]
+                for lens, rs in by_lens.items():
+                    rc_jsons = sum(
+                        1 for r in rs if (r.get("raw_content") or "").lstrip().startswith("{")
+                    )
+                    lines.append(f"  {lens.upper()}: {len(rs)} results  ({rc_jsons} with JSON envelope)")
+                lines.append(
+                    "\nTo get fresh data: wait for 12h cache expiry OR change scan intensity."
+                )
+                _dbg_scan(
+                    f"{_dbg_ts()}_{_dbg_co(company.name)}_CACHE_HIT.txt",
+                    "\n".join(lines),
+                )
+            # B2 fix: include the counters from the cached snapshot so SSE
+            # `scrape_done` events don't report 0 results.
+            return {
+                "company_name": company.name,
+                "company_ticker": company.ticker,
+                "results": cached.get("results", []),
+                "query_count": cached.get("query_count", 0),
+                "result_count": cached.get("result_count", len(cached.get("results", []))),
+                "from_cache": True,
+            }
 
     queries = generate_queries(
         company_name=company.name,
@@ -314,8 +387,49 @@ async def scrape_company(
         requested_lenses=requested_lenses,
         dynamic_queries=dynamic_queries,
     )
+
+    # Debug: dump all generated queries grouped by lens
+    _dbg_ts_val = _dbg_ts()
+    _dbg_co_val = _dbg_co(company.name)
+    if _SCAN_DEBUG:
+        by_lens: dict[str, list] = {}
+        for q in queries:
+            by_lens.setdefault(str(q.lens_id), []).append(q)
+        lines = [
+            f"COMPANY: {company.name}  TICKER: {company.ticker}  TOTAL: {len(queries)} queries",
+            f"INTENSITY: {intensity}  TIMESTAMP: {_dbg_ts_val}\n",
+        ]
+        for lens, qs in by_lens.items():
+            lines.append(f"=== {lens.upper()} LENS ({len(qs)} queries) ===")
+            for q in qs:
+                lines.append(
+                    f"  [{q.source_type}] {q.query_text}"
+                    f"  | time_range={q.time_range}  depth={q.serp_scrape_depth}"
+                )
+        _dbg_scan(f"{_dbg_ts_val}_{_dbg_co_val}_1_queries.txt", "\n".join(lines))
+
     results = await execute_queries(queries)
     result_dicts = [r.model_dump() for r in results]
+
+    # Debug: dump scrape results grouped by lens
+    if _SCAN_DEBUG:
+        by_lens2: dict[str, list] = {}
+        for r in results:
+            by_lens2.setdefault(r.lens_id or "unknown", []).append(r)
+        lines2 = [
+            f"COMPANY: {company.name}  RESULTS: {len(results)} (after dedup)\n",
+        ]
+        for lens, rs in by_lens2.items():
+            lines2.append(f"=== {lens.upper()} ({len(rs)} results) ===")
+            for r in rs:
+                rc = r.raw_content or ""
+                rc_is_json = rc.lstrip().startswith("{")
+                lines2.append(
+                    f"  [{r.source_type}] {r.url}\n"
+                    f"    raw_content: {len(rc)} chars  is_json={rc_is_json}\n"
+                    f"    snippet: {r.snippet[:150]}"
+                )
+        _dbg_scan(f"{_dbg_ts_val}_{_dbg_co_val}_2_scrape.txt", "\n".join(lines2))
 
     output = {
         "company_name": company.name,
@@ -390,7 +504,24 @@ async def extract_signals_for_company(scrape_data: dict) -> dict:
     for r in results[:100]:
         lens = r.get("lens_id", "unknown")
         title = r.get("title", "")[:100]
-        snippet = r.get("snippet", "")[:300]
+        # Prefer the full extracted text from raw_content (up to 1000 chars) so the
+        # analyst sees article bodies, tweet text, and Reddit posts in full — not just
+        # the first 300 chars of the SERP snippet.
+        raw_ct = r.get("raw_content") or ""
+        full_text = ""
+        if raw_ct:
+            try:
+                _d = json.loads(raw_ct)
+                for _bkt in ("organic", "news"):
+                    for _e in (_d.get(_bkt) or []):
+                        full_text = (_e.get("description") or "").strip()
+                        if full_text:
+                            break
+                    if full_text:
+                        break
+            except Exception:
+                pass
+        snippet = (full_text or r.get("snippet", ""))[:1000]
         url = r.get("url", "")
         cred = r.get("source_credibility", 0.5)
         # G3: prefer the result's own URL — with G1 this is the real article
@@ -439,8 +570,48 @@ async def extract_signals_for_company(scrape_data: dict) -> dict:
     raw = await _run_agent_once(analyst_agent, message)
     parsed = _parse_json(raw)
 
+    # Debug: dump raw analyst output
+    _sig_ts = _dbg_ts()
+    _sig_co = _dbg_co(company_name)
+    _sig_file = f"{_sig_ts}_{_sig_co}_3_signals.txt"
+    if _SCAN_DEBUG:
+        _dbg_scan(
+            _sig_file,
+            f"COMPANY: {company_name}\n"
+            f"RAW_LEN: {len(raw)}  PARSED: {'ok' if parsed else 'FAILED'}\n\n"
+            f"=== RAW ANALYST OUTPUT ===\n{raw[:30000]}",
+        )
+
     if parsed and "lenses" in parsed:
-        return _filter_low_confidence(_validate_signals(parsed))
+        validated = _validate_signals(parsed)
+        filtered = _filter_low_confidence(validated)
+
+        # Debug: append post-validation + post-filter summary to same file
+        if _SCAN_DEBUG:
+            summary_lines = ["\n\n=== AFTER VALIDATION + CONFIDENCE FILTER ==="]
+            total_kept = 0
+            for lens_obj in (filtered.get("lenses") or []):
+                sigs = lens_obj.get("signals") or []
+                total_kept += len(sigs)
+                summary_lines.append(
+                    f"  {lens_obj.get('lens_id', '?').upper()}: {len(sigs)} signals"
+                )
+                for s in sigs:
+                    summary_lines.append(
+                        f"    {s.get('signal_id', '?')} | {s.get('direction', '?')} | "
+                        f"conf={s.get('confidence', 0):.2f} | {s.get('headline', '')[:80]}"
+                    )
+            summary_lines.append(f"\nTOTAL SIGNALS KEPT: {total_kept}")
+            summary_lines.append("\n\n=== FULL FILTERED JSON ===")
+            summary_lines.append(json.dumps(filtered, indent=2, ensure_ascii=False)[:20000])
+            existing = ""
+            try:
+                existing = (_SCAN_DEBUG_DIR / _sig_file).read_text(encoding="utf-8")
+            except Exception:
+                pass
+            _dbg_scan(_sig_file, existing + "\n".join(summary_lines))
+
+        return filtered
 
     return {
         "company_name": company_name,
@@ -832,6 +1003,19 @@ async def synthesize_summary(
         except Exception:
             validated_contradictions.append(c)
     parsed["contradictions"] = validated_contradictions
+
+    # Debug: dump coordinator synthesis output
+    if _SCAN_DEBUG:
+        companies_str = ", ".join(
+            cs.get("company_name", "?") for cs in all_company_signals[:5]
+        )
+        _dbg_scan(
+            f"{_dbg_ts()}_synthesis_4.txt",
+            f"COMPANIES: {companies_str}\n"
+            f"BOTTLENECKS: {len(parsed.get('bottlenecks', []))}\n"
+            f"EXPOSURES: {len(parsed.get('exposures', []))}\n\n"
+            + json.dumps(parsed, indent=2, ensure_ascii=False)[:30000],
+        )
 
     return parsed
 

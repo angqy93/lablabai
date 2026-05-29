@@ -31,6 +31,7 @@ from app.api.ecosystem import router as ecosystem_router
 from app.api.evidence import router as evidence_router
 from app.api.watchlist import router as watchlist_router
 from app.api.quotes import router as quotes_router
+from app.api.peer import router as peer_router
 from app.api.readacross import router as readacross_router
 from app.api.recommendation import router as recommendation_router
 from app.api.scan import router as scan_router
@@ -134,6 +135,7 @@ app.include_router(scan_router)
 app.include_router(companies_router)
 app.include_router(ecosystem_router)
 app.include_router(dashboard_router)
+app.include_router(peer_router)
 app.include_router(readacross_router)
 app.include_router(brief_router)
 app.include_router(recommendation_router)

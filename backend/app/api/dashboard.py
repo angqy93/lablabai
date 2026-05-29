@@ -161,11 +161,37 @@ async def get_summary(
     # strings + null opportunity/risk) means a prior scan ran under the
     # old social-only filter and produced no cards. Treat it as missing
     # so the fallback path can re-derive (and pick up Scan.narratives).
+    async def _top_news_for(scan_id: int, company_id: int) -> list[dict]:
+        rows = (await session.execute(
+            select(NewsItem)
+            .where(
+                NewsItem.company_id == company_id,
+                NewsItem.scan_id == scan_id,
+                NewsItem.source_class.in_(("news", "analyst")),
+            )
+            .order_by(desc(NewsItem.importance_score))
+            .limit(5)
+        )).scalars().all()
+        return [
+            {
+                "headline": r.headline,
+                "url": r.url,
+                "source": r.source or "",
+                "age_label": _age_from_published(r.published_at),
+                "direction": r.direction or "neutral",
+            }
+            for r in rows
+        ]
+
     cards = latest.summary_cards
     if cards and isinstance(cards, dict):
         empty_news = not any((cards.get("news_summary") or []))
         if cards.get("opportunity") or cards.get("risk") or not empty_news:
-            return {**cards, "has_data": True}
+            return {
+                **cards,
+                "has_data": True,
+                "top_news": await _top_news_for(latest.scan_id, primary_co.id),
+            }
     # Fallback: live computation (also used for companies whose materializer
     # hasn't been run yet).
     #
@@ -192,19 +218,22 @@ async def get_summary(
     if isinstance(narrative, dict):
         opp = narrative.get("opportunity")
         if isinstance(opp, dict):
+            # Return the narrative format directly so isNarrativeCard() activates
+            # the rich card UI (hook + paragraph + why_it_matters) — not the
+            # compact legacy signal-type card.
             summary["opportunity"] = {
-                "title": opp.get("hook") or "Opportunity",
-                "headline": opp.get("hook") or "",
-                "detail": opp.get("narrative") or opp.get("why_it_matters") or "",
-                "upside_label": opp.get("why_it_matters") or "",
+                "hook": opp.get("hook") or "",
+                "narrative": opp.get("narrative") or "",
+                "why_it_matters": opp.get("why_it_matters") or "",
+                "source_urls": opp.get("source_urls") or [],
             }
         rsk = narrative.get("risk")
         if isinstance(rsk, dict):
             summary["risk"] = {
-                "title": rsk.get("hook") or "Risk",
-                "headline": rsk.get("hook") or "",
-                "detail": rsk.get("narrative") or rsk.get("why_it_matters") or "",
-                "severity_label": rsk.get("why_it_matters") or "",
+                "hook": rsk.get("hook") or "",
+                "narrative": rsk.get("narrative") or "",
+                "why_it_matters": rsk.get("why_it_matters") or "",
+                "source_urls": rsk.get("source_urls") or [],
             }
         # News summary: if narrative_agent provided supporting headlines or
         # a top-line hook, surface them when the signal-derived list is empty.
@@ -218,7 +247,11 @@ async def get_summary(
                 hooks.append("")
             summary["news_summary"] = hooks[:3]
 
-    return {**summary, "has_data": True}
+    return {
+        **summary,
+        "has_data": True,
+        "top_news": await _top_news_for(latest.scan_id, primary_co.id),
+    }
 
 
 @router.get("/news/{company}")
@@ -239,7 +272,7 @@ async def get_news(
             "primary was scanned. Used by peer-view on the dashboard."
         ),
     ),
-    max_age_days: int = Query(default=7, ge=0, le=365),
+    max_age_days: int = Query(default=30, ge=0, le=365),
     session: AsyncSession = Depends(get_session),
 ):
     primary_co, latest = await _load_latest(
@@ -376,27 +409,53 @@ async def get_news_counts(
     scan_id: int | None = Query(default=None),
     session: AsyncSession = Depends(get_session),
 ):
-    """F9: per-source_class counts so NewsTable tabs can display item counts."""
+    """F9: per-source_class and per-lens counts so NewsTable tabs can display item counts."""
     primary, latest = await _load_latest(session, company, scan_id=scan_id)
     counts: dict[str, int] = {
         "news": 0, "analyst": 0, "filing": 0,
         "social": 0, "jobs": 0, "other": 0,
     }
     if latest is None:
-        return {**counts, "total": 0}
+        return {**counts, "total": 0, "by_lens": {"social": 0, "news": 0, "industry": 0, "fundamentals": 0, "context": 0}}
 
-    stmt = (
+    # Always scope to a specific scan so counts reflect exactly what the user
+    # sees — either the explicitly requested scan_id or the latest one.
+    effective_scan_id = scan_id if scan_id is not None else latest.scan_id
+    base_where = [
+        NewsItem.company_id == primary.id,
+        NewsItem.scan_id == effective_scan_id,
+    ]
+
+    # Source-class counts (legacy, kept for backward compat).
+    cls_rows = (await session.execute(
         select(NewsItem.source_class, func.count(NewsItem.id))
-        .where(NewsItem.company_id == primary.id)
+        .where(*base_where)
         .group_by(NewsItem.source_class)
-    )
-    if scan_id is not None:
-        stmt = stmt.where(NewsItem.scan_id == scan_id)
-    rows = (await session.execute(stmt)).all()
-    for cls, n in rows:
+    )).all()
+    for cls, n in cls_rows:
         if cls in counts:
             counts[cls] = int(n or 0)
     counts["total"] = sum(counts.values())
+
+    # Lens counts (canonical 5-lens taxonomy).
+    _LEGACY_LENS_MAP = {
+        "social": "social", "sentiment": "news", "insider": "news", "news": "news",
+        "technical": "industry", "pricing": "industry", "competitive": "industry", "industry": "industry",
+        "financial": "fundamentals", "fundamentals": "fundamentals",
+        "macro": "context", "workforce": "context", "context": "context",
+    }
+    lens_counts: dict[str, int] = {"social": 0, "news": 0, "industry": 0, "fundamentals": 0, "context": 0}
+    lens_rows = (await session.execute(
+        select(NewsItem.lens_id, func.count(NewsItem.id))
+        .where(*base_where)
+        .group_by(NewsItem.lens_id)
+    )).all()
+    for lens_id, n in lens_rows:
+        canonical = _LEGACY_LENS_MAP.get((lens_id or "").lower())
+        if canonical and canonical in lens_counts:
+            lens_counts[canonical] += int(n or 0)
+
+    counts["by_lens"] = lens_counts
     return counts
 
 
@@ -500,12 +559,36 @@ async def get_dashboard(
             "message": "No completed scan for this company / date.",
         }
 
-    return {
-        "snapshot": None,
-        "fallback": True,
-        "scan_id": scan_row.id,
-        "message": "Snapshot missing; falling back to legacy endpoints.",
-    }
+    # Scan exists but snapshot is missing — build it on-demand so the next
+    # request (and this one) can use the fast single-call path.
+    try:
+        from app.services.dashboard_snapshot import build_dashboard_snapshot
+        snap = await build_dashboard_snapshot(
+            session, scan_id=scan_row.id, primary_id=primary.id
+        )
+        await session.commit()
+        return {
+            "snapshot": {
+                "id": snap.id,
+                "scan_id": snap.scan_id,
+                "scan_date": snap.scan_date.isoformat(),
+                "built_at": snap.built_at.isoformat() if snap.built_at else None,
+                "schema_version": (snap.payload or {}).get("schema_version", 1),
+            },
+            "fallback": False,
+            **(snap.payload or {}),
+        }
+    except Exception:
+        import logging as _logging
+        _logging.getLogger(__name__).exception(
+            "on-demand snapshot build failed for %s", company
+        )
+        return {
+            "snapshot": None,
+            "fallback": True,
+            "scan_id": scan_row.id,
+            "message": "Snapshot build failed; falling back to legacy endpoints.",
+        }
 
 
 @router.get("/scan_calendar/{company}")

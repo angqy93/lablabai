@@ -2,11 +2,11 @@ import {
   Rocket,
   AlertTriangle,
   FileText,
-  ArrowRight,
   ExternalLink,
 } from "lucide-react";
-import type { SummaryCard, SummaryResponse } from "@/lib/types";
+import type { SummaryCard, SummaryResponse, TopNewsItem } from "@/lib/types";
 import { isNarrativeCard } from "@/lib/types";
+import { DirectionChip } from "./DirectionChip";
 
 interface Props {
   data: SummaryResponse;
@@ -20,14 +20,15 @@ function bulletUrls(b: string | { text: string; source_urls: string[] }) {
 }
 
 export function SummaryCards({ data }: Props) {
+  const topNews = data.top_news?.filter((n) => n.headline && n.url) ?? [];
   const bullets = (data.news_summary || []).filter(
     (s) => bulletText(s).length > 0
   );
+  const showTopNews = topNews.length > 0;
 
   return (
     <div className="grid grid-cols-12 gap-5">
-      {/* News Summary — 2 columns wide */}
-      {/* L4e: responsive col-spans — full-width on small, half-width on md, 6/12 on lg+. */}
+      {/* News Summary — left card */}
       <div className="card p-6 col-span-12 md:col-span-12 lg:col-span-6 flex flex-col">
         <div
           className="flex items-center gap-2 mb-4"
@@ -36,15 +37,46 @@ export function SummaryCards({ data }: Props) {
           <FileText size={18} />
           <h2 className="text-base font-semibold">News Summary</h2>
         </div>
-        {bullets.length === 0 ? (
+
+        {showTopNews ? (
+          /* Top 5 actual articles from news/analyst lens */
+          <ul className="flex flex-col divide-y" style={{ borderColor: "var(--color-border-soft)" }}>
+            {topNews.map((item, i) => (
+              <li key={i} className="py-2 first:pt-0 last:pb-0 flex items-start gap-2">
+                <div className="flex-1 min-w-0">
+                  <a
+                    href={item.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-sm leading-snug hover:underline block"
+                    style={{ color: "var(--color-ink)" }}
+                  >
+                    {item.headline}
+                  </a>
+                  <div className="flex items-center gap-2 mt-0.5">
+                    <span className="text-[11px]" style={{ color: "var(--color-ink-muted)" }}>
+                      {item.source}
+                    </span>
+                    {item.age_label && (
+                      <span className="text-[11px]" style={{ color: "var(--color-ink-muted)" }}>
+                        · {item.age_label}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="shrink-0 mt-0.5">
+                  <DirectionChip direction={item.direction} />
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : bullets.length === 0 ? (
           <p className="text-sm" style={{ color: "var(--color-ink-muted)" }}>
             No signals extracted yet for this company.
           </p>
         ) : (
-          <ul
-            className="space-y-3 text-sm"
-            style={{ color: "var(--color-ink)" }}
-          >
+          /* Fallback: signal headline bullets */
+          <ul className="space-y-3 text-sm" style={{ color: "var(--color-ink)" }}>
             {bullets.map((b, i) => {
               const text = bulletText(b);
               const urls = bulletUrls(b);
@@ -79,9 +111,6 @@ export function SummaryCards({ data }: Props) {
             })}
           </ul>
         )}
-        <div className="mt-auto pt-5 flex justify-end">
-          <ArrowRight size={18} color="var(--color-primary)" />
-        </div>
       </div>
 
       <NarrativeCard

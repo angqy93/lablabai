@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.engine import get_session
-from app.db.models import Company, CompanyScan, NewsItem, Scan, ScheduleConfig
+from app.db.models import Company, CompanyScan, DashboardSnapshot, NewsItem, Scan, ScheduleConfig, SignalHistory
 from app.db.repositories import find_company_by_name_or_alias
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -222,4 +222,117 @@ async def wipe_company_history(
         "news_items_deleted": news_deleted,
         "cron_enabled": co.cron_enabled,
         "kept_on_watchlist": keep_on_watchlist,
+    }
+
+
+@router.get("/scan/{scan_id}/health", dependencies=[Depends(_require_admin)])
+async def get_scan_health(
+    scan_id: int,
+    session: AsyncSession = Depends(get_session),
+):
+    """Audit a scan's data quality across all pipeline phases.
+
+    Returns per-company counts for raw_results, signals, news_items,
+    signal_history, and a list of companies that have issues (zero counts).
+    """
+    from sqlalchemy import func, text as _text
+
+    scan = (
+        await session.execute(select(Scan).where(Scan.id == scan_id))
+    ).scalar_one_or_none()
+    if scan is None:
+        raise HTTPException(404, detail=f"Scan not found: {scan_id}")
+
+    primary = (
+        await session.execute(select(Company).where(Company.id == scan.primary_id))
+    ).scalar_one_or_none()
+
+    # Load all CompanyScans for this scan.
+    cs_rows = (
+        await session.execute(
+            select(CompanyScan, Company)
+            .join(Company, Company.id == CompanyScan.company_id)
+            .where(CompanyScan.scan_id == scan_id)
+        )
+    ).all()
+
+    # Count NewsItem rows per company for this scan.
+    ni_counts_rows = (
+        await session.execute(
+            select(NewsItem.company_id, func.count(NewsItem.id))
+            .where(NewsItem.scan_id == scan_id)
+            .group_by(NewsItem.company_id)
+        )
+    ).all()
+    ni_counts = {r[0]: int(r[1]) for r in ni_counts_rows}
+
+    # Count SignalHistory rows per company for this scan.
+    sh_counts_rows = (
+        await session.execute(
+            select(SignalHistory.company_id, func.count(SignalHistory.signal_id))
+            .where(SignalHistory.scan_id == scan_id)
+            .group_by(SignalHistory.company_id)
+        )
+    ).all()
+    sh_counts = {r[0]: int(r[1]) for r in sh_counts_rows}
+
+    # Check snapshot exists.
+    snap_exists = (
+        await session.execute(
+            select(DashboardSnapshot.id).where(DashboardSnapshot.scan_id == scan_id).limit(1)
+        )
+    ).scalar_one_or_none() is not None
+
+    companies = []
+    issues = []
+    for cs, co in cs_rows:
+        raw_count = len(cs.raw_results or [])
+        raw_non_empty = sum(
+            1 for r in (cs.raw_results or [])
+            if r.get("raw_content")
+        )
+        signals = len(cs.extracted_signals or [])
+        news_items = ni_counts.get(co.id, 0)
+        sig_hist = sh_counts.get(co.id, 0)
+        sc = cs.summary_cards or {}
+        summary_ok = bool(sc.get("opportunity") or sc.get("risk") or any(sc.get("news_summary") or []))
+        role = "primary" if co.id == scan.primary_id else "peer"
+
+        entry = {
+            "name": co.name,
+            "ticker": co.ticker,
+            "role": role,
+            "raw_results_count": raw_count,
+            "raw_content_non_empty": raw_non_empty,
+            "signals_count": signals,
+            "news_items_count": news_items,
+            "signal_history_count": sig_hist,
+            "summary_cards_ok": summary_ok,
+        }
+        companies.append(entry)
+
+        item_issues = []
+        if raw_count == 0:
+            item_issues.append("no raw_results")
+        if signals == 0:
+            item_issues.append("0 signals")
+        if news_items == 0:
+            item_issues.append("0 news_items")
+        if not summary_ok:
+            item_issues.append("empty summary_cards")
+        if item_issues:
+            issues.append(f"{co.name}: {', '.join(item_issues)}")
+
+    # Sort: primary first, then by name.
+    companies.sort(key=lambda c: (0 if c["role"] == "primary" else 1, c["name"]))
+
+    return {
+        "scan_id": scan_id,
+        "primary": primary.name if primary else None,
+        "status": scan.status,
+        "snapshot_ok": snap_exists,
+        "companies_count": len(companies),
+        "issues_count": len(issues),
+        "issues": issues,
+        "companies": companies,
     }

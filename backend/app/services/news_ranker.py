@@ -327,6 +327,7 @@ def rank_news(
     lens_filter: str | None = None,
     class_filter: tuple[str, ...] | None = None,
     suppress_low_value: bool = True,
+    company_name: str | None = None,
 ) -> list[dict[str, Any]]:
     """Walk raw_results, extract individual articles, rank them.
 
@@ -396,6 +397,20 @@ def rank_news(
         # Bump fact-class items relative to social.
         class_boost = {"news": 1.15, "analyst": 1.10, "filing": 1.20}.get(source_class, 1.0)
         score = cred * recency * bonus * class_boost
+
+        # Company-name relevance gate: heavily penalise articles that don't mention
+        # the company anywhere — prevents "Oil drops 20%" from outranking a
+        # WDC-specific article just because reuters.com has higher credibility.
+        if company_name:
+            co_kw = {w.lower() for w in re.findall(r"[a-zA-Z]{3,}", company_name)}
+            hl_kw = {w.lower() for w in re.findall(r"[a-zA-Z]{3,}", title)}
+            desc_kw = {w.lower() for w in re.findall(r"[a-zA-Z]{3,}", it.get("description", ""))}
+            if co_kw & hl_kw:
+                score *= 1.5   # company name in headline → boost
+            elif co_kw & desc_kw:
+                score *= 1.1   # company name in description → mild boost
+            else:
+                score *= 0.4   # no company mention → demote strongly
 
         direction = matched_dir if matched_sig else "neutral"
         # Social items get tighter signal-link gate (overlap=1 is too noisy).

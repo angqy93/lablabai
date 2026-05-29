@@ -5,28 +5,16 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowLeft, Search, BookmarkCheck } from "lucide-react";
 
 import { api } from "@/lib/api";
-import type { Direction, NewsResponse, SourceClass } from "@/lib/types";
+import type { Direction, NewsResponse } from "@/lib/types";
+import {
+  LENS_OPTIONS,
+  LEGACY_LENS_DISPLAY,
+  getLensDisplay,
+  type CanonicalLensId,
+} from "@/lib/lens-config";
 import { Brand } from "@/components/Brand";
 import { DirectionChip } from "@/components/DirectionChip";
 import { EmptyState } from "@/components/EmptyState";
-
-const ALL_CLASSES: SourceClass[] = [
-  "news",
-  "analyst",
-  "filing",
-  "social",
-  "jobs",
-  "other",
-];
-
-const CLASS_LABELS: Record<SourceClass, string> = {
-  news: "News",
-  analyst: "Analyst",
-  filing: "Filing",
-  social: "Social",
-  jobs: "Jobs",
-  other: "Other",
-};
 
 type SortMode = "importance" | "date";
 
@@ -41,8 +29,8 @@ function NewsPageContent() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [classFilter, setClassFilter] = useState<Set<SourceClass>>(
-    new Set(ALL_CLASSES)
+  const [activeLenses, setActiveLenses] = useState<Set<CanonicalLensId>>(
+    new Set(LENS_OPTIONS.map((l) => l.id))
   );
   const [directionFilter, setDirectionFilter] = useState<Direction | "all">(
     "all"
@@ -56,8 +44,9 @@ function NewsPageContent() {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    // Fetch all items across all classes; filter by lens client-side.
     api
-      .news(company, { limit: 200, classes: ALL_CLASSES })
+      .news(company, { limit: 500 })
       .then((r) => !cancelled && setData(r))
       .catch((e) => !cancelled && setError(String(e)))
       .finally(() => !cancelled && setLoading(false));
@@ -70,11 +59,17 @@ function NewsPageContent() {
     const items = data?.items ?? [];
     const q = search.trim().toLowerCase();
     let out = items.filter((it) => {
-      const cls = (it.source_class || "other") as SourceClass;
-      if (!classFilter.has(cls)) return false;
+      const canonical = LEGACY_LENS_DISPLAY[(it.lens_id || "").toLowerCase()];
+      if (!canonical || !activeLenses.has(canonical)) return false;
       if (directionFilter !== "all" && it.direction !== directionFilter)
         return false;
-      if (q && !(it.headline.toLowerCase().includes(q) || it.source.toLowerCase().includes(q)))
+      if (
+        q &&
+        !(
+          it.headline.toLowerCase().includes(q) ||
+          it.source.toLowerCase().includes(q)
+        )
+      )
         return false;
       return true;
     });
@@ -89,16 +84,16 @@ function NewsPageContent() {
       });
     }
     return out;
-  }, [data, classFilter, directionFilter, sortMode, search]);
+  }, [data, activeLenses, directionFilter, sortMode, search]);
 
   const visible = filteredItems.slice(0, page * PAGE_SIZE);
   const hasMore = visible.length < filteredItems.length;
 
-  function toggleClass(c: SourceClass) {
-    setClassFilter((prev) => {
+  function toggleLens(id: CanonicalLensId) {
+    setActiveLenses((prev) => {
       const next = new Set(prev);
-      if (next.has(c)) next.delete(c);
-      else next.add(c);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
     setPage(1);
@@ -157,29 +152,28 @@ function NewsPageContent() {
           className="text-sm mt-1"
           style={{ color: "var(--color-ink-muted)" }}
         >
-          Unfiltered news, analyst takes, filings, social, jobs &amp; other —
-          ranked by importance.
+          All intelligence signals, filtered by research lens — ranked by
+          importance.
         </p>
       </div>
 
       <section className="card p-5 mb-5">
         <div className="flex flex-wrap items-center gap-2 mb-3">
-          {ALL_CLASSES.map((c) => {
-            const active = classFilter.has(c);
+          {LENS_OPTIONS.map((lens) => {
+            const active = activeLenses.has(lens.id);
             return (
               <button
-                key={c}
-                onClick={() => toggleClass(c)}
-                className="px-3 py-1.5 rounded-full text-xs font-medium transition"
+                key={lens.id}
+                onClick={() => toggleLens(lens.id)}
+                className="px-3 py-1.5 rounded-full text-xs font-medium transition flex items-center gap-1.5"
                 style={{
-                  background: active
-                    ? "var(--color-primary)"
-                    : "var(--color-bg-card-alt)",
+                  background: active ? lens.color : "var(--color-bg-card-alt)",
                   color: active ? "#fff" : "var(--color-ink)",
-                  border: "1px solid var(--color-border-soft)",
+                  border: `1px solid ${active ? lens.color : "var(--color-border-soft)"}`,
                 }}
               >
-                {CLASS_LABELS[c]}
+                <span>{lens.icon}</span>
+                {lens.label}
               </button>
             );
           })}
@@ -262,68 +256,72 @@ function NewsPageContent() {
       ) : filteredItems.length === 0 ? (
         <EmptyState
           title="No items match the current filters"
-          detail="Adjust class, direction, or search filters."
+          detail="Adjust lens, direction, or search filters."
         />
       ) : (
         <section className="card p-2">
           <ul>
-            {visible.map((it, idx) => (
-              <li
-                key={it.id}
-                className="grid grid-cols-12 gap-3 items-center py-3 px-3"
-                style={{
-                  borderTop:
-                    idx === 0 ? "none" : "1px solid var(--color-border-soft)",
-                }}
-              >
-                <div className="col-span-2">
-                  <div
-                    className="text-xs font-semibold uppercase tracking-wider truncate"
-                    style={{ color: "var(--color-ink)" }}
-                  >
-                    {it.source}
-                  </div>
-                  <div
-                    className="text-xs"
-                    style={{ color: "var(--color-ink-muted)" }}
-                  >
-                    {it.age_label}
-                  </div>
-                </div>
-                <div className="col-span-6">
-                  <a
-                    href={it.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-sm hover:underline"
-                    style={{ color: "var(--color-ink)" }}
-                  >
-                    {it.headline}
-                  </a>
-                </div>
-                <div className="col-span-2 flex justify-start">
-                  <span
-                    className="px-2 py-0.5 rounded-full text-[10px] uppercase tracking-wider font-semibold"
-                    style={{
-                      background: "var(--color-bg-card-alt)",
-                      color: "var(--color-ink-muted)",
-                    }}
-                  >
-                    {CLASS_LABELS[(it.source_class as SourceClass) || "other"]}
-                  </span>
-                </div>
-                <div className="col-span-1 flex justify-end">
-                  <DirectionChip direction={it.direction} />
-                </div>
-                <div
-                  className="col-span-1 text-right text-xs tabular-nums"
-                  style={{ color: "var(--color-ink-muted)" }}
-                  title="Importance score"
+            {visible.map((it, idx) => {
+              const lens = getLensDisplay(it.lens_id);
+              return (
+                <li
+                  key={it.id}
+                  className="grid grid-cols-12 gap-3 items-center py-3 px-3"
+                  style={{
+                    borderTop:
+                      idx === 0 ? "none" : "1px solid var(--color-border-soft)",
+                  }}
                 >
-                  {it.importance_score.toFixed(2)}
-                </div>
-              </li>
-            ))}
+                  <div className="col-span-2">
+                    <div
+                      className="text-xs font-semibold uppercase tracking-wider truncate"
+                      style={{ color: "var(--color-ink)" }}
+                    >
+                      {it.source}
+                    </div>
+                    <div
+                      className="text-xs"
+                      style={{ color: "var(--color-ink-muted)" }}
+                    >
+                      {it.age_label}
+                    </div>
+                  </div>
+                  <div className="col-span-6">
+                    <a
+                      href={it.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-sm hover:underline"
+                      style={{ color: "var(--color-ink)" }}
+                    >
+                      {it.headline}
+                    </a>
+                  </div>
+                  <div className="col-span-2 flex justify-start">
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[10px] uppercase tracking-wider font-semibold flex items-center gap-1"
+                      style={{
+                        background: `${lens.color}22`,
+                        color: lens.color,
+                        border: `1px solid ${lens.color}44`,
+                      }}
+                    >
+                      {lens.icon} {lens.label}
+                    </span>
+                  </div>
+                  <div className="col-span-1 flex justify-end">
+                    <DirectionChip direction={it.direction} />
+                  </div>
+                  <div
+                    className="col-span-1 text-right text-xs tabular-nums"
+                    style={{ color: "var(--color-ink-muted)" }}
+                    title="Importance score"
+                  >
+                    {it.importance_score.toFixed(2)}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
           {hasMore ? (
             <div className="p-4 flex justify-center">

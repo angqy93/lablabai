@@ -107,12 +107,37 @@ function CatalystCard({ item }: { item: CatalystItem }) {
       </div>
       <div className="flex items-center justify-between mt-auto pt-1">
         {item.confidence != null && (
-          <span
-            className="text-[10px]"
-            style={{ color: "var(--color-ink-muted)" }}
-          >
-            conf {(item.confidence * 100).toFixed(0)}%
-          </span>
+          <div className="flex items-center gap-1.5">
+            <div
+              style={{
+                width: 40,
+                height: 4,
+                borderRadius: 2,
+                background: "var(--color-border-soft)",
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  width: `${(item.confidence * 100).toFixed(0)}%`,
+                  height: "100%",
+                  borderRadius: 2,
+                  background:
+                    item.confidence >= 0.75
+                      ? "var(--color-bullish)"
+                      : item.confidence >= 0.5
+                      ? "#F59E0B"
+                      : "var(--color-bearish)",
+                }}
+              />
+            </div>
+            <span
+              className="text-[10px] tabular-nums"
+              style={{ color: "var(--color-ink-muted)" }}
+            >
+              {(item.confidence * 100).toFixed(0)}%
+            </span>
+          </div>
         )}
         {item.source_url && (
           <a

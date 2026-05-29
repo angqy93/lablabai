@@ -36,6 +36,7 @@ function fmtDate(iso: string): string {
 
 export function StockChart({ ticker, quote, markers }: Props) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [hoverBarIdx, setHoverBarIdx] = useState<number | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [W, setW] = useState<number>(820);
 
@@ -228,6 +229,79 @@ export function StockChart({ ticker, quote, markers }: Props) {
           stroke={lineColor}
           strokeWidth={1.75}
           strokeLinejoin="round"
+        />
+
+        {/* Price hover crosshair */}
+        {hoverBarIdx !== null && (
+          <>
+            <line
+              x1={x(hoverBarIdx)}
+              x2={x(hoverBarIdx)}
+              y1={PAD_T}
+              y2={H - PAD_B}
+              stroke="var(--color-ink-muted)"
+              strokeDasharray="3 3"
+              strokeWidth={1}
+              pointerEvents="none"
+            />
+            <circle
+              cx={x(hoverBarIdx)}
+              cy={y(closes[hoverBarIdx])}
+              r={3}
+              fill="var(--color-ink)"
+              pointerEvents="none"
+            />
+            {(() => {
+              const tooltipW = 108;
+              const tooltipH = 18;
+              const rawTx = x(hoverBarIdx) - tooltipW / 2;
+              const tx = Math.max(PAD_L, Math.min(W - PAD_R - tooltipW, rawTx));
+              const ty = PAD_T - tooltipH - 4;
+              const label = `${fmtDate(bars[hoverBarIdx].date)}  $${closes[hoverBarIdx].toFixed(2)}`;
+              return (
+                <>
+                  <rect
+                    x={tx} y={ty} width={tooltipW} height={tooltipH}
+                    rx={3}
+                    fill="var(--color-bg-card)"
+                    stroke="var(--color-border-soft)"
+                    strokeWidth={1}
+                    pointerEvents="none"
+                  />
+                  <text
+                    x={tx + tooltipW / 2}
+                    y={ty + tooltipH - 5}
+                    textAnchor="middle"
+                    fontSize="10"
+                    fill="var(--color-ink)"
+                    pointerEvents="none"
+                  >
+                    {label}
+                  </text>
+                </>
+              );
+            })()}
+          </>
+        )}
+
+        {/* Transparent rect captures mouse movement over the chart area */}
+        <rect
+          x={PAD_L}
+          y={PAD_T}
+          width={W - PAD_L - PAD_R}
+          height={H - PAD_T - PAD_B}
+          fill="transparent"
+          style={{ cursor: "crosshair" }}
+          onMouseMove={(e) => {
+            const svgEl = (e.currentTarget as SVGElement).closest("svg")!;
+            const rect = svgEl.getBoundingClientRect();
+            const scaleX = W / rect.width;
+            const mouseX = (e.clientX - rect.left) * scaleX;
+            const rawIdx = (mouseX - PAD_L) / xStep;
+            const idx = Math.max(0, Math.min(bars.length - 1, Math.round(rawIdx)));
+            setHoverBarIdx(idx);
+          }}
+          onMouseLeave={() => setHoverBarIdx(null)}
         />
 
         {/* Markers */}

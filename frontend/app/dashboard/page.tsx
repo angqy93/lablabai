@@ -96,6 +96,16 @@ function DashboardContent() {
   // True while the background prefetch is in flight. Currently unused
   // for UI but handy if we ever want a "preloading peers…" indicator.
   const prefetchingRef = useRef(false);
+  // True only when the snapshot contained non-empty summary cards. When
+  // false, the per-activeName effect still fetches /api/summary even if
+  // snapshotLoaded is true, so the richer fallback (build_summary +
+  // narratives) kicks in for scans whose materializer didn't persist cards.
+  const snapshotHasSummaryRef = useRef(false);
+  // Refs that cache the primary company's summary and news loaded from the snapshot.
+  // Used to restore primary data instantly when the user navigates back from a peer
+  // that had no data (which would have overwritten summary/news with empty state).
+  const primarySummaryRef = useRef<SummaryResponse | null>(null);
+  const primaryNewsRef = useRef<NewsResponse | null>(null);
 
   const isPeerView = !!primaryName && activeName !== primaryName;
 
@@ -108,12 +118,19 @@ function DashboardContent() {
     setSnapshotLoaded(false);
     setSnapshotResolved(false);
     setSnapshotDate(null);
+    snapshotHasSummaryRef.current = false;
     api
       .dashboard(primaryName, dateParam ? { date: dateParam } : {})
       .then((res) => {
         if (cancelled) return;
         if (!res.snapshot || res.fallback) {
-          // Legacy path will load below.
+          // Legacy path will load below. Fire quotes for the primary ticker
+          // immediately so the chart doesn't wait for the ecosystem load.
+          if (res.primary?.ticker) {
+            api.quotes([res.primary.ticker])
+              .then((q) => { if (!cancelled) setQuotes(q.quotes); })
+              .catch(() => {});
+          }
           setSnapshotResolved(true);
           return;
         }
@@ -147,19 +164,41 @@ function DashboardContent() {
             contradictions: res.brief.contradictions ?? [],
             corroborations: res.brief.corroborations ?? [],
             scan_completed_at: res.scan?.completed_at ?? null,
-            has_brief: (res.brief.bottlenecks?.length ?? 0) > 0,
+            has_brief:
+              (res.brief.bottlenecks?.length ?? 0) > 0 ||
+              (res.brief.key_risks?.length ?? 0) > 0 ||
+              (res.brief.key_opportunities?.length ?? 0) > 0 ||
+              !!res.brief.headline,
           });
         }
         if (res.summary_cards) {
-          setSummary({ ...res.summary_cards, has_data: true } as SummaryResponse);
+          const sc = res.summary_cards;
+          const hasRealCards =
+            (sc.news_summary || []).some((s: unknown) =>
+              typeof s === "string" ? s : !!(s as { text?: string })?.text
+            ) ||
+            !!sc.opportunity ||
+            !!sc.risk;
+          if (hasRealCards) {
+            const primarySummary = {
+              ...sc,
+              has_data: true,
+              top_news: res.top_news ?? [],
+            } as SummaryResponse;
+            setSummary(primarySummary);
+            primarySummaryRef.current = primarySummary;
+            snapshotHasSummaryRef.current = true;
+          }
         }
         if (res.news_top_50) {
-          setNews({
+          const primaryNews: NewsResponse = {
             company_name: primaryName,
             ticker: res.primary?.ticker ?? null,
             items: res.news_top_50 ?? [],
             has_data: (res.news_top_50?.length ?? 0) > 0,
-          } as NewsResponse);
+          };
+          setNews(primaryNews);
+          primaryNewsRef.current = primaryNews;
         }
         if (res.stock_chart) {
           setQuotes(res.stock_chart.quotes ?? {});
@@ -217,20 +256,21 @@ function DashboardContent() {
   // peers. Stashes the results in peerCacheRef so switchTo() renders
   // instantly when the user clicks a sidebar entry.
   //
-  // We fetch the SAME four endpoints each per-activeName useEffect
-  // below fires: summary, news, catalysts, signalFirstSeen, readacross.
-  // Cache misses fall through to the existing on-click fetch paths,
-  // so a slow/failing prefetch doesn't break anything.
+  // Use the /api/peer/{primary}/{peer} bundle endpoint — one call per peer
+  // instead of five parallel calls. Cache misses fall through to on-click
+  // fetch paths so a slow/failing prefetch doesn't break anything.
   useEffect(() => {
     if (!primaryName) return;
-    if (!ecosystem) return;
+    // Use filteredEcosystem (picker-selected peers) so unchecked companies
+    // don't get prefetched and cause unnecessary /api/peer calls.
+    if (!filteredEcosystem) return;
     if (prefetchingRef.current) return;
     const peerNames: string[] = [];
     for (const arr of [
-      ecosystem.competitors,
-      ecosystem.customers,
-      ecosystem.suppliers,
-      ecosystem.adjacent,
+      filteredEcosystem.competitors,
+      filteredEcosystem.customers,
+      filteredEcosystem.suppliers,
+      filteredEcosystem.adjacent,
     ]) {
       for (const c of arr) peerNames.push(c.name);
     }
@@ -244,32 +284,27 @@ function DashboardContent() {
           if (cancelled) return;
           if (cache.has(name)) return;
           try {
-            const [s, n, cats, marks, ra] = await Promise.all([
-              api.summary(name, primaryName).catch(() => ({
-                company_name: name,
-                ticker: null,
-                news_summary: ["", "", ""],
-                opportunity: null,
-                risk: null,
-                has_data: false,
-              } as SummaryResponse)),
-              api.news(name, { primary: primaryName }).catch(() => ({
-                company_name: name,
-                ticker: null,
-                items: [],
-                has_data: false,
-              } as NewsResponse)),
-              api.catalysts(name, 120).catch(() => null),
-              api.signalFirstSeen(name).catch(() => [] as SignalFirstSeenItem[]),
-              api.readacross(primaryName, name).catch(() => null),
-            ]);
+            const pv = await api.peer(primaryName, name);
             if (cancelled) return;
             cache.set(name, {
-              summary: s,
-              news: n,
-              catalysts: cats,
-              signalMarkers: marks,
-              readacross: ra,
+              summary: pv.summary,
+              news: {
+                company_name: name,
+                ticker: pv.summary.ticker ?? null,
+                items: pv.news_items,
+                has_data: pv.news_items.length > 0,
+              },
+              catalysts: pv.catalysts.length > 0
+                ? {
+                    company_name: name,
+                    ticker: pv.summary.ticker ?? null,
+                    window_days: 120,
+                    catalysts: pv.catalysts,
+                    count: pv.catalysts.length,
+                  }
+                : null,
+              signalMarkers: pv.signal_markers,
+              readacross: pv.readacross,
             });
           } catch {
             /* fall back to on-click fetch */
@@ -287,6 +322,9 @@ function DashboardContent() {
       cancelled = true;
       prefetchingRef.current = false;
     };
+  // filteredEcosystem is derived from ecosystem — use ecosystem as the dep trigger.
+  // The effect body safely reads filteredEcosystem after all hooks have run.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [primaryName, ecosystem]);
 
   // Load ecosystem once per primary.
@@ -447,7 +485,16 @@ function DashboardContent() {
     if (!activeName) return;
     if (!snapshotResolved && activeName === primaryName) return;
     // Snapshot populated summary/news for the primary view — skip refetch.
-    if (snapshotLoaded && activeName === primaryName) return;
+    // Only skip if the snapshot actually contained non-empty summary cards;
+    // otherwise fall through so /api/summary's richer fallback runs.
+    if (snapshotLoaded && snapshotHasSummaryRef.current && activeName === primaryName) {
+      // Restore primary data from refs — it may have been overwritten when the user
+      // visited a peer with no data (which calls setSummary/setNews with empty state).
+      if (primarySummaryRef.current) setSummary(primarySummaryRef.current);
+      if (primaryNewsRef.current) setNews(primaryNewsRef.current);
+      setLoadingActive(false);
+      return;
+    }
     // Peer cache hit — render instantly.
     if (activeName !== primaryName) {
       const cached = peerCacheRef.current.get(activeName);
@@ -461,46 +508,81 @@ function DashboardContent() {
     let cancelled = false;
     setLoadingActive(true);
     setSummary(null);
-    setNews(null);
-    // Scope peer fetches to the primary's latest scan so e.g.
-    // Meta-as-peer-of-Microsoft never reads back NVIDIA scan data.
-    // For the primary's own view we don't send ?primary= — that path
-    // already resolves to the right scan via the latest-scan filter.
-    const scopePrimary =
-      activeName !== primaryName ? primaryName : undefined;
-    Promise.all([
-      api.summary(activeName, scopePrimary).catch((e) => {
-        if (String(e).includes("404")) {
-          return {
+    // news is only nulled for peer views (company switch) or when the
+    // snapshot never set it (no snapshot loaded). For the primary view
+    // with a snapshot, news was already set from news_top_50 and must
+    // not be cleared or the render gate (!news) blocks content forever.
+
+    // Peer view cache miss: use the single /api/peer endpoint and populate
+    // the cache so catalysts/markers/readacross effects hit on next run.
+    if (activeName !== primaryName) {
+      setNews(null);
+      api.peer(primaryName, activeName)
+        .then((pv) => {
+          if (cancelled) return;
+          const newsState: NewsResponse = {
             company_name: activeName,
-            ticker: null,
-            news_summary: ["", "", ""],
-            opportunity: null,
-            risk: null,
-            has_data: false,
+            ticker: pv.summary.ticker ?? null,
+            items: pv.news_items,
+            has_data: pv.news_items.length > 0,
           };
-        }
-        throw e;
-      }),
-      api.news(activeName, { primary: scopePrimary }).catch((e) => {
-        if (String(e).includes("404")) {
-          return {
-            company_name: activeName,
-            ticker: null,
-            items: [],
-            has_data: false,
-          };
-        }
-        throw e;
-      }),
-    ])
-      .then(([s, n]) => {
-        if (cancelled) return;
-        setSummary(s);
-        setNews(n);
-      })
-      .catch((e) => !cancelled && setError(String(e)))
-      .finally(() => !cancelled && setLoadingActive(false));
+          setSummary(pv.summary);
+          setNews(newsState);
+          peerCacheRef.current.set(activeName, {
+            summary: pv.summary,
+            news: newsState,
+            catalysts:
+              pv.catalysts.length > 0
+                ? {
+                    company_name: activeName,
+                    ticker: pv.summary.ticker ?? null,
+                    window_days: 120,
+                    catalysts: pv.catalysts,
+                    count: pv.catalysts.length,
+                  }
+                : null,
+            signalMarkers: pv.signal_markers,
+            readacross: pv.readacross,
+          });
+        })
+        .catch((e) => !cancelled && setError(String(e)))
+        .finally(() => !cancelled && setLoadingActive(false));
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Primary view fallback (snapshot missing or empty summary_cards).
+    // When no snapshot loaded, news was never set — null it and re-fetch.
+    // When snapshot loaded but summary was empty, news is already set from
+    // the snapshot's news_top_50 — leave it and only re-fetch summary.
+    const fetchNews = !snapshotLoaded;
+    if (fetchNews) setNews(null);
+
+    const tasks: Promise<void>[] = [
+      api
+        .summary(activeName)
+        .then((s) => {
+          if (!cancelled) {
+            setSummary(s);
+            // Mark summary as loaded so cacheVersion bumps (from peer
+            // prefetch) don't re-run this effect and fire a duplicate call.
+            snapshotHasSummaryRef.current = true;
+          }
+        })
+        .catch((e) => {
+          if (!cancelled && !String(e).includes("404")) setError(String(e));
+        }),
+    ];
+    if (fetchNews) {
+      tasks.push(
+        api
+          .news(activeName)
+          .then((n) => { if (!cancelled) setNews(n); })
+          .catch(() => {})
+      );
+    }
+    Promise.all(tasks).finally(() => { if (!cancelled) setLoadingActive(false); });
     return () => {
       cancelled = true;
     };
