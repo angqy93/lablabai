@@ -1,0 +1,86 @@
+# Deploy backend to Azure Container Apps.
+# Trigger: push to master that touches backend/.
+#
+# Wired up 2026-05-29 — see SPEC_DEPLOYMENT.yaml d11_shipped for full
+# setup history (SP identity, role assignments, secret rotation date).
+#
+# To re-create the SP from scratch (e.g. after losing it):
+#   1. Create the SP with Contributor on our resource group:
+#        az ad sp create-for-rbac --name constraintalpha-gha \
+#          --role contributor \
+#          --scopes /subscriptions/c4bc65fd-64ae-4cdb-b1fb-eae03b8b04c0/resourceGroups/constraintalpha-rg \
+#          --json-auth
+#      (--sdk-auth is deprecated; use --json-auth on recent CLI.)
+#   2. Paste the JSON output as repo secret AZURE_CREDENTIALS.
+#   3. Grant the SP push + management on the shared ACR:
+#        az role assignment create --assignee <clientId> \
+#          --role AcrPush \
+#          --scope /subscriptions/.../rg-penanglens/.../registries/penanglenscr
+#        az role assignment create --assignee <clientId> \
+#          --role Contributor \
+#          --scope /subscriptions/.../rg-penanglens/.../registries/penanglenscr
+#      AcrPush alone is NOT enough — `az acr build` does a management-
+#      plane lookup that needs Contributor (or Reader) on the registry
+#      resource itself. See d11_shipped issue I4.
+
+name: deploy-backend
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/deploy-backend.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Compute image tag
+        id: tag
+        run: echo "tag=$(date -u +%Y%m%d-%H%M%S)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build image via az acr build
+        run: |
+          az acr build \
+            --registry penanglenscr \
+            --image constraintalpha-backend:${{ steps.tag.outputs.tag }} \
+            --image constraintalpha-backend:latest \
+            --file backend/Dockerfile \
+            backend/
+
+      - name: Update Container App
+        run: |
+          az containerapp update \
+            --name constraintalpha-backend \
+            --resource-group constraintalpha-rg \
+            --image penanglenscr.azurecr.io/constraintalpha-backend:${{ steps.tag.outputs.tag }}
+
+      - name: Verify /health
+        run: |
+          FQDN=$(az containerapp show \
+            --name constraintalpha-backend \
+            --resource-group constraintalpha-rg \
+            --query "properties.configuration.ingress.fqdn" -o tsv)
+          for i in 1 2 3 4 5; do
+            sleep 15
+            CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" "https://$FQDN/health" || echo "000")
+            echo "attempt $i: $CODE"
+            if [ "$CODE" = "200" ]; then
+              cat /tmp/health.json
+              exit 0
+            fi
+          done
+          echo "FAIL: /health did not return 200" >&2
+          exit 1

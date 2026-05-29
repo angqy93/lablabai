@@ -1,0 +1,69 @@
+# .dockerignore — enforces the SPEC_DEPLOYMENT.yaml image_payload whitelist.
+# Goal: keep the build context under 5 MB so `az acr build` uploads fast.
+#
+# RULE OF THUMB: if a path is not strictly required to run the FastAPI app
+# or Alembic migrations inside the container, exclude it here. The source
+# tree changes every day; this file should grow over time, not shrink.
+
+# Local virtualenv (1+ GB, rebuilt inside the container)
+.venv/
+venv/
+env/
+.python-version
+
+# Python bytecode & build artifacts
+__pycache__/
+*.py[oc]
+*.egg-info/
+build/
+dist/
+wheels/
+
+# Test caches / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets — injected at runtime via Container App secrets
+.env
+.env.*
+!.env.example
+
+# Local scratch + transcript dumps (not needed in image)
+tj-v1.txt
+test_scrape.py
+scripts/
+2026-*-local-command-caveatcaveat-*.txt
+
+# Docs (the parent repo holds these — image doesn't need them)
+*.md
+!README.md
+
+# Runtime cache + logs (rebuilt at runtime, never seed the image)
+data/cache/
+data/cache_archive/
+logs/
+*.log
+
+# Legacy SQLite files (Neon is the prod DB)
+*.db
+*.sqlite
+*.sqlite3
+
+# VCS + IDE metadata
+.git/
+.gitignore
+.gitattributes
+.github/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Docker-side files we don't need shipped INTO the image
+Dockerfile
+.dockerignore
