@@ -23,6 +23,7 @@ import type {
   RelationType,
   SignalFirstSeenItem,
   SummaryResponse,
+  WatchlistItem,
 } from "@/lib/types";
 import { Sidebar, SIDEBAR_ICONS } from "@/components/Sidebar";
 import { SummaryCards } from "@/components/SummaryCards";
@@ -65,6 +66,10 @@ function DashboardContent() {
   // Legacy lazy effects only fire after this so we don't double-load the
   // dashboard on every navigation.
   const [snapshotResolved, setSnapshotResolved] = useState(false);
+  // Watchlist entry for this primary — used to render the "next scan
+  // scheduled at HH:MM UTC" hint in the empty state when no snapshot
+  // exists yet.
+  const [watchlistEntry, setWatchlistEntry] = useState<WatchlistItem | null>(null);
 
   const isPeerView = !!primaryName && activeName !== primaryName;
 
@@ -157,6 +162,29 @@ function DashboardContent() {
       cancelled = true;
     };
   }, [primaryName, dateParam]);
+
+  // Fetch the watchlist entry for this primary so the empty state can
+  // tell the user when the next scheduled scan will fire. Runs once
+  // per primary regardless of snapshot resolution.
+  useEffect(() => {
+    if (!primaryName) return;
+    let cancelled = false;
+    api
+      .watchlist()
+      .then((items) => {
+        if (cancelled) return;
+        const match = items.find(
+          (i) => i.name.toLowerCase() === primaryName.toLowerCase()
+        );
+        setWatchlistEntry(match ?? null);
+      })
+      .catch(() => {
+        // Non-fatal — the empty state falls back to a generic message.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [primaryName]);
 
   // Load ecosystem once per primary.
   useEffect(() => {
@@ -523,8 +551,8 @@ function DashboardContent() {
           </div>
         ) : !summary.has_data && !news.has_data ? (
           <EmptyState
-            title={`No scan data for ${activeName} yet`}
-            detail="Start a scan from the ecosystem page or select another company in the sidebar."
+            title={`No information for ${activeName} right now`}
+            detail={emptyStateDetail(activeName, primaryName, watchlistEntry)}
           />
         ) : (
           <>
@@ -611,6 +639,47 @@ function CenteredMessage({ text }: { text: string }) {
       <div className="text-sm" style={{ color: "var(--color-ink-muted)" }}>{text}</div>
     </main>
   );
+}
+
+const _KL_TZ = "Asia/Kuala_Lumpur";
+
+// Build the empty-state detail line that tells the user when the next
+// scheduled scan will fire. Mirrors the dual-timezone format used on
+// the watchlist (HH:MM UTC + Kuala Lumpur local).
+function emptyStateDetail(
+  activeName: string,
+  primaryName: string,
+  entry: WatchlistItem | null
+): string {
+  // Peer-view (sidebar swap to a non-primary) — keep the old hint.
+  if (activeName !== primaryName) {
+    return "No scan data on this peer yet. Try the primary company or another peer in the sidebar.";
+  }
+  // No scheduled cron yet.
+  if (!entry || !entry.schedule_enabled || !entry.next_run_at_utc) {
+    return "No information right now. Start a scan from the ecosystem page to populate the dashboard.";
+  }
+  // Format next_run_at_utc as "HH:MM UTC (HH:MM KL)" — matches the
+  // watchlist formatting so users see a familiar shape.
+  const iso = entry.next_run_at_utc;
+  let utcLabel = iso;
+  let klLabel = "";
+  try {
+    const d = new Date(iso);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    utcLabel = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+    klLabel = d.toLocaleTimeString("en-MY", {
+      timeZone: _KL_TZ,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }) + " Kuala Lumpur";
+  } catch {
+    /* leave utcLabel as raw ISO */
+  }
+  return `No information right now. The next scan is scheduled at ${utcLabel}${
+    klLabel ? ` (${klLabel})` : ""
+  }.`;
 }
 
 export default function DashboardPage() {
