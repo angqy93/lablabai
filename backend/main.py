@@ -36,6 +36,7 @@ from app.api.recommendation import router as recommendation_router
 from app.api.scan import router as scan_router
 from app.api.scans import router as scans_router
 from app.db.engine import engine
+from app.services.browser_pool import close_pool, init_pool
 from app.services.cron_worker import start_cron_worker, stop_cron_worker
 
 
@@ -43,9 +44,19 @@ from app.services.cron_worker import start_cron_worker, stop_cron_worker
 async def lifespan(app: FastAPI):
     # K3: in-process cron worker. No-op when CRON_ENABLED=false.
     start_cron_worker()
+    # M6: pre-warm CDP browser pool. No-op when BROWSER_POOL_SIZE=0.
+    try:
+        await init_pool()
+    except Exception:
+        # Pool warm-up must never block app boot — fall back to one-shot
+        # CDP path inside bright_data.browser_fetch.
+        logging.getLogger(__name__).exception(
+            "M6 browser pool warm-up failed — proceeding without pool"
+        )
     try:
         yield
     finally:
+        await close_pool()
         await stop_cron_worker()
         await engine.dispose()
 

@@ -175,9 +175,23 @@ def _browser_fetch_sync(url: str, wss: str) -> str:
 async def browser_fetch(url: str) -> str:
     """Fetch a URL via Bright Data Scraping Browser (Playwright CDP).
 
-    Uses sync Playwright in a thread executor to avoid the Windows
-    asyncio subprocess limitation.
+    M6: prefer the pre-warmed BrowserPool when available. On any pool
+    error fall back to the v0.9 one-shot CDP path so a flaky pool slot
+    can never break the scan mid-stream.
     """
+    # Local import to dodge any circular issue with module init order.
+    from app.services.browser_pool import get_pool
+
+    pool = get_pool()
+    if pool is not None:
+        try:
+            return await pool.fetch(url, BROWSER_TIMEOUT)
+        except Exception as exc:
+            logger.warning(
+                "M6 pool fetch failed for %s — falling back to one-shot CDP: %s",
+                url, exc,
+            )
+
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
         None, partial(_browser_fetch_sync, url, settings.bright_data_browser_wss)
