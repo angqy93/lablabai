@@ -172,13 +172,47 @@ def _browser_fetch_sync(url: str, wss: str) -> str:
     return content
 
 
-async def browser_fetch(url: str) -> str:
-    """Fetch a URL via Bright Data Scraping Browser (Playwright CDP).
+async def article_fetch(url: str) -> str:
+    """Fetch a URL via Bright Data Web Unlocker (REST API).
 
-    M6: prefer the pre-warmed BrowserPool when available. On any pool
-    error fall back to the v0.9 one-shot CDP path so a flaky pool slot
-    can never break the scan mid-stream.
+    Phase 22.2: pure async httpx — no Playwright, no thread pool, no
+    Windows event-loop hazards. Returns rendered page text (HTML
+    stripped + whitespace collapsed). Raises on HTTP error so the
+    execute_query retry wrapper can react.
     """
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        resp = await client.post(
+            BRIGHT_DATA_API,
+            headers=_headers(),
+            json={
+                "zone": settings.bright_data_unlocker_zone,
+                "url": url,
+                "format": "raw",
+            },
+        )
+        resp.raise_for_status()
+
+    html = resp.text
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+async def browser_fetch(url: str) -> str:
+    """Fetch a URL — Web Unlocker REST preferred, Playwright CDP fallback.
+
+    Phase 22.2: when bright_data_unlocker_zone is set, route through the
+    REST API instead of Playwright CDP. The CDP path silently fails on
+    Windows due to a thread-affinity bug (M6) — the REST path is fully
+    async and safe everywhere.
+
+    M6: when REST is unavailable, prefer the pre-warmed BrowserPool. On
+    any pool error fall back to the v0.9 one-shot CDP path so a flaky
+    pool slot can never break the scan mid-stream.
+    """
+    if settings.bright_data_unlocker_zone:
+        return await article_fetch(url)
+
     # Local import to dodge any circular issue with module init order.
     from app.services.browser_pool import get_pool
 

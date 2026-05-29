@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import date as date_cls
+from datetime import date as date_cls, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import desc, func, select, text
+from sqlalchemy import desc, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.engine import get_session
@@ -104,6 +104,7 @@ async def get_news(
         description="Comma-separated source_class filter (news,analyst,filing,social,jobs,other). Default: news,analyst,filing.",
     ),
     scan_id: int | None = Query(default=None),
+    max_age_days: int = Query(default=7, ge=0, le=365),
     session: AsyncSession = Depends(get_session),
 ):
     primary, latest = await _load_latest(session, company, scan_id=scan_id)
@@ -119,6 +120,8 @@ async def get_news(
 
     # P1.2: read persisted news_items when available; P2.1: scope to scan_id
     # when caller asked for a specific historical snapshot.
+    # Phase 22.1: default to the latest scan only and apply a hard age
+    # cutoff so stale rows from prior scans never bleed into the live view.
     stmt = (
         select(NewsItem)
         .where(
@@ -130,6 +133,20 @@ async def get_news(
     )
     if scan_id is not None:
         stmt = stmt.where(NewsItem.scan_id == scan_id)
+    else:
+        latest_scan_id = (await session.execute(
+            select(Scan.id)
+            .where(Scan.primary_id == primary.id)
+            .order_by(desc(Scan.created_at))
+            .limit(1)
+        )).scalar_one_or_none()
+        if latest_scan_id is not None:
+            stmt = stmt.where(NewsItem.scan_id == latest_scan_id)
+    if max_age_days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+        stmt = stmt.where(
+            or_(NewsItem.published_at.is_(None), NewsItem.published_at >= cutoff)
+        )
     if direction is not None:
         stmt = stmt.where(NewsItem.direction == direction)
     if lens is not None:

@@ -21,6 +21,14 @@ from urllib.parse import urlparse
 logger = logging.getLogger(__name__)
 
 
+# Phase 22.1: hard age cutoff. Older items are dropped regardless of score
+# because Google's tbs=qdr:* is soft and lens time_ranges of "w"/"m" widen
+# the window further. Items with no parseable date keep their existing
+# mid-tier _recency_weight treatment — dropping them would lose legitimate
+# fresh articles whose SERP date string didn't parse.
+MAX_NEWS_AGE_DAYS = 7
+
+
 # Stop-word set for headline-keyword overlap (same idea as pipeline._extract_keywords).
 _STOP = {
     "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to", "for",
@@ -324,6 +332,15 @@ def rank_news(
             parent_source_credibility=float(r.get("source_credibility") or 0.5),
         )
         all_items.extend(items)
+
+    # Phase 22.1: hard age cutoff before scoring. Drops items with a known
+    # date older than MAX_NEWS_AGE_DAYS. Items with no parseable date pass
+    # through (recency_weight handles them at 0.5).
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_NEWS_AGE_DAYS)
+    all_items = [
+        it for it in all_items
+        if it.get("published_at") is None or it["published_at"] >= cutoff
+    ]
 
     # Score + dedupe
     seen: set[str] = set()
