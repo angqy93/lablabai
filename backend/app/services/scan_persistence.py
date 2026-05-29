@@ -260,16 +260,17 @@ async def upsert_company_scan(
         )
         await session.execute(stmt)
 
-    # Materialize summary_cards (facts-only summary). Refetch the row
-    # we just upserted to write the summary back.
-    fact_signals = [
-        s for s in flat_signals
-        if (s.get("lens_id") or "").lower() != "social"
-    ]
+    # Materialize summary_cards. Refetch the row we just upserted to write
+    # the summary back.
+    #
+    # R7 fix (v0.10.2): dropped the legacy "social-only filter" — SOCIAL
+    # signals are now backed by real Reddit Posts + X Posts Dataset payloads
+    # (full post bodies + comments + engagement), not 160-char SERP snippets,
+    # so they are legitimate inputs for the dashboard's three summary cards.
     summary = build_summary(
         company_name=company.name,
         ticker=company.ticker,
-        extracted_signals=fact_signals,
+        extracted_signals=flat_signals,
     )
     cs_row = (
         await session.execute(
