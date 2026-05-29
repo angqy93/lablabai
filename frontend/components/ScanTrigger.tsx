@@ -6,6 +6,7 @@ import { Play, Loader2, Clock } from "lucide-react";
 
 import { api, startScanStream } from "@/lib/api";
 import type { CompanyMeta, RelationType, StartScanRequest } from "@/lib/types";
+import { LENS_OPTIONS } from "@/lib/lens-config";
 
 interface Props {
   companyName: string;
@@ -50,6 +51,23 @@ export function ScanTrigger({
   const [minuteUtc, setMinuteUtc] = useState<number>(0);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // R7: lens picker — all 5 lenses active by default.
+  const [selectedLenses, setSelectedLenses] = useState<Set<string>>(
+    () => new Set(LENS_OPTIONS.map((l) => l.id))
+  );
+
+  function toggleLens(id: string) {
+    setSelectedLenses((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        if (next.size <= 1) return prev; // keep at least 1 lens
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
 
   const timeLabel = useMemo(() => utcLabel(hourUtc, minuteUtc), [hourUtc, minuteUtc]);
 
@@ -85,6 +103,11 @@ export function ScanTrigger({
       // H6: user came from the /ecosystem picker, so treat their
       // selection as the entire ecosystem (skip LLM discovery).
       use_picker_only: selectedCompanies.length > 0,
+      // R7: only send when user narrowed from the default 5.
+      lenses:
+        selectedLenses.size === LENS_OPTIONS.length
+          ? undefined
+          : Array.from(selectedLenses),
     };
     try {
       // 1. Save the daily cron time first so the watchlist row shows
@@ -193,6 +216,45 @@ export function ScanTrigger({
             Runs daily at {timeLabel}.
           </p>
         </div>
+      </div>
+
+      {/* R7: lens picker — deselect lenses you don't need. */}
+      <div className="mt-5">
+        <label
+          className="text-xs font-semibold uppercase tracking-wider"
+          style={{ color: "var(--color-ink-muted)" }}
+        >
+          Analysis lenses
+        </label>
+        <div className="flex flex-wrap gap-2 mt-2">
+          {LENS_OPTIONS.map((lens) => {
+            const active = selectedLenses.has(lens.id);
+            return (
+              <button
+                key={lens.id}
+                onClick={() => toggleLens(lens.id)}
+                className="px-3 py-1.5 rounded-md text-xs transition flex items-center gap-1.5"
+                style={{
+                  background: active ? lens.color : "var(--color-bg-card)",
+                  color: active ? "#fff" : "var(--color-ink)",
+                  border: "1px solid var(--color-border-soft)",
+                  opacity: active ? 1 : 0.55,
+                }}
+                title={lens.description}
+              >
+                <span>{lens.icon}</span>
+                <span>{lens.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        <p
+          className="text-[11px] mt-2"
+          style={{ color: "var(--color-ink-muted)" }}
+        >
+          Deselect lenses you don&apos;t need to save API calls and speed up the
+          scan.
+        </p>
       </div>
 
       <div className="flex items-center justify-between mt-5">

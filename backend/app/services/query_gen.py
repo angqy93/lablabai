@@ -1,21 +1,33 @@
-"""Dynamic query generation across all 9 lenses for a company."""
+"""Dynamic query generation across the 5 consolidated lenses (R3).
+
+History:
+- v0.5 shipped 9 lenses × 62 hardcoded templates.
+- v0.10.2 R3 collapses to 5 lenses (SOCIAL, NEWS, INDUSTRY, FUNDAMENTALS,
+  CONTEXT) with ~12 static templates plus optional LLM-generated dynamic
+  queries per lens (n based on intensity).
+"""
 
 from __future__ import annotations
 
+import json
+import logging
+import re
 import uuid
 from datetime import date, datetime, timezone
 from typing import Literal
 from urllib.parse import quote_plus
 
-# ── Retrieval date — uses today's date at runtime ──
+logger = logging.getLogger(__name__)
+
+
 def _today() -> date:
     return datetime.now(timezone.utc).date()
+
 
 from app.models.schemas import LENS_TIER, LensID, ScrapeQuery, SourceType
 
 # ---------------------------------------------------------------------------
-# Search name resolution — prefers AI-provided search_name from the ecosystem
-# agent; falls back to stripping legal suffixes as a safety net.
+# Search name resolution
 # ---------------------------------------------------------------------------
 _LEGAL_SUFFIXES = [
     ", Inc.", " Inc.", " Inc", ", Ltd.", " Ltd.", " Ltd",
@@ -30,13 +42,9 @@ def resolve_search_name(
     company_name: str,
     explicit_search_name: str | None = None,
 ) -> str:
-    """Return a search-friendly name for a company.
-
-    Priority: explicit search_name (from AI) > auto-strip legal suffixes.
-    """
+    """Return a search-friendly name for a company."""
     if explicit_search_name:
         return explicit_search_name
-    # Fallback: strip common legal suffixes
     name = company_name
     for suffix in _LEGAL_SUFFIXES:
         if name.endswith(suffix):
@@ -44,156 +52,238 @@ def resolve_search_name(
             break
     return name
 
-# Source credibility weights — higher = more trustworthy
+
+# ---------------------------------------------------------------------------
+# Source credibility weights
+# ---------------------------------------------------------------------------
+# R3: dropped sites — youtube, stocktwits, ycombinator, teamblind, jobstreet.
+# R3: reddit.com & x.com bumped 0.50/0.45 → 0.75 to reflect Phase 20 deep
+# data (full post bodies + comments + engagement) replacing 160-char snippets.
 SOURCE_WEIGHTS: dict[str, float] = {
     "reuters.com": 0.95, "apnews.com": 0.95, "bloomberg.com": 0.95,
     "seekingalpha.com": 0.90, "finance.yahoo.com": 0.90, "wsj.com": 0.90,
     "semianalysis.com": 0.85, "trendforce.com": 0.85, "cnbc.com": 0.85,
     "tipranks.com": 0.80, "marketwatch.com": 0.80, "barrons.com": 0.80,
-    "linkedin.com": 0.75, "glassdoor.com": 0.70, "youtube.com": 0.60,
-    "reddit.com": 0.50, "news.ycombinator.com": 0.55,
-    "stocktwits.com": 0.45, "x.com": 0.45, "twitter.com": 0.45,
-    "teamblind.com": 0.40, "jobstreet.com": 0.50,
+    "businesswire.com": 0.80, "prnewswire.com": 0.80,
+    "linkedin.com": 0.75, "glassdoor.com": 0.70,
+    "reddit.com": 0.75, "x.com": 0.75, "twitter.com": 0.75,
 }
 
-# Templates: {company}, {ticker}, {quarter}, {year} are interpolated at runtime.
-# "url" means the query_text becomes that URL (for Browser/Scraper/Unlocker).
-# Without "url", query_text is the search string itself (for SERP).
 
-# time_range overrides the default 24h ("d") filter for SERP news.
-# "d"=24h, "w"=week, "m"=month, "y"=year, None=no time filter
+# ---------------------------------------------------------------------------
+# Static query templates — 5 lenses × ~2-3 per lens (~12 total)
+# ---------------------------------------------------------------------------
+# time_range: "d"=24h, "w"=week, "m"=month, "y"=year, None=no filter.
 QUERY_TEMPLATES: dict[LensID, list[dict]] = {
-    # ── Tier 1: Early Warning ──
-    # SOCIAL: Raw crowd chatter — Reddit, X/Twitter, LinkedIn posts, YouTube,
-    #         HackerNews, StockTwits. What the public is saying RIGHT NOW.
+    # ── SOCIAL: URL discovery only — Phase 20 Dataset APIs do the analysis.
     LensID.SOCIAL: [
-        {"q": 'site:reddit.com "{company}"', "src": SourceType.SERP_WEB},
-        {"q": 'site:x.com "{company}"', "src": SourceType.SERP_WEB},
-        {"q": '"{company}" trending viral discussion', "src": SourceType.SERP_NEWS},
-        {"q": 'site:youtube.com "{company}" analysis', "src": SourceType.SERP_WEB},
-        {"q": 'site:stocktwits.com "{ticker}"', "src": SourceType.SERP_WEB},
-        {"q": 'site:news.ycombinator.com "{company}"', "src": SourceType.SERP_WEB},
-        # Cross-competitor social buzz
-        {"q": '"{company}" vs {ecosystem_ctx}', "src": SourceType.SERP_NEWS},
-        # Browser: live X search for real-time posts
-        {"q": "{company}", "src": SourceType.BROWSER,
-         "url": "https://x.com/search?q={q_enc}&src=typed_query&f=live"},
-        # Browser: live Reddit search
-        {"q": "{company}", "src": SourceType.BROWSER,
-         "url": "https://www.reddit.com/search/?q={q_enc}&sort=new"},
-        # Browser: LinkedIn posts (Bright Data Scraping Browser handles auth walls)
-        {"q": "{company}", "src": SourceType.BROWSER,
-         "url": "https://www.linkedin.com/search/results/content/?keywords={q_enc}&datePosted=past24h&sortBy=date_posted"},
+        {"q": 'site:reddit.com "{company}"', "src": SourceType.SERP_WEB, "time_range": "w"},
+        {"q": 'site:x.com "{company}"', "src": SourceType.SERP_WEB, "time_range": "w"},
     ],
-    # SENTIMENT: Professional analyst & institutional opinion — ratings, targets, calls.
-    # F6 + H13: news_class diversity — explicit news-domain anchors so the
-    # SERP doesn't collapse onto Seeking Alpha for every analyst query.
-    LensID.SENTIMENT: [
-        # H13: Reuters / Bloomberg / CNBC anchored — better news_class diversity.
-        {"q": 'site:reuters.com "{company}"', "src": SourceType.SERP_NEWS},
-        {"q": 'site:cnbc.com "{ticker}"', "src": SourceType.SERP_NEWS},
-        {"q": '"{ticker}" analyst upgrade downgrade rating -site:seekingalpha.com', "src": SourceType.SERP_NEWS},
-        {"q": '"{ticker}" price target raised lowered -site:seekingalpha.com', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" Wall Street outlook forecast', "src": SourceType.SERP_NEWS},
-        {"q": '"{ticker}" institutional investor fund buy sell', "src": SourceType.SERP_NEWS},
-        # Comparative sentiment across ecosystem
-        {"q": '"{company}" {ecosystem_ctx} analyst comparison', "src": SourceType.SERP_NEWS},
-        # F6: open-web news additions
-        {"q": '"{company}" stock news today', "src": SourceType.SERP_NEWS},
-        {"q": '"{ticker}" hedge fund position change', "src": SourceType.SERP_NEWS},
+    # ── NEWS: analyst ratings, institutional moves, news coverage.
+    LensID.NEWS: [
+        {"q": 'site:reuters.com "{company}"', "src": SourceType.SERP_NEWS, "time_range": "d"},
+        {"q": 'site:cnbc.com "{company}"', "src": SourceType.SERP_NEWS, "time_range": "d"},
+        {"q": 'site:seekingalpha.com "{ticker}"', "src": SourceType.SERP_NEWS, "time_range": "w"},
     ],
-    # INSIDER: Corporate insiders & smart money — Form 4, 13F, unusual options flow.
-    LensID.INSIDER: [
-        {"q": '"{ticker}" insider buying selling shares', "src": SourceType.SERP_NEWS},
-        {"q": '"{ticker}" Form 4 SEC filing insider', "src": SourceType.SERP_NEWS},
-        {"q": '"{ticker}" unusual options activity volume', "src": SourceType.SERP_NEWS},
-        {"q": '"{ticker}" 13F institutional holdings change', "src": SourceType.SERP_NEWS},
+    # ── INDUSTRY: production, pricing, market share, competition.
+    LensID.INDUSTRY: [
+        {"q": 'site:semianalysis.com "{company}"', "src": SourceType.SERP_WEB},
+        {"q": 'site:trendforce.com "{company}"', "src": SourceType.SERP_WEB},
     ],
-    # ── Tier 2: Confirmation ──
-    # F6: each lens gains one open-web SERP_NEWS template.
-    LensID.TECHNICAL: [
-        {"q": '"{company}" production capacity expansion', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" yield rate issues', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" fab factory construction', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" technology roadmap', "src": SourceType.SERP_WEB},
-        {"q": '"{company}" site:semianalysis.com', "src": SourceType.SERP_WEB},
-        # F6: open-web news
-        {"q": '"{company}" manufacturing milestone news', "src": SourceType.SERP_NEWS},
-    ],
-    LensID.PRICING: [
-        {"q": '"{company}" price ASP trend', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" shortage lead time', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" contract deal agreement', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" site:trendforce.com', "src": SourceType.SERP_WEB},
-        {"q": '"{company}" memory chip pricing', "src": SourceType.SERP_NEWS},
-        # F6: open-web news
-        {"q": '"{company}" wholesale pricing announcement', "src": SourceType.SERP_NEWS},
-    ],
-    # COMPETITIVE: This company's position vs rivals — wins, losses, share shifts.
-    # {ecosystem_ctx} is injected at generation time with known competitor names.
-    LensID.COMPETITIVE: [
-        {"q": '"{company}" market share gained lost', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" design win customer contract', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" partnership collaboration deal', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" vs {ecosystem_ctx}', "src": SourceType.SERP_WEB},
-        # F6: open-web news
-        {"q": '"{company}" competitive landscape report', "src": SourceType.SERP_NEWS},
-    ],
-    # WORKFORCE: Hiring signals, exec moves, job postings, employer reputation.
-    # Glassdoor/Blind/JobStreet = slow-moving baselines, scraped with no time filter.
-    LensID.WORKFORCE: [
-        {"q": '"{company}" hiring layoffs workforce', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" CEO CFO CTO executive departure appointed', "src": SourceType.SERP_NEWS},
-        {"q": 'site:linkedin.com/jobs "{company}"', "src": SourceType.SERP_WEB},
-        # Browser: Glassdoor company reviews — structural baseline (cached 7 days)
-        {"q": "{company}", "src": SourceType.BROWSER,
-         "url": "https://www.glassdoor.com/Search/results.htm?keyword={q_enc}",
-         "time_range": "baseline"},
-        # Browser: LinkedIn job listings — live hiring signal
-        {"q": "{company}", "src": SourceType.BROWSER,
-         "url": "https://www.linkedin.com/jobs/search/?keywords={q_enc}&f_TPR=r86400"},
-        # Blind (anonymous employee discussions) via SERP
-        {"q": 'site:teamblind.com "{company}"', "src": SourceType.SERP_WEB},
-        # JobStreet (APAC job market) via SERP
-        {"q": 'site:jobstreet.com "{company}"', "src": SourceType.SERP_WEB},
-        # F6: open-web news
-        {"q": '"{company}" executive announcement press release', "src": SourceType.SERP_NEWS},
-    ],
-    # ── Tier 3: Structural ──
-    # FINANCIAL: Quarterly earnings, guidance, filings — uses WEEK window (not 24h).
-    #            Yahoo Finance for live market data (price, volume, key stats).
-    LensID.FINANCIAL: [
-        {"q": '"{company}" earnings Q{quarter} {year}', "src": SourceType.SERP_NEWS, "time_range": "w"},
-        {"q": '"{company}" revenue guidance outlook', "src": SourceType.SERP_NEWS, "time_range": "w"},
-        # H13: dropped SA-explicit query; use generic Wall Street earnings news.
-        {"q": '"{company}" quarterly earnings call transcript', "src": SourceType.SERP_NEWS},
-        {"q": '"{company}" capex capital expenditure', "src": SourceType.SERP_NEWS, "time_range": "w"},
-        {"q": '"{ticker}" 10-K 10-Q annual report filing', "src": SourceType.SERP_NEWS, "time_range": "m"},
-        {"q": 'site:finance.yahoo.com "{ticker}"', "src": SourceType.SERP_WEB},
-        # Browser: Yahoo Finance quote page — live price, volume, key stats
-        {"q": "{ticker}", "src": SourceType.BROWSER,
-         "url": "https://finance.yahoo.com/quote/{ticker}/"},
-        # F6: press-release wires
+    # ── FUNDAMENTALS: earnings, guidance, filings, stock data.
+    LensID.FUNDAMENTALS: [
+        {"q": 'site:finance.yahoo.com "{ticker}"', "src": SourceType.SERP_WEB, "time_range": "d"},
         {"q": 'site:businesswire.com "{company}"', "src": SourceType.SERP_NEWS, "time_range": "m"},
     ],
-    # MACRO: Regulation, geopolitics, trade — uses WEEK window.
-    LensID.MACRO: [
-        {"q": '"{company}" sanctions export control', "src": SourceType.SERP_NEWS, "time_range": "w"},
-        {"q": '"{company}" CHIPS Act subsidy grant', "src": SourceType.SERP_NEWS, "time_range": "w"},
-        {"q": '"{company}" tariff import duty trade', "src": SourceType.SERP_NEWS, "time_range": "w"},
-        {"q": '"{company}" supply chain disruption logistics', "src": SourceType.SERP_NEWS, "time_range": "w"},
-        {"q": '"{company}" geopolitical regulation policy', "src": SourceType.SERP_NEWS, "time_range": "w"},
-        # F6: press-release wires
+    # ── CONTEXT: macro policy, trade, workforce, executive moves.
+    LensID.CONTEXT: [
         {"q": 'site:prnewswire.com "{company}"', "src": SourceType.SERP_NEWS, "time_range": "m"},
+        {"q": 'site:linkedin.com/jobs "{company}"', "src": SourceType.SERP_WEB, "time_range": "d"},
     ],
 }
 
-INTENSITY_LIMITS = {"low": 5, "medium": 7, "high": 9}
+
+# Dynamic query count per non-SOCIAL lens — capped by intensity.
+DYNAMIC_QUERIES_PER_LENS = {"low": 1, "medium": 2, "high": 3}
 
 
 def _quarter(d: date | None = None) -> int:
     d = d or _today()
     return (d.month - 1) // 3 + 1
+
+
+def _normalise_requested_lenses(
+    requested: list[str] | None,
+) -> set[LensID] | None:
+    """Return a set of LensIDs to run, or None for 'all 5'.
+
+    Accepts both new ids (social/news/industry/fundamentals/context) and
+    legacy ids (sentiment/insider/...) via LEGACY_LENS_MAP. Empty list
+    / None → all lenses.
+    """
+    if not requested:
+        return None
+    from app.models.schemas import LEGACY_LENS_MAP
+
+    out: set[LensID] = set()
+    valid_ids = {l.value for l in LensID}
+    for raw in requested:
+        if not raw:
+            continue
+        canonical = LEGACY_LENS_MAP.get(raw.lower(), raw.lower())
+        if canonical in valid_ids:
+            out.add(LensID(canonical))
+    return out or None
+
+
+# ---------------------------------------------------------------------------
+# Dynamic LLM-generated queries
+# ---------------------------------------------------------------------------
+
+_LENS_DESCRIPTIONS: dict[LensID, str] = {
+    LensID.NEWS: (
+        "Professional analyst opinions, rating changes, price targets, "
+        "institutional moves (Form 4, 13F, unusual options), hedge fund flows."
+    ),
+    LensID.INDUSTRY: (
+        "Production capacity, yield, technology roadmap, pricing/ASP, "
+        "contracts, design wins, market-share shifts vs named competitors."
+    ),
+    LensID.FUNDAMENTALS: (
+        "Quarterly earnings, revenue guidance, SEC filings (10-K, 10-Q), "
+        "capex, free cash flow, buybacks, dividends."
+    ),
+    LensID.CONTEXT: (
+        "Macro policy, export controls, sanctions, tariffs, trade tensions, "
+        "supply-chain disruption, executive hires/exits, workforce changes."
+    ),
+}
+
+
+def _dynamic_prompt(
+    company: str,
+    ticker: str | None,
+    lens: LensID,
+    ecosystem_peers: list[str],
+    recent_signals_summary: str,
+    n: int,
+) -> str:
+    return (
+        "You are a financial research query generator.\n\n"
+        f"Company: {company} ({ticker or 'NO_TICKER'})\n"
+        f"Lens: {lens.value}\n"
+        f"Lens purpose: {_LENS_DESCRIPTIONS.get(lens, '')}\n"
+        f"Ecosystem peers: {', '.join(ecosystem_peers[:5]) or 'none'}\n"
+        f"Recent context: {recent_signals_summary or 'no prior signals'}\n\n"
+        f"Generate exactly {n} Google search queries for the \"{lens.value}\" lens.\n"
+        "Each query should be specific to this company's current situation.\n"
+        "Use the company name or ticker in queries. Add date/quarter context "
+        "when it sharpens the search.\n\n"
+        "Rules:\n"
+        "- One query per line\n"
+        "- No numbering or bullets\n"
+        "- Use double quotes around company/ticker names\n"
+        "- Include relevant time context (quarter, year, month)\n"
+        "- Focus on what's most relevant RIGHT NOW for this company\n\n"
+        "Output ONLY the search queries, one per line, nothing else."
+    )
+
+
+async def _llm_complete_for_queries(prompt: str) -> str:
+    """Single-shot LLM call returning raw text. Lazily imports config + litellm
+    to keep query_gen importable in unit-only contexts that stub the LLM.
+    """
+    try:
+        from app.core.config import settings
+        import litellm
+
+        api_base = settings.azure_api_base or ""
+        if "/openai/v1" in api_base:
+            model_id = f"openai/{settings.azure_deployment_name}"
+            params: dict = {
+                "model": model_id,
+                "api_key": settings.azure_api_key,
+                "api_base": api_base,
+            }
+        else:
+            model_id = f"azure/{settings.azure_deployment_name}"
+            params = {
+                "model": model_id,
+                "api_key": settings.azure_api_key,
+                "api_base": api_base,
+                "api_version": settings.azure_api_version,
+            }
+        if not settings.azure_deployment_name or not settings.azure_api_key:
+            return ""
+        resp = await litellm.acompletion(
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.4,
+            max_tokens=300,
+            timeout=20,
+            **params,
+        )
+        return (resp.choices[0].message.content or "").strip()
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("dynamic query LLM call failed: %s", exc)
+        return ""
+
+
+def _parse_query_lines(text: str, n: int) -> list[str]:
+    """Best-effort parser: one query per non-empty line, strip numbering."""
+    out: list[str] = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        # strip leading bullets / numbering "1.", "1)", "-", "*"
+        s = re.sub(r"^[\-\*\d\.\)]+\s*", "", s).strip()
+        if not s:
+            continue
+        out.append(s)
+        if len(out) >= n:
+            break
+    return out
+
+
+async def generate_dynamic_queries(
+    company_name: str,
+    company_ticker: str | None,
+    intensity: Literal["low", "medium", "high"],
+    ecosystem_peers: list[str] | None = None,
+    recent_signals_summary: str = "",
+    lenses: set[LensID] | None = None,
+) -> dict[LensID, list[str]]:
+    """One LLM call per non-SOCIAL lens → list of query strings.
+
+    Returns empty dict if disabled (no model) or all calls fail.
+    """
+    n = DYNAMIC_QUERIES_PER_LENS.get(intensity, 1)
+    target_lenses = lenses or set(LensID)
+    target_lenses = {l for l in target_lenses if l != LensID.SOCIAL}
+    out: dict[LensID, list[str]] = {}
+    sname = resolve_search_name(company_name)
+    peers = [resolve_search_name(p) for p in (ecosystem_peers or [])[:5]]
+
+    for lens in target_lenses:
+        prompt = _dynamic_prompt(
+            sname, company_ticker, lens, peers, recent_signals_summary, n
+        )
+        text = await _llm_complete_for_queries(prompt)
+        if not text:
+            continue
+        queries = _parse_query_lines(text, n)
+        if queries:
+            out[lens] = queries
+            logger.info(
+                "dynamic queries (%s): %d generated", lens.value, len(queries)
+            )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Main query builder
+# ---------------------------------------------------------------------------
 
 
 def generate_queries(
@@ -203,45 +293,46 @@ def generate_queries(
     custom_keywords: list[str] | None = None,
     ecosystem_peers: list[str] | None = None,
     search_name: str | None = None,
+    requested_lenses: list[str] | None = None,
+    dynamic_queries: dict[LensID, list[str]] | None = None,
 ) -> list[ScrapeQuery]:
-    """Build all scrape queries for one company across all 9 lenses.
+    """Build all scrape queries for one company across the 5 consolidated lenses.
 
     Args:
-        ecosystem_peers: Names of competitor companies — injected into
-            the Competitive lens queries so "NVIDIA vs AMD" becomes concrete.
-        search_name: Optional short/common name to use in queries instead
-            of the full legal name (e.g. "Google" instead of "Alphabet Inc.").
+        ecosystem_peers: Names of competitor companies — used by dynamic
+            query generation; not interpolated into static templates.
+        search_name: Optional short/common name (e.g. "Google" not
+            "Alphabet Inc.").
+        requested_lenses: User-selected lens ids. None / empty = all 5.
+        dynamic_queries: Output of generate_dynamic_queries() — extra
+            contextual queries to append per lens. Optional.
     """
     today = _today()
     year = today.year
     quarter = _quarter(today)
-    # B4 fix: NO fallback ticker derived from the company name. If ticker is
-    # missing we skip templates that require it, instead of emitting garbage
-    # tickers like "SK" for "SK Hynix" or "TAIWAN" for "Taiwan Semiconductor".
     ticker = company_ticker
     has_ticker = bool(ticker)
     dateb = today.strftime("%Y-%m-%d")
-    limit = INTENSITY_LIMITS[intensity]
-    # G1: how many article URLs to scrape per SERP query.
-    # Bumped low: 1 -> 3 so the news/analyst tabs aren't dominated by social.
-    serp_depth = {"low": 3, "medium": 3, "high": 4}.get(intensity, 3)
-    # Resolve search-friendly name
+    # R3: scrape depth reduced from {low:3, med:3, high:4} to {low:1, med:2, high:2}.
+    serp_depth = {"low": 1, "medium": 2, "high": 2}.get(intensity, 1)
     sname = resolve_search_name(company_name, search_name)
-    # Build a short competitor context string for the competitive lens
-    # Also resolve peer names to their search-friendly versions
     peer_snames = [resolve_search_name(p) for p in (ecosystem_peers or [])[:3]]
     eco_ctx = " ".join(peer_snames) or "competitors"
+
+    enabled = _normalise_requested_lenses(requested_lenses)
+
     queries: list[ScrapeQuery] = []
 
     for lens_id, templates in QUERY_TEMPLATES.items():
-        for tmpl in templates[:limit]:
+        if enabled is not None and lens_id not in enabled:
+            continue
+        for tmpl in templates:
             q_template = tmpl["q"] or ""
             url_template = tmpl.get("url", "")
             requires_ticker = "{ticker}" in q_template or "{ticker}" in url_template
             if requires_ticker and not has_ticker:
                 continue
 
-            # Use search_name for SERP queries, full name for browser URLs
             company_for_q = sname
             raw_q = q_template.format(
                 company=company_for_q,
@@ -274,13 +365,36 @@ def generate_queries(
                 serp_scrape_depth=serp_depth,
             ))
 
+    # Dynamic LLM queries (optional). Fire as SERP_NEWS on the open web with
+    # week-ish time range — analyst-style contextual searches.
+    if dynamic_queries:
+        for lens_id, qstrings in dynamic_queries.items():
+            if enabled is not None and lens_id not in enabled:
+                continue
+            for raw in qstrings:
+                text = raw.strip()
+                if not text:
+                    continue
+                queries.append(ScrapeQuery(
+                    query_id=f"q_{uuid.uuid4().hex[:12]}",
+                    company_name=company_name,
+                    company_ticker=company_ticker,
+                    lens_id=lens_id,
+                    tier=LENS_TIER[lens_id],
+                    source_type=SourceType.SERP_NEWS,
+                    query_text=text,
+                    time_range="w",
+                    serp_scrape_depth=serp_depth,
+                ))
+
+    # Custom keywords land on NEWS as that's the most analyst-facing lens.
     for kw in custom_keywords or []:
         queries.append(ScrapeQuery(
             query_id=f"q_{uuid.uuid4().hex[:12]}",
             company_name=company_name,
             company_ticker=company_ticker,
-            lens_id=LensID.SENTIMENT,
-            tier=LENS_TIER[LensID.SENTIMENT],
+            lens_id=LensID.NEWS,
+            tier=LENS_TIER[LensID.NEWS],
             source_type=SourceType.SERP_NEWS,
             query_text=f'"{sname}" {kw}',
             serp_scrape_depth=serp_depth,

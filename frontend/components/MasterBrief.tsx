@@ -22,6 +22,7 @@ import type {
 } from "@/lib/types";
 import { VerdictBadge } from "./VerdictBadge";
 import { EvidenceChip } from "./EvidenceChip";
+import { getLensDisplay } from "@/lib/lens-config";
 
 interface Props {
   data: BriefResponse;
@@ -271,11 +272,17 @@ function BriefBottlenecksColumn({ bottlenecks }: { bottlenecks: BriefBottleneck[
                         }}
                         title={s.signal_id}
                       >
-                        {s.lens_id && (
-                          <span className="opacity-70 uppercase tracking-wider">
-                            {s.lens_id}
-                          </span>
-                        )}
+                        {s.lens_id && (() => {
+                          const lens = getLensDisplay(s.lens_id);
+                          return (
+                            <span
+                              className="uppercase tracking-wider text-[9px] px-1 py-0.5 rounded"
+                              style={{ background: `${lens.color}33`, color: "#fff" }}
+                            >
+                              {lens.icon} {lens.label}
+                            </span>
+                          );
+                        })()}
                         <span className="truncate max-w-[200px]">{s.headline}</span>
                       </span>
                     ))}

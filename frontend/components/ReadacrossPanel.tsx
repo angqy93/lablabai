@@ -1,6 +1,7 @@
 import { Sparkle, ArrowUpRight, ArrowDownRight, Minus } from "lucide-react";
 import type { ReadacrossResponse, ExposureType } from "@/lib/types";
 import { CalibrationChip } from "./CalibrationChip";
+import { getLensDisplay } from "@/lib/lens-config";
 
 interface Props {
   data: ReadacrossResponse;
@@ -128,17 +129,23 @@ export function ReadacrossPanel({ data }: Props) {
                   border: "1px solid var(--color-border-soft)",
                 }}
               >
-                <span
-                  className="text-[10px] uppercase font-semibold mt-0.5"
-                  style={{
-                    color: s.cited_by_bottleneck
-                      ? "var(--color-primary)"
-                      : "var(--color-ink-muted)",
-                    minWidth: "68px",
-                  }}
-                >
-                  {s.lens_id ?? "—"}
-                </span>
+                {(() => {
+                  const lens = getLensDisplay(s.lens_id);
+                  return (
+                    <span
+                      className="text-[10px] uppercase font-semibold mt-0.5 px-1.5 py-0.5 rounded"
+                      style={{
+                        background: s.lens_id ? `${lens.color}22` : "transparent",
+                        color: s.lens_id
+                          ? lens.color
+                          : "var(--color-ink-muted)",
+                        minWidth: "68px",
+                      }}
+                    >
+                      {s.lens_id ? `${lens.icon} ${lens.label}` : "—"}
+                    </span>
+                  );
+                })()}
                 <span className="flex-1 flex flex-col gap-1 min-w-0">
                   <span
                     className="text-sm"

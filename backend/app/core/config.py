@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     # Empty string falls back to the legacy CDP path.
     bright_data_unlocker_zone: str = ""
 
+    # R4 / R5 (v0.10.2): Bright Data Dataset v3 IDs for deep social
+    # sentiment. Empty string disables — analyst falls back to SERP
+    # snippets gracefully. Defaults match the verified working IDs.
+    bright_data_reddit_dataset_id: str = "gd_lvz8ah06191smkebj4"
+    bright_data_x_dataset_id: str = "gd_lwxkxvnf1cynvib9co"
+
     model_config = {"env_file": ".env", "extra": "ignore"}
 
     # L6: required env vars fail at startup with a clear message instead

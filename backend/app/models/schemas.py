@@ -20,28 +20,48 @@ class Tier(str, Enum):
 
 
 class LensID(str, Enum):
+    # R3 (v0.10.2): consolidated 9 → 5 lenses.
     SOCIAL = "social"
-    SENTIMENT = "sentiment"
-    INSIDER = "insider"
-    TECHNICAL = "technical"
-    PRICING = "pricing"
-    COMPETITIVE = "competitive"
-    WORKFORCE = "workforce"
-    FINANCIAL = "financial"
-    MACRO = "macro"
+    NEWS = "news"
+    INDUSTRY = "industry"
+    FUNDAMENTALS = "fundamentals"
+    CONTEXT = "context"
 
 
 LENS_TIER: dict[LensID, Tier] = {
     LensID.SOCIAL: Tier.EARLY,
-    LensID.SENTIMENT: Tier.EARLY,
-    LensID.INSIDER: Tier.EARLY,
-    LensID.TECHNICAL: Tier.CONFIRM,
-    LensID.PRICING: Tier.CONFIRM,
-    LensID.COMPETITIVE: Tier.CONFIRM,
-    LensID.WORKFORCE: Tier.CONFIRM,
-    LensID.FINANCIAL: Tier.STRUCTURAL,
-    LensID.MACRO: Tier.STRUCTURAL,
+    LensID.NEWS: Tier.EARLY,
+    LensID.INDUSTRY: Tier.CONFIRM,
+    LensID.FUNDAMENTALS: Tier.STRUCTURAL,
+    LensID.CONTEXT: Tier.STRUCTURAL,
 }
+
+
+# R3: legacy → new lens id mapping. Old scans persisted lens_id values from
+# the 9-lens taxonomy; readers normalise via this map so historical rows render
+# under the new buckets without a DB rewrite.
+LEGACY_LENS_MAP: dict[str, str] = {
+    "social": "social",
+    "sentiment": "news",
+    "insider": "news",
+    "news": "news",
+    "technical": "industry",
+    "pricing": "industry",
+    "competitive": "industry",
+    "industry": "industry",
+    "financial": "fundamentals",
+    "fundamentals": "fundamentals",
+    "macro": "context",
+    "workforce": "context",
+    "context": "context",
+}
+
+
+def normalise_lens_id(lens_id: str | None) -> str:
+    """Return the canonical (5-lens) id for a possibly-legacy lens_id."""
+    if not lens_id:
+        return ""
+    return LEGACY_LENS_MAP.get(lens_id.lower(), lens_id.lower())
 
 
 class SourceType(str, Enum):
@@ -232,6 +252,8 @@ class ScanRequest(BaseModel):
     # Ecosystem directly from additional_companies. Frontend should set
     # this true whenever the user came from the /ecosystem picker.
     use_picker_only: bool = False
+    # R7 (v0.10.2): user-selected lens subset. None / empty = all 5 lenses.
+    lenses: list[str] | None = None
 
 
 class ScanStatus(BaseModel):

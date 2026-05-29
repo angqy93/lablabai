@@ -6,6 +6,7 @@ import { ExternalLink, FileText } from "lucide-react";
 
 import { api } from "@/lib/api";
 import type { EvidenceRecord } from "@/lib/types";
+import { getLensDisplay } from "@/lib/lens-config";
 
 interface Props {
   /**
@@ -142,7 +143,17 @@ export function EvidenceChip({
                         style={{ color: "var(--color-ink-muted)" }}
                       >
                         {rec.company}
-                        {rec.lens_id ? ` · ${rec.lens_id}` : ""}
+                        {rec.lens_id ? (() => {
+                          const lens = getLensDisplay(rec.lens_id);
+                          return (
+                            <span
+                              className="ml-1.5 px-1 py-0.5 rounded uppercase tracking-wider"
+                              style={{ background: `${lens.color}22`, color: lens.color, fontSize: "9px" }}
+                            >
+                              {lens.icon} {lens.label}
+                            </span>
+                          );
+                        })() : null}
                       </span>
                       <span
                         className="text-[10px] uppercase tracking-wider font-semibold shrink-0"
