@@ -18,6 +18,12 @@ class Settings(BaseSettings):
     # override to 5 for the demo so judges see the worker fire quickly.
     cron_enabled: bool = True
     cron_tick_seconds: int = 60
+    # Watchdog: any scan stuck in 'running' longer than this (minutes) is
+    # an orphan — its driving request died before finalising it. The sweep
+    # flips it to 'failed' so the UI/scan_calendar stop showing a ghost
+    # scan. Must stay ABOVE the 30-min in-request hard cap (scan.py
+    # asyncio.timeout(1800)) so it never kills a legitimately-running scan.
+    scan_watchdog_minutes: int = 35
     # M3: per-IP throttle on POST /api/scan. 0 disables; default is loose
     # enough for hackathon judges to play but tight enough to stop a
     # runaway client from burning the Azure DeepSeek quota.

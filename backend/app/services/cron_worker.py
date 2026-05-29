@@ -126,8 +126,48 @@ async def _fire_scan(req: ScanRequest, primary_name: str) -> None:
         logger.exception("cron scan for %s failed", primary_name)
 
 
+async def _sweep_orphaned_scans() -> None:
+    """Watchdog: fail scans stuck in 'running' past the watchdog threshold.
+
+    A scan's pipeline runs inside the POST /api/scan request. If that
+    request dies (client disconnect / process restart) before the pipeline
+    reaches its finalising tail, the row is left 'running' forever. The
+    in-request guaranteed-finalize (scan.py safe_stream finally) handles the
+    common disconnect case in seconds; this sweep is the backstop for cases
+    that miss it (e.g. a process crash that left a row behind). Threshold is
+    kept above the 30-min in-request hard cap so we never kill a live scan.
+    """
+    minutes = max(1, int(settings.scan_watchdog_minutes))
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    async with SessionLocal() as session:
+        rows = (
+            await session.execute(
+                select(Scan).where(
+                    Scan.status == "running",
+                    Scan.started_at < cutoff,
+                )
+            )
+        ).scalars().all()
+        if not rows:
+            return
+        for scan in rows:
+            scan.status = "failed"
+            scan.completed_at = datetime.now(timezone.utc)
+            session.add(scan)
+            logger.warning(
+                "watchdog: scan %s stuck 'running' since %s (> %dm) — "
+                "marking failed",
+                scan.id, scan.started_at, minutes,
+            )
+        await session.commit()
+
+
 async def _tick() -> None:
-    """One iteration: advance + spawn fire-and-forget for every due row."""
+    """One iteration: watchdog sweep, then advance + spawn due schedules."""
+    try:
+        await _sweep_orphaned_scans()
+    except Exception:
+        logger.exception("watchdog sweep failed")
     async with SessionLocal() as session:
         due = await _due_schedules(session)
         if not due:

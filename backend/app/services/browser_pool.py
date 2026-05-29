@@ -7,22 +7,22 @@ for every article. The CDP handshake against Bright Data's Scraping
 Browser costs ~500ms-2s. A 5-company medium scan does 15-25 fetches —
 so we burn 7-50s on handshakes alone.
 
-Design
+Design (Option A — persistent-thread-per-slot)
 ------
-Sync Playwright must run in a thread (Windows asyncio + subprocess
-limitation). We can't share a sync_playwright() instance across
-threads, so each pool slot owns its own (playwright, browser) pair
-created in a worker thread and reused for every lease.
+Each slot owns exactly one OS thread that lives as long as the pool.
+ALL Playwright calls for that slot happen on that one thread, which
+satisfies the sync API's thread-affinity requirement: the
+sync_playwright() context is entered once, on that thread, and is
+never migrated.
 
-Concurrency model
------------------
-- `queue.Queue` of size N holds slot handles (a small dataclass).
-- async `lease()` runs `queue.get` in a thread executor (Queue is
-  thread-safe but blocking; can't await it directly).
-- The fetch itself runs in another executor call, using the leased
-  slot's browser to `new_page()`.
-- On exception inside the fetch we mark the slot dead, dispose it,
-  and spawn a replacement before returning the slot.
+Work arrives via a per-slot queue.Queue.  The async caller puts a work
+item (callable + result_queue), then awaits the result via a blocking
+queue.get run in the default executor.  The slot thread pops work,
+runs it, and pushes (kind, value) back into the result queue.
+
+Previous design used a ThreadPoolExecutor for the page.goto call which
+put Playwright on a different thread from the one that called
+sync_playwright().__enter__() — causing greenlet.error on Windows.
 
 Rollback
 --------
@@ -35,9 +35,8 @@ import asyncio
 import logging
 import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from playwright.sync_api import sync_playwright
 
@@ -45,16 +44,19 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+_STOP = object()  # poison pill sent to slot thread on shutdown
+
 
 @dataclass
 class _Slot:
     """One pre-warmed CDP browser kept alive for the pool's lifetime."""
     id: int
-    pw_ctx: Any = None        # the sync_playwright context manager handle
-    pw: Any = None            # the playwright instance returned by __enter__
+    pw_ctx: Any = None        # the sync_playwright() context manager handle
+    pw: Any = None            # playwright instance returned by __enter__
     browser: Any = None       # connected chromium browser
-    lock: threading.Lock = field(default_factory=threading.Lock)
     dead: bool = False
+    _work_q: queue.Queue = field(default_factory=queue.Queue)
+    _thread: threading.Thread | None = None
 
 
 class BrowserPool:
@@ -64,22 +66,21 @@ class BrowserPool:
         self.size = size
         self.wss = wss
         self._slots: list[_Slot] = []
-        self._queue: queue.Queue[_Slot] = queue.Queue()
-        # One worker thread per slot — sync_playwright instances are
-        # not thread-portable, so the slot stays pinned to its thread.
-        self._executor = ThreadPoolExecutor(
-            max_workers=max(size, 1),
-            thread_name_prefix="brwsr-pool",
-        )
+        self._free: queue.Queue[_Slot] = queue.Queue()  # free-slot semaphore
         self._initialized = False
         self._init_lock = asyncio.Lock()
 
-    # --- lifecycle ---------------------------------------------------
+    # --- slot thread -------------------------------------------------
 
-    def _spawn_slot(self, slot: _Slot) -> None:
-        """Open sync_playwright + connect_over_cdp inside the slot.
+    def _thread_loop(self, slot: _Slot, ready: threading.Event) -> None:
+        """Persistent worker thread for one slot.
 
-        Runs on the slot's worker thread.
+        1. Initialises Playwright + CDP browser on THIS thread.
+        2. Sets ready so start() can proceed.
+        3. Processes work items until the poison pill arrives.
+
+        All Playwright calls happen exclusively on this thread, so the
+        greenlet/thread-affinity constraint is always satisfied.
         """
         try:
             slot.pw_ctx = sync_playwright()
@@ -90,9 +91,23 @@ class BrowserPool:
         except Exception:
             slot.dead = True
             logger.exception("BrowserPool slot %s failed to warm up", slot.id)
+        finally:
+            ready.set()
+
+        while True:
+            item = slot._work_q.get()
+            if item is _STOP:
+                break
+            fn, result_q = item
+            try:
+                result_q.put(("ok", fn()))
+            except BaseException as exc:
+                result_q.put(("err", exc))
+
+        self._dispose_slot(slot)
 
     def _dispose_slot(self, slot: _Slot) -> None:
-        """Close the browser + exit the playwright context. Idempotent."""
+        """Close browser + exit playwright context.  Must run on slot's thread."""
         try:
             if slot.browser is not None:
                 try:
@@ -110,16 +125,10 @@ class BrowserPool:
             slot.pw_ctx = None
             slot.dead = True
 
-    async def start(self) -> None:
-        """Eagerly warm up all slots. Idempotent.
+    # --- lifecycle ---------------------------------------------------
 
-        Warm-up happens on a plain threading.Thread (NOT run_in_executor)
-        because Playwright's sync API refuses to initialise on any
-        thread that has an asyncio event loop attached — and threads
-        from `asyncio.get_event_loop().run_in_executor` inherit the
-        loop's awaitable bridge state. Once the slot's browser is
-        alive, subsequent page.goto calls work fine from the executor.
-        """
+    async def start(self) -> None:
+        """Eagerly warm up all slots. Idempotent."""
         if self.size <= 0:
             return
         async with self._init_lock:
@@ -128,72 +137,62 @@ class BrowserPool:
             loop = asyncio.get_running_loop()
             for i in range(self.size):
                 slot = _Slot(id=i)
-                done = asyncio.Event()
-
-                def _runner(s: _Slot = slot, ev: asyncio.Event = done) -> None:
-                    try:
-                        self._spawn_slot(s)
-                    finally:
-                        loop.call_soon_threadsafe(ev.set)
-
+                ready = threading.Event()
                 t = threading.Thread(
-                    target=_runner,
-                    name=f"brwsr-pool-init-{i}",
+                    target=self._thread_loop,
+                    args=(slot, ready),
+                    name=f"brwsr-pool-{i}",
                     daemon=True,
                 )
+                slot._thread = t
                 t.start()
-                await done.wait()
+                await loop.run_in_executor(None, ready.wait)
                 self._slots.append(slot)
                 if not slot.dead:
-                    self._queue.put_nowait(slot)
+                    self._free.put_nowait(slot)
             self._initialized = True
             logger.info(
                 "BrowserPool ready — %s/%s slots warm",
-                self._queue.qsize(), self.size,
+                self._free.qsize(), self.size,
             )
 
     async def close_all(self) -> None:
-        """Close every browser + executor. Called from main lifespan."""
+        """Stop every slot thread and wait for them to exit."""
         if not self._initialized:
             return
-        loop = asyncio.get_running_loop()
-        # Drain queue so leases pending behind close don't yield a slot
-        # that's about to be disposed.
-        drained: list[_Slot] = []
+        # Drain the free queue so no new leases succeed after this point.
         while True:
             try:
-                drained.append(self._queue.get_nowait())
+                self._free.get_nowait()
             except queue.Empty:
                 break
+        loop = asyncio.get_running_loop()
         for slot in self._slots:
-            try:
-                await loop.run_in_executor(
-                    self._executor, self._dispose_slot, slot
-                )
-            except Exception:
-                logger.exception("BrowserPool dispose failed for slot %s", slot.id)
-        self._executor.shutdown(wait=False, cancel_futures=True)
+            slot._work_q.put(_STOP)
+        for slot in self._slots:
+            if slot._thread is not None:
+                await loop.run_in_executor(None, slot._thread.join, 5.0)
         self._initialized = False
         logger.info("BrowserPool closed")
 
     # --- usage -------------------------------------------------------
 
     async def fetch(self, url: str, timeout_ms: int) -> str:
-        """Lease a slot, run page.goto on its worker thread, return HTML.
+        """Lease a slot, run page.goto on its dedicated thread, return HTML.
 
-        Raises whatever the underlying fetch raised so the caller can
-        log + fall back.
+        Falls back gracefully: on any error the slot is respawned on its
+        own thread, then the exception is re-raised so bright_data.py can
+        fall back to the one-shot CDP path.
         """
         if not self._initialized or self.size <= 0:
             raise RuntimeError("BrowserPool not started")
 
         loop = asyncio.get_running_loop()
-        # Queue.get is blocking — run in default executor so the event
-        # loop can keep servicing other coroutines while we wait for a
-        # free slot.
-        slot = await loop.run_in_executor(None, self._queue.get)
+        slot: _Slot = await loop.run_in_executor(None, self._free.get)
 
-        def _run() -> str:
+        result_q: queue.Queue = queue.Queue()
+
+        def _do_fetch() -> str:
             page = slot.browser.new_page()
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
@@ -208,40 +207,39 @@ class BrowserPool:
                 except Exception:
                     pass
 
-        try:
-            return await loop.run_in_executor(self._executor, _run)
-        except Exception:
-            # Slot may be wedged (Bright Data session died, browser
-            # crashed). Replace it on a detached thread so Playwright's
-            # asyncio-loop check stays happy on warm-up.
-            logger.exception(
-                "BrowserPool slot %s fetch failed — replacing", slot.id,
-            )
-            await self._respawn_off_loop(slot)
-            raise
-        finally:
+        slot._work_q.put((_do_fetch, result_q))
+        kind, value = await loop.run_in_executor(None, result_q.get)
+
+        if kind == "ok":
             if not slot.dead:
-                self._queue.put_nowait(slot)
+                self._free.put_nowait(slot)
+            return value
 
-    async def _respawn_off_loop(self, slot: _Slot) -> None:
-        """Dispose + spawn the slot on a plain thread (no asyncio loop)."""
+        logger.warning("BrowserPool slot %s fetch failed — respawning", slot.id)
+        await self._respawn_slot(slot)
+        if not slot.dead:
+            self._free.put_nowait(slot)
+        raise value
+
+    async def _respawn_slot(self, slot: _Slot) -> None:
+        """Dispose + re-init the slot browser on the slot's own thread."""
         loop = asyncio.get_running_loop()
-        done = asyncio.Event()
+        result_q: queue.Queue = queue.Queue()
 
-        def _runner() -> None:
+        def _do_respawn() -> None:
+            self._dispose_slot(slot)
             try:
-                self._dispose_slot(slot)
-                self._spawn_slot(slot)
-            finally:
-                loop.call_soon_threadsafe(done.set)
+                slot.pw_ctx = sync_playwright()
+                slot.pw = slot.pw_ctx.__enter__()
+                slot.browser = slot.pw.chromium.connect_over_cdp(self.wss)
+                slot.dead = False
+                logger.info("BrowserPool slot %s respawned", slot.id)
+            except Exception:
+                slot.dead = True
+                logger.exception("BrowserPool slot %s respawn failed", slot.id)
 
-        t = threading.Thread(
-            target=_runner,
-            name=f"brwsr-pool-respawn-{slot.id}",
-            daemon=True,
-        )
-        t.start()
-        await done.wait()
+        slot._work_q.put((_do_respawn, result_q))
+        await loop.run_in_executor(None, result_q.get)
 
 
 # Module-level singleton driven by the FastAPI lifespan in main.py.

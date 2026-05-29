@@ -95,6 +95,10 @@ function DashboardContent() {
             customers: res.ecosystem.customers,
             suppliers: res.ecosystem.suppliers,
             adjacent: res.ecosystem.adjacent,
+            // J7: carry the scan's server-side picker selection so the
+            // peer map/sidebar filter by what THIS scan picked instead of
+            // falling back to stale localStorage.
+            picker_selection: res.ecosystem.picker_selection ?? null,
           } as EcosystemResponse);
         }
         if (res.brief) {
@@ -375,7 +379,10 @@ function DashboardContent() {
     }
     const pick = (arr: CompanyMeta[], type: RelationType): CompanyMeta[] => {
       const base = applyFilter ? arr.filter((c) => allowed[type].has(c.name)) : arr;
-      return [...base, ...customs[type]];
+      // Server picks are authoritative: when the scan's picker_selection is
+      // present, ignore localStorage custom additions so the dashboard shows
+      // exactly what THIS scan picked (no stale-picker drift).
+      return useDb ? base : [...base, ...customs[type]];
     };
     return {
       ...ecosystem,

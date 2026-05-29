@@ -128,12 +128,9 @@ function ScanningContent() {
         setDone(true);
         // Reset guard so a future scan can launch again from /ecosystem.
         scanLaunched = false;
-        // Auto-redirect after a beat.
-        setTimeout(() => {
-          if (!cancelled) {
-            router.push(`/dashboard?company=${encodeURIComponent(company)}`);
-          }
-        }, 1500);
+        // No auto-redirect: the snapshot is now built, so surface an
+        // explicit "Continue to dashboard" button (below) and let the user
+        // move on when ready instead of yanking them away.
       }
     }
 
@@ -173,15 +170,29 @@ function ScanningContent() {
         className="text-2xl font-semibold mb-1"
         style={{ color: "var(--color-ink)" }}
       >
-        Scanning {company}…
+        {done ? `Scan complete — ${company}` : `Scanning ${company}…`}
       </h1>
       <p
         className="text-sm mb-8"
         style={{ color: "var(--color-ink-muted)" }}
       >
-        This may take several minutes at high intensity. Progress streams below.
-        {done ? " Redirecting to dashboard…" : ""}
+        {done
+          ? "Snapshot built. Continue to the dashboard when ready."
+          : "This may take several minutes at high intensity. Progress streams below. Keep this page open until it finishes."}
       </p>
+
+      {done ? (
+        <div className="mb-8">
+          <button
+            onClick={() =>
+              router.push(`/dashboard?company=${encodeURIComponent(company)}`)
+            }
+            className="btn-primary flex items-center gap-2"
+          >
+            <CheckCircle2 size={16} /> Continue to dashboard
+          </button>
+        </div>
+      ) : null}
 
       <ul className="flex flex-col gap-2">
         {PHASES.map((p) => {

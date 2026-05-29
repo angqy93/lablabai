@@ -162,13 +162,16 @@ async def trigger_scan(req: ScanRequest, request: Request):
     # would tear down stream() at its current yield with no chance to
     # close session.
     session = SessionLocal()
+    # Lifted to trigger_scan scope so safe_stream's finally can read it and
+    # guarantee a terminal scan status even when the pipeline is torn down
+    # mid-flight (client disconnect / cancellation) before reaching its tail.
+    db_scan_id: int | None = None
 
     async def stream():
         # H2: long-lived session for the whole scan stream. Commit at each
         # phase boundary so partial progress survives.
-        nonlocal session
+        nonlocal session, db_scan_id
         sse_scan_id = str(uuid.uuid4())[:8]
-        db_scan_id: int | None = None
 
         # ── Phase 1: Ecosystem ──
         yield _sse("phase", {"phase": "ecosystem", "message": "Discovering ecosystem..."})
@@ -661,32 +664,46 @@ async def trigger_scan(req: ScanRequest, request: Request):
                 logger.exception("Persist propagation failed")
                 await session.rollback()
 
-        # H2: mark Scan completed before the SSE complete event.
+        # Shielded tail: finalize + snapshot must complete even if the client
+        # disconnects mid-stream. _tail() opens its own session so it isn't
+        # racing against safe_stream's finally/session.close().
         if db_scan_id is not None:
-            try:
-                await finalize_scan_row(
-                    session, scan_id=db_scan_id, status="completed"
-                )
-                await session.commit()
-            except (Exception, asyncio.CancelledError):
-                logger.exception("Finalize scan failed")
-                await session.rollback()
+            async def _tail():
+                async with SessionLocal() as _s:
+                    try:
+                        await finalize_scan_row(
+                            _s, scan_id=db_scan_id, status="completed"
+                        )
+                        await _s.commit()
+                    except Exception:
+                        logger.exception("Finalize scan failed")
+                        await _s.rollback()
+                    if primary_id is not None:
+                        try:
+                            _snap = await build_dashboard_snapshot(
+                                _s, scan_id=db_scan_id, primary_id=primary_id
+                            )
+                            await _s.commit()
+                            return _snap
+                        except Exception:
+                            logger.exception("Build dashboard snapshot failed")
+                            await _s.rollback()
+                return None
 
-        # J2: materialise the dashboard snapshot for the primary so the
-        # /api/dashboard endpoint serves <500ms reads after this scan.
-        if db_scan_id is not None and primary_id is not None:
+            _tail_task = asyncio.ensure_future(_tail())
+            snap = None
             try:
-                snap = await build_dashboard_snapshot(
-                    session, scan_id=db_scan_id, primary_id=primary_id
-                )
-                await session.commit()
+                snap = await asyncio.shield(_tail_task)
+            except asyncio.CancelledError:
+                raise  # client disconnected; _tail_task keeps running
+            except Exception:
+                logger.exception("Tail task raised")
+
+            if snap is not None:
                 yield _sse("snapshot_built", {
                     "snapshot_id": snap.id,
                     "scan_date": snap.scan_date.isoformat(),
                 })
-            except (Exception, asyncio.CancelledError):
-                logger.exception("Build dashboard snapshot failed")
-                await session.rollback()
 
         # ── Done ──
         total_signals = sum(
@@ -729,6 +746,35 @@ async def trigger_scan(req: ScanRequest, request: Request):
                 await session.close()
             except Exception:  # noqa: BLE001
                 pass
+            # Guaranteed terminal state. If the pipeline was torn down
+            # before its tail finalised the scan (client disconnect /
+            # cancellation / 30-min timeout), the row would otherwise stay
+            # 'running' forever and never produce a snapshot. Flip it to
+            # 'failed' in a FRESH session (the request session is closed /
+            # may be in a bad state). No-op when the tail already set a
+            # terminal status. Runs as part of aclose, so it completes
+            # before the response is fully torn down.
+            if db_scan_id is not None:
+                try:
+                    from app.db.models import Scan as _Scan
+                    from sqlalchemy import select as _select
+                    async with SessionLocal() as _s:
+                        row = (
+                            await _s.execute(
+                                _select(_Scan).where(_Scan.id == db_scan_id)
+                            )
+                        ).scalar_one_or_none()
+                        if row is not None and row.status == "running":
+                            await finalize_scan_row(
+                                _s, scan_id=db_scan_id, status="failed"
+                            )
+                            await _s.commit()
+                            logger.warning(
+                                "scan %s torn down before completion — "
+                                "finalised to failed", db_scan_id,
+                            )
+                except Exception:  # noqa: BLE001
+                    logger.exception("guaranteed-finalize failed")
 
     return StreamingResponse(
         safe_stream(),
