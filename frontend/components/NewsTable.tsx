@@ -13,6 +13,14 @@ type Tab = CanonicalLensId;
 // Initial render shows this many per lens (matches the snapshot bucket cap).
 // Show-more grows the visible list in steps of this size to keep payloads small.
 const PAGE_SIZE = 5;
+// Social tone breakdown is the headline of the social view — it needs to be
+// accurate from first paint. Fetch all social items up front rather than
+// paginating, so the bullish/bearish/neutral split doesn't shift after a
+// Show more click. Social lenses are small (typically <20 items).
+const SOCIAL_LIMIT = 100;
+function _lensFetchLimit(lens: Tab | string): number {
+  return lens === "social" ? SOCIAL_LIMIT : PAGE_SIZE;
+}
 
 interface ToneBreakdown { positive: number; negative: number; neutral: number; }
 
@@ -26,9 +34,11 @@ interface Props {
 
 export function NewsTable({ companyName, ticker, initialCounts, initialIntelligence, initialTone }: Props) {
   const [tab, setTab] = useState<Tab>("news");
-  // Per-lens "show more" target size. Resets to PAGE_SIZE on company switch.
+  // Per-lens visible-window target. Social shows everything from the start so
+  // the tone breakdown is accurate without requiring a Show more click; other
+  // lenses paginate in PAGE_SIZE chunks.
   const [visibleByLens, setVisibleByLens] = useState<Record<Tab, number>>({
-    social: PAGE_SIZE, news: PAGE_SIZE, industry: PAGE_SIZE,
+    social: SOCIAL_LIMIT, news: PAGE_SIZE, industry: PAGE_SIZE,
     fundamentals: PAGE_SIZE, context: PAGE_SIZE,
   });
   const [loadingMore, setLoadingMore] = useState(false);
@@ -62,7 +72,7 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
   useEffect(() => {
     prefetchCache.current = {};
     setVisibleByLens({
-      social: PAGE_SIZE, news: PAGE_SIZE, industry: PAGE_SIZE,
+      social: SOCIAL_LIMIT, news: PAGE_SIZE, industry: PAGE_SIZE,
       fundamentals: PAGE_SIZE, context: PAGE_SIZE,
     });
     if (initialIntelligence) {
@@ -77,12 +87,18 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
 
   // Prefetch remaining lenses not in snapshot, update badge counts from actual items.
   useEffect(() => {
+    // Capture the company this effect was scheduled for. If company switches
+    // mid-fetch, any late response gets discarded instead of writing the wrong
+    // company's data into the cache. This is what made AMD's tab show
+    // Amazon's items during quick navigation.
+    const scopedCompany = companyName;
     LENS_OPTIONS.forEach(({ id: lens }) => {
       // Skip if already seeded from snapshot
       if (prefetchCache.current[lens]) return;
       api
-        .news(companyName, { limit: 5, lens })
+        .news(scopedCompany, { limit: _lensFetchLimit(lens), lens })
         .then((r) => {
+          if (scopedCompany !== companyName) return;
           prefetchCache.current[lens] = r;
           if (r.items.length > 0) {
             setCounts((prev) => {
@@ -138,7 +154,7 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
     let cancelled = false;
     setLoading(true);
     api
-      .news(companyName, { limit: 5, lens: tab })
+      .news(companyName, { limit: _lensFetchLimit(tab), lens: tab })
       .then((r) => {
         if (!cancelled) {
           prefetchCache.current[tab] = r;
@@ -164,16 +180,22 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
   async function loadMore() {
     if (loadingMore) return;
     const nextLimit = visibleLimit + PAGE_SIZE;
+    const scopedCompany = companyName;
+    const scopedTab = tab;
     setLoadingMore(true);
     try {
       // Only hit the API when we've revealed everything we already have AND the
       // last response was "full" (suggests the server has more rows to give).
       if (items.length >= allItems.length && apiHasMore) {
-        const r = await api.news(companyName, { limit: nextLimit, lens: tab });
-        prefetchCache.current[tab] = r;
+        const r = await api.news(scopedCompany, { limit: nextLimit, lens: scopedTab });
+        // Discard if company or tab changed during the fetch.
+        if (scopedCompany !== companyName || scopedTab !== tab) return;
+        prefetchCache.current[scopedTab] = r;
         setData(r);
       }
-      setVisibleByLens((prev) => ({ ...prev, [tab]: nextLimit }));
+      if (scopedCompany === companyName && scopedTab === tab) {
+        setVisibleByLens((prev) => ({ ...prev, [scopedTab]: nextLimit }));
+      }
     } finally {
       setLoadingMore(false);
     }
