@@ -1009,6 +1009,24 @@ async def synthesize_summary(
             validated_contradictions.append(c)
     parsed["contradictions"] = validated_contradictions
 
+    # Fallback: when the coordinator returned a brief that is structurally
+    # empty (no headline, no risks, no opportunities, no bottlenecks),
+    # derive a thin "narrative gist" from the raw signals so the dashboard
+    # has *something* to render. Avoids the blank-MasterBrief failure mode
+    # we hit with Tesla scan 56 (sparse cross-company signal overlap).
+    _has_headline = bool((parsed.get("headline") or "").strip())
+    _has_risks = bool(parsed.get("key_risks"))
+    _has_opps = bool(parsed.get("key_opportunities"))
+    _has_bottlenecks = bool(parsed.get("bottlenecks"))
+    _has_exposures = bool(parsed.get("exposures"))
+    if not (_has_headline or _has_risks or _has_opps or _has_bottlenecks):
+        parsed = _coordinator_fallback(parsed, all_company_signals)
+    elif not _has_exposures:
+        # Coordinator filled bottlenecks/risks but skipped exposures —
+        # at minimum stamp neutral exposure for every company so the
+        # exposure columns render instead of going blank.
+        parsed["exposures"] = _default_exposures(all_company_signals)
+
     # Debug: dump coordinator synthesis output
     if _SCAN_DEBUG:
         companies_str = ", ".join(
@@ -1021,6 +1039,129 @@ async def synthesize_summary(
             f"EXPOSURES: {len(parsed.get('exposures', []))}\n\n"
             + json.dumps(parsed, indent=2, ensure_ascii=False)[:30000],
         )
+
+    return parsed
+
+
+def _default_exposures(all_company_signals: list[dict]) -> list[dict]:
+    """Neutral-exposure stub for every company in the ecosystem.
+
+    Used when the coordinator returned bottlenecks/risks but forgot to
+    populate exposures. Keeps the dashboard exposure columns rendering
+    instead of going blank.
+    """
+    out: list[dict] = []
+    for cs in all_company_signals:
+        name = cs.get("company_name")
+        if not name:
+            continue
+        out.append({
+            "company_name": name,
+            "exposure_type": "neutral",
+            "severity": 0.4,
+            "reasoning": "No directional consensus across the scan's signals.",
+        })
+    return out
+
+
+def _coordinator_fallback(parsed: dict, all_company_signals: list[dict]) -> dict:
+    """Build a minimal summary from raw signals when coordinator returned
+    a structurally-empty response. Picks the strongest positive and
+    negative signal across the ecosystem and stamps them into the
+    headline / risks / opportunities / exposures so the dashboard
+    doesn't render as a blank band.
+    """
+    flat: list[dict] = []
+    for cs in all_company_signals:
+        company = cs.get("company_name", "?")
+        for lens in cs.get("lenses", []) or []:
+            for s in lens.get("signals", []) or []:
+                if isinstance(s, dict):
+                    flat.append({**s, "company_name": company})
+    if not flat:
+        # Truly no signals — leave the empty brief alone.
+        return parsed
+
+    positives = sorted(
+        [s for s in flat if s.get("direction") == "positive"],
+        key=lambda s: float(s.get("confidence") or 0),
+        reverse=True,
+    )
+    negatives = sorted(
+        [s for s in flat if s.get("direction") == "negative"],
+        key=lambda s: float(s.get("confidence") or 0),
+        reverse=True,
+    )
+
+    parsed["overall_direction"] = (
+        "positive" if len(positives) > 2 * len(negatives)
+        else "negative" if len(negatives) > 2 * len(positives)
+        else "mixed" if positives and negatives
+        else "neutral"
+    )
+
+    # Headline: derive from the dominant theme.
+    if not (parsed.get("headline") or "").strip():
+        if positives and negatives:
+            parsed["headline"] = (
+                f"Mixed signals across the ecosystem — "
+                f"{positives[0].get('headline', '').strip().rstrip('.')} "
+                f"set against {negatives[0].get('headline', '').strip().rstrip('.')}."
+            )
+        elif positives:
+            parsed["headline"] = (
+                f"Positive momentum: {positives[0].get('headline', '').strip()}"
+            )
+        elif negatives:
+            parsed["headline"] = (
+                f"Negative pressure: {negatives[0].get('headline', '').strip()}"
+            )
+        else:
+            parsed["headline"] = "Scan complete — limited cross-company narrative."
+
+    # Risks: top 2-3 negatives.
+    if not parsed.get("key_risks"):
+        parsed["key_risks"] = [
+            f"{n.get('company_name', '?')}: {n.get('headline', '').strip()}"
+            for n in negatives[:3]
+        ]
+
+    # Opportunities: top 2-3 positives.
+    if not parsed.get("key_opportunities"):
+        parsed["key_opportunities"] = [
+            f"{p.get('company_name', '?')}: {p.get('headline', '').strip()}"
+            for p in positives[:3]
+        ]
+
+    # Exposures: stamp every company with their dominant direction.
+    if not parsed.get("exposures"):
+        exposures = []
+        for cs in all_company_signals:
+            company = cs.get("company_name")
+            if not company:
+                continue
+            company_sigs = [s for s in flat if s.get("company_name") == company]
+            pos_count = sum(1 for s in company_sigs if s.get("direction") == "positive")
+            neg_count = sum(1 for s in company_sigs if s.get("direction") == "negative")
+            if pos_count > neg_count:
+                etype = "beneficiary"
+            elif neg_count > pos_count:
+                etype = "at_risk"
+            else:
+                etype = "neutral"
+            severity = (
+                max(pos_count, neg_count) / max(1, len(company_sigs))
+            )
+            exposures.append({
+                "company_name": company,
+                "exposure_type": etype,
+                "severity": round(severity, 2),
+                "reasoning": (
+                    f"{pos_count} positive vs {neg_count} negative signals "
+                    f"across {len(company_sigs)} total."
+                ),
+            })
+        parsed["exposures"] = exposures
 
     return parsed
 
