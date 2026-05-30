@@ -418,9 +418,8 @@ async def get_news(
             ),
         )
         # Filter in Python (cheap) rather than re-running rank_news per lens.
-        # Lens match uses normalise_lens_id so legacy 'lensid.news' values
-        # match the canonical 'news' the caller asked for.
-        from app.models.schemas import normalise_lens_id
+        # Lens match uses normalise_lens_id (imported at module top) so legacy
+        # 'lensid.news' values match the canonical 'news' the caller asked for.
         target_lens = lens.lower() if lens else None
         items = [
             it for it in all_items
