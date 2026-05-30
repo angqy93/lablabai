@@ -119,7 +119,7 @@ async def _build_scan_request(
     return ScanRequest(
         company_name=primary.name,
         company_ticker=primary.ticker,
-        intensity="low",  # demo-friendly default
+        intensity="high",  # parity with picked-ecosystem first scan
         additional_companies=additional,
         use_picker_only=bool(additional),
     )
