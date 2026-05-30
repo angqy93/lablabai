@@ -28,6 +28,14 @@ class Settings(BaseSettings):
     # enough for hackathon judges to play but tight enough to stop a
     # runaway client from burning the Azure DeepSeek quota.
     rate_limit_scans_per_minute: int = 3
+    # Demo: hard cap on watchlist size to protect API quota and remove
+    # the temptation for visitors to spin up arbitrary primaries.
+    # Adding a company beyond this number returns 409. Editing an
+    # already-tracked company's schedule is unaffected.
+    max_watchlist_size: int = 6
+    # Demo: removals from the watchlist are disabled to keep the demo
+    # picker stable. Set False to re-enable POST /watchlist/{co}/remove.
+    allow_watchlist_remove: bool = False
     # M5: split SERP / article semaphores in bright_data. False reverts
     # to the single-semaphore path. Caps tuned for the demo Bright Data
     # zone — bump if you upgrade the plan.

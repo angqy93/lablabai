@@ -8,7 +8,6 @@ import {
   Clock,
   Loader2,
   RefreshCw,
-  Trash2,
   XCircle,
   History,
 } from "lucide-react";
@@ -110,19 +109,6 @@ export default function WatchlistPage() {
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [fetchItems]);
-
-  async function remove(name: string) {
-    if (!confirm(`Remove ${name} from your watchlist? Scan history stays.`)) return;
-    // Optimistic.
-    setItems((curr) => (curr ? curr.filter((c) => c.name !== name) : curr));
-    try {
-      await api.removeFromWatchlist(name);
-    } catch (e) {
-      setError(String(e));
-      // Re-fetch to recover.
-      fetchItems();
-    }
-  }
 
   const total = items?.length ?? 0;
   const today = useMemo(
@@ -237,7 +223,6 @@ export default function WatchlistPage() {
               onOpen={() =>
                 router.push(`/dashboard?company=${encodeURIComponent(item.name)}`)
               }
-              onRemove={() => remove(item.name)}
             />
           ))}
         </div>
@@ -249,10 +234,9 @@ export default function WatchlistPage() {
 interface CardProps {
   item: WatchlistItem;
   onOpen: () => void;
-  onRemove: () => void;
 }
 
-function WatchlistCard({ item, onOpen, onRemove }: CardProps) {
+function WatchlistCard({ item, onOpen }: CardProps) {
   return (
     <article
       className="card p-5 flex flex-col gap-3 transition hover:-translate-y-0.5"
@@ -344,14 +328,7 @@ function WatchlistCard({ item, onOpen, onRemove }: CardProps) {
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-3 mt-1">
-        <button
-          onClick={onRemove}
-          className="text-xs inline-flex items-center gap-1 hover:underline"
-          style={{ color: "var(--color-ink-muted)" }}
-        >
-          <Trash2 size={12} /> Remove from list
-        </button>
+      <div className="flex items-center justify-end gap-3 mt-1">
         <button
           onClick={onOpen}
           className="text-sm inline-flex items-center gap-1 font-medium hover:underline"

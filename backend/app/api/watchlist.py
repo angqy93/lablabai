@@ -17,11 +17,22 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.db.engine import get_session
 from app.db.models import Company, Scan, ScheduleConfig
 from app.db.repositories import (
     find_company_by_name_or_alias,
     upsert_schedule_config,
+)
+
+
+_LIMIT_MESSAGE = (
+    "We have limited API capacity for this demo so the watchlist is "
+    "capped at {n} companies. Remove a company or try again later."
+)
+_REMOVE_DISABLED_MESSAGE = (
+    "We have limited API capacity for this demo so removing companies "
+    "from the watchlist is disabled."
 )
 
 router = APIRouter(prefix="/api/watchlist", tags=["watchlist"])
@@ -139,7 +150,14 @@ async def list_watchlist(session: AsyncSession = Depends(get_session)):
 async def remove_from_watchlist(
     company: str, session: AsyncSession = Depends(get_session)
 ):
-    """Flip cron_enabled=false + disable the ScheduleConfig. Idempotent."""
+    """Flip cron_enabled=false + disable the ScheduleConfig. Idempotent.
+
+    Demo-locked: when settings.allow_watchlist_remove is False (default),
+    return 403 so casual visitors can't shrink the picker. Flip the env
+    var to True to re-enable.
+    """
+    if not settings.allow_watchlist_remove:
+        raise HTTPException(403, detail=_REMOVE_DISABLED_MESSAGE)
     primary = await find_company_by_name_or_alias(session, company)
     if primary is None:
         raise HTTPException(404, detail=f"Company not found: {company}")
@@ -181,6 +199,20 @@ async def set_schedule(
     primary = await find_company_by_name_or_alias(session, company)
     if primary is None:
         raise HTTPException(404, detail=f"Company not found: {company}")
+    # Demo cap: block new additions when the watchlist is at the limit.
+    # Editing an already-tracked company (cron_enabled already True) is
+    # always allowed so users can still tweak their schedule.
+    if not primary.cron_enabled:
+        current_count = (
+            await session.execute(
+                select(func.count(Company.id)).where(Company.cron_enabled.is_(True))
+            )
+        ).scalar_one()
+        if current_count >= settings.max_watchlist_size:
+            raise HTTPException(
+                409,
+                detail=_LIMIT_MESSAGE.format(n=settings.max_watchlist_size),
+            )
     primary.cron_enabled = True
     session.add(primary)
     sched = await upsert_schedule_config(
