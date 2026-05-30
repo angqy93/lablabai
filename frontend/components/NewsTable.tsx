@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import { FileDown, ExternalLink } from "lucide-react";
 import { api } from "@/lib/api";
 import type { NewsCountsResponse, NewsItem, NewsResponse } from "@/lib/types";
@@ -10,6 +9,10 @@ import { DirectionChip } from "./DirectionChip";
 import { getLensDisplay } from "@/lib/lens-config";
 
 type Tab = CanonicalLensId;
+
+// Initial render shows this many per lens (matches the snapshot bucket cap).
+// Show-more grows the visible list in steps of this size to keep payloads small.
+const PAGE_SIZE = 5;
 
 interface ToneBreakdown { positive: number; negative: number; neutral: number; }
 
@@ -22,8 +25,13 @@ interface Props {
 }
 
 export function NewsTable({ companyName, ticker, initialCounts, initialIntelligence, initialTone }: Props) {
-  const router = useRouter();
   const [tab, setTab] = useState<Tab>("news");
+  // Per-lens "show more" target size. Resets to PAGE_SIZE on company switch.
+  const [visibleByLens, setVisibleByLens] = useState<Record<Tab, number>>({
+    social: PAGE_SIZE, news: PAGE_SIZE, industry: PAGE_SIZE,
+    fundamentals: PAGE_SIZE, context: PAGE_SIZE,
+  });
+  const [loadingMore, setLoadingMore] = useState(false);
   const [data, setData] = useState<NewsResponse | null>(
     initialIntelligence?.["news"]
       ? { company_name: companyName, ticker, items: initialIntelligence["news"], has_data: true }
@@ -42,6 +50,10 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
   // Seed prefetch cache from snapshot intelligence data (instant, no API call).
   useEffect(() => {
     prefetchCache.current = {};
+    setVisibleByLens({
+      social: PAGE_SIZE, news: PAGE_SIZE, industry: PAGE_SIZE,
+      fundamentals: PAGE_SIZE, context: PAGE_SIZE,
+    });
     if (initialIntelligence) {
       for (const [lens, items] of Object.entries(initialIntelligence)) {
         prefetchCache.current[lens as Tab] = {
@@ -123,7 +135,31 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
     return () => { cancelled = true; };
   }, [tab, companyName]);
 
-  const items = data?.items ?? [];
+  const allItems = data?.items ?? [];
+  const visibleLimit = visibleByLens[tab] ?? PAGE_SIZE;
+  const items = allItems.slice(0, visibleLimit);
+  // Total available for the current lens — prefer per-lens count when known.
+  const lensTotal = counts?.by_lens?.[tab] ?? allItems.length;
+  // True when there are more items the user can request than we've fetched.
+  const hasMore = allItems.length < lensTotal || items.length < allItems.length;
+
+  async function loadMore() {
+    if (loadingMore) return;
+    const nextLimit = visibleLimit + PAGE_SIZE;
+    setLoadingMore(true);
+    try {
+      // Only fetch more from the API when we've shown everything we already have
+      // AND the server has more rows available.
+      if (allItems.length < lensTotal && items.length >= allItems.length) {
+        const r = await api.news(companyName, { limit: nextLimit, lens: tab });
+        prefetchCache.current[tab] = r;
+        setData(r);
+      }
+      setVisibleByLens((prev) => ({ ...prev, [tab]: nextLimit }));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   return (
     <div className="card p-6">
@@ -266,17 +302,18 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
         </ul>
       )}
 
-      <div className="mt-5 flex justify-center">
-        <button
-          className="text-sm font-medium hover:underline"
-          style={{ color: "var(--color-primary)" }}
-          onClick={() =>
-            router.push(`/news?company=${encodeURIComponent(companyName)}&lens=${tab}`)
-          }
-        >
-          View All {tab.charAt(0).toUpperCase() + tab.slice(1)} Intelligence →
-        </button>
-      </div>
+      {hasMore && items.length > 0 ? (
+        <div className="mt-5 flex justify-center">
+          <button
+            className="text-sm font-medium hover:underline disabled:opacity-50"
+            style={{ color: "var(--color-primary)" }}
+            onClick={loadMore}
+            disabled={loadingMore}
+          >
+            {loadingMore ? "Loading…" : "Show more"}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
