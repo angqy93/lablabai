@@ -1,12 +1,21 @@
 """
 ConstraintAlpha ADK Agent Definitions
 
-Five agents — orchestration is deterministic but agents drive adaptive decisions:
-  1. ecosystem_agent    — identifies supply-chain ecosystem
-  2. analyst_agent      — extracts signals from pre-scraped data (with change detection)
-  3. followup_agent     — reviews signals, decides what to investigate deeper
-  4. coordinator_agent  — cross-company synthesis with contradiction handling
-  5. verification_agent — fact-checks coordinator conclusions against raw evidence
+Seven agents in the live pipeline; each one is routed to a model best
+fit for its job through the AI/ML API unified endpoint. One API key,
+one wire protocol, seven specialized models:
+
+  1. ecosystem_agent    — gpt-4o            (broad public-company knowledge)
+  2. analyst_agent      — gpt-4o-mini       (high-volume structured extraction)
+  3. followup_agent     — claude-haiku-4-5  (cheap, light decision-making)
+  4. coordinator_agent  — claude-sonnet-4-5 (cross-source synthesis)
+  5. verification_agent — claude-sonnet-4-5 (adversarial fact-checking)
+  6. propagation_agent  — gpt-4o            (multi-hop causal chains)
+  7. narrative_agent    — claude-sonnet-4-5 (research-note prose quality)
+
+Falls back to Azure OpenAI when AIML_API_KEY is empty — that path is
+the historical default and stays available as a credit-exhaustion
+safety net.
 """
 
 from __future__ import annotations
@@ -16,26 +25,55 @@ from google.adk.models import LiteLlm
 
 from app.core.config import settings
 
-# v0.10 M8: gpt-5.4-mini on Azure AI Foundry (OpenAI-compatible v1
-# endpoint). The /openai/v1 base URL speaks plain OpenAI API, so we
-# route through litellm's `openai/` prefix instead of the `azure/`
-# prefix — the latter rewrites the URL to include
-# /openai/deployments/{name}/ which doesn't exist on this endpoint.
-# DeepSeek-V4-Pro path is preserved: anyone setting an api_base that
-# does NOT contain "/openai/v1" still gets the azure/ behaviour.
-if "/openai/v1" in (settings.azure_api_base or ""):
-    MODEL = LiteLlm(
-        model=f"openai/{settings.azure_deployment_name}",
-        api_key=settings.azure_api_key,
-        api_base=settings.azure_api_base,
-    )
-else:
-    MODEL = LiteLlm(
+
+def _build_model(agent_model_override: str) -> LiteLlm:
+    """Return a LiteLlm wired to AI/ML API for the requested model, with
+    fallback to Azure when AI/ML credits are not configured.
+
+    agent_model_override is a per-agent model name (e.g. "gpt-4o").
+    Empty string falls back to settings.aiml_model_default.
+    """
+    # Primary path — AI/ML API. Unified OpenAI-compatible endpoint that
+    # routes the request to whichever provider hosts the chosen model.
+    if (settings.aiml_api_key or "").strip():
+        model_name = (agent_model_override or settings.aiml_model_default).strip()
+        return LiteLlm(
+            model=f"openai/{model_name}",
+            api_key=settings.aiml_api_key,
+            api_base=settings.aiml_api_base,
+        )
+
+    # Fallback — Azure OpenAI. Preserved so the demo keeps working if
+    # AI/ML credits are exhausted or the env var is unset mid-deploy.
+    if "/openai/v1" in (settings.azure_api_base or ""):
+        return LiteLlm(
+            model=f"openai/{settings.azure_deployment_name}",
+            api_key=settings.azure_api_key,
+            api_base=settings.azure_api_base,
+        )
+    return LiteLlm(
         model=f"azure/{settings.azure_deployment_name}",
         api_key=settings.azure_api_key,
         api_base=settings.azure_api_base,
         api_version=settings.azure_api_version,
     )
+
+
+# Per-agent model bindings — one call site per agent so the swap is
+# explicit and visible to anyone reading the file.
+_ECOSYSTEM_MODEL = _build_model(settings.aiml_model_ecosystem)
+_ANALYST_MODEL = _build_model(settings.aiml_model_analyst)
+_FOLLOWUP_MODEL = _build_model(settings.aiml_model_followup)
+_COORDINATOR_MODEL = _build_model(settings.aiml_model_coordinator)
+_VERIFICATION_MODEL = _build_model(settings.aiml_model_verification)
+_PROPAGATION_MODEL = _build_model(settings.aiml_model_propagation)
+_NARRATIVE_MODEL = _build_model(settings.aiml_model_narrative)
+# Recommendation agent is exposed by app/api/recommendation.py but is
+# not in the cron pipeline. Routed through the default model for parity.
+_RECOMMENDATION_MODEL = _build_model(settings.aiml_model_default)
+
+# Legacy single-model alias retained for any external imports of MODEL.
+MODEL = _ANALYST_MODEL
 
 # ---------------------------------------------------------------------------
 # Ecosystem Agent — supply chain identification
@@ -43,7 +81,7 @@ else:
 
 ecosystem_agent = Agent(
     name="ecosystem_agent",
-    model=MODEL,
+    model=_ECOSYSTEM_MODEL,
     instruction=(
         "You identify supply-chain ecosystems. Given a company, return JSON:\n"
         "{\n"
@@ -79,7 +117,7 @@ ecosystem_agent = Agent(
 
 analyst_agent = Agent(
     name="analyst_agent",
-    model=MODEL,
+    model=_ANALYST_MODEL,
     instruction=(
         "You are a Supply Chain Intelligence Analyst. You receive pre-scraped data "
         "for a single company and must extract structured signals.\n\n"
@@ -183,7 +221,7 @@ analyst_agent = Agent(
 
 followup_agent = Agent(
     name="followup_agent",
-    model=MODEL,
+    model=_FOLLOWUP_MODEL,
     instruction=(
         "You are an Intelligence Follow-up Agent. You review extracted signals "
         "from ALL companies and decide what needs deeper investigation.\n\n"
@@ -249,7 +287,7 @@ followup_agent = Agent(
 
 coordinator_agent = Agent(
     name="coordinator_agent",
-    model=MODEL,
+    model=_COORDINATOR_MODEL,
     instruction=(
         "You are the Supply Chain Coordinator. You receive signals from ALL companies "
         "in an ecosystem and must produce a consolidated intelligence summary.\n\n"
@@ -319,7 +357,7 @@ coordinator_agent = Agent(
 
 verification_agent = Agent(
     name="verification_agent",
-    model=MODEL,
+    model=_VERIFICATION_MODEL,
     instruction=(
         "You are a Verification Agent. You fact-check the coordinator's summary "
         "against the raw signal evidence.\n\n"
@@ -361,7 +399,7 @@ verification_agent = Agent(
 
 propagation_agent = Agent(
     name="propagation_agent",
-    model=MODEL,
+    model=_PROPAGATION_MODEL,
     instruction=(
         "You identify second-order propagation effects from a primary "
         "company's signals to OTHER tickers. The caller runs you in one "
@@ -420,7 +458,7 @@ propagation_agent = Agent(
 
 narrative_agent = Agent(
     name="narrative_agent",
-    model=MODEL,
+    model=_NARRATIVE_MODEL,
     instruction=(
         "You are a senior equity research writer producing the three dashboard "
         "cards for ONE company. House voice: institutional research note. "
@@ -459,7 +497,7 @@ narrative_agent = Agent(
 
 recommendation_agent = Agent(
     name="recommendation_agent",
-    model=MODEL,
+    model=_RECOMMENDATION_MODEL,
     instruction=(
         "You are an Equity Research Analyst producing an actionable verdict "
         "for ONE company.\n\n"

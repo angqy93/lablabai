@@ -10,6 +10,26 @@ class Settings(BaseSettings):
     azure_api_base: str = ""
     azure_api_version: str = "2024-12-01-preview"
     azure_deployment_name: str = "DeepSeek-R1"
+
+    # AI/ML API — primary LLM provider for the 7-agent pipeline. Each
+    # agent gets routed to a model best fit for its job (knowledge recall,
+    # high-volume extraction, cross-source synthesis, prose writing, etc).
+    # All requests share one OpenAI-compatible endpoint + API key.
+    # When aiml_api_key is empty the code falls back to Azure (the
+    # historical path), so flipping providers is a single env-var change.
+    aiml_api_key: str = ""
+    aiml_api_base: str = "https://api.aimlapi.com/v1"
+    # Baseline model used when a per-agent override is not set.
+    aiml_model_default: str = "gpt-4o-mini"
+    # Per-agent model overrides. Empty string falls through to default.
+    # Defaults pick models verified to work on AI/ML API as of 2026-05-30.
+    aiml_model_ecosystem: str = "gpt-4o"
+    aiml_model_analyst: str = "gpt-4o-mini"
+    aiml_model_followup: str = "claude-haiku-4-5"
+    aiml_model_coordinator: str = "claude-sonnet-4-5"
+    aiml_model_verification: str = "claude-sonnet-4-5"
+    aiml_model_propagation: str = "gpt-4o"
+    aiml_model_narrative: str = "claude-sonnet-4-5"
     database_url: str = ""
     cors_origins: str = "http://localhost:3000"
     admin_token: str = "dev-admin-token"  # override in .env for non-dev
