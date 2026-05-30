@@ -905,7 +905,12 @@ function DashboardContent() {
             )}
             <SummaryCards data={summary} />
             <div className="mt-6">
+              {/* key={activeName} forces a fresh NewsTable on every company
+                  switch. Internal prefetchCache, in-flight fetches, and tab
+                  state can't leak across companies because React unmounts
+                  the previous instance entirely. */}
               <NewsTable
+                key={activeName}
                 companyName={activeName}
                 ticker={news.ticker}
                 initialCounts={snapshotCounts ?? undefined}
