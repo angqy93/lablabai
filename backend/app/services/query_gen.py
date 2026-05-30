@@ -195,29 +195,39 @@ def _dynamic_prompt(
 async def _llm_complete_for_queries(prompt: str) -> str:
     """Single-shot LLM call returning raw text. Lazily imports config + litellm
     to keep query_gen importable in unit-only contexts that stub the LLM.
+
+    Routes through AI/ML API when AIML_API_KEY is set, falls back to Azure
+    otherwise. Uses the cheap default model — dynamic query generation is
+    a lightweight fill-in-the-blank task.
     """
     try:
         from app.core.config import settings
         import litellm
 
-        api_base = settings.azure_api_base or ""
-        if "/openai/v1" in api_base:
-            model_id = f"openai/{settings.azure_deployment_name}"
+        # Prefer AI/ML API when configured.
+        if (settings.aiml_api_key or "").strip():
             params: dict = {
-                "model": model_id,
-                "api_key": settings.azure_api_key,
-                "api_base": api_base,
+                "model": f"openai/{settings.aiml_model_default}",
+                "api_key": settings.aiml_api_key,
+                "api_base": settings.aiml_api_base,
             }
         else:
-            model_id = f"azure/{settings.azure_deployment_name}"
-            params = {
-                "model": model_id,
-                "api_key": settings.azure_api_key,
-                "api_base": api_base,
-                "api_version": settings.azure_api_version,
-            }
-        if not settings.azure_deployment_name or not settings.azure_api_key:
-            return ""
+            api_base = settings.azure_api_base or ""
+            if "/openai/v1" in api_base:
+                params = {
+                    "model": f"openai/{settings.azure_deployment_name}",
+                    "api_key": settings.azure_api_key,
+                    "api_base": api_base,
+                }
+            else:
+                params = {
+                    "model": f"azure/{settings.azure_deployment_name}",
+                    "api_key": settings.azure_api_key,
+                    "api_base": api_base,
+                    "api_version": settings.azure_api_version,
+                }
+            if not settings.azure_deployment_name or not settings.azure_api_key:
+                return ""
         resp = await litellm.acompletion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.4,
