@@ -1,0 +1,14 @@
+{
+  "name": "Typecheck frontend on save",
+  "version": "1.0.0",
+  "description": "Run tsc --noEmit on any TS/TSX edit so type errors surface immediately",
+  "when": {
+    "type": "fileEdited",
+    "patterns": ["frontend/**/*.ts", "frontend/**/*.tsx"]
+  },
+  "then": {
+    "type": "runCommand",
+    "command": "cd frontend && npm run typecheck",
+    "timeout": 60000
+  }
+}

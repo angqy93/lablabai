@@ -1,0 +1,14 @@
+{
+  "name": "Review SPEC.yaml edits",
+  "version": "1.0.0",
+  "description": "SPEC.yaml and SPEC_DEPLOYMENT.yaml are the source of truth. Confirm before writes.",
+  "when": {
+    "type": "preToolUse",
+    "toolTypes": ["write", "edit"],
+    "filePatterns": ["SPEC.yaml", "SPEC_DEPLOYMENT.yaml"]
+  },
+  "then": {
+    "type": "askAgent",
+    "prompt": "This edit touches a source-of-truth spec. Verify: (1) the corresponding code change ships in the same commit, (2) a changelog entry is added at the top of the changelog: block, (3) any shipped section uses past tense ('SHIPPED on YYYY-MM-DD') with a verifiable artifact (commit SHA, deploy URL, table name). If any of these are missing, stop and ask for them."
+  }
+}
