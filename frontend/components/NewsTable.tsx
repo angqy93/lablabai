@@ -47,6 +47,13 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
   // Cache of prefetched news per lens — populated in background on mount.
   const prefetchCache = useRef<Partial<Record<Tab, NewsResponse>>>({});
 
+  // Clear stale items the instant company changes so the user never sees the
+  // previous company's news while the new snapshot is in flight.
+  useEffect(() => {
+    setData(null);
+    setLoadingMore(false);
+  }, [companyName]);
+
   // Seed prefetch cache from snapshot intelligence data (instant, no API call).
   useEffect(() => {
     prefetchCache.current = {};
@@ -115,7 +122,10 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
   // Switch tab: use prefetch/snapshot cache if ready, otherwise fetch on demand.
   useEffect(() => {
     const cached = prefetchCache.current[tab];
-    if (cached) {
+    // Guard: only trust a cache hit when it belongs to the current company.
+    // Prevents the previous company's items from flashing in if the seeding
+    // effect hasn't re-run yet.
+    if (cached && cached.company_name === companyName) {
       setData(cached);
       setLoading(false);
       return;

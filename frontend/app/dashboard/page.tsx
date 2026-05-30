@@ -227,12 +227,11 @@ function DashboardContent() {
             counts: res.intelligence_counts ?? null,
             tone: res.intelligence_tone ?? null,
           };
-          if (res.intelligence) {
-            setSnapshotIntelligence(res.intelligence);
-          }
-          if (res.intelligence_tone) {
-            setSnapshotTone(res.intelligence_tone);
-          }
+          // Always reset these on primary switch so a peer/primary whose
+          // snapshot lacks `intelligence` doesn't inherit the previous
+          // company's items. Matches the peer-view branch below.
+          setSnapshotIntelligence(res.intelligence ?? null);
+          setSnapshotTone(res.intelligence_tone ?? null);
           if (res.intelligence_counts) {
             setSnapshotCounts(res.intelligence_counts);
           } else {
