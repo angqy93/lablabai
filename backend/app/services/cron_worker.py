@@ -50,16 +50,37 @@ async def _due_schedules(session: AsyncSession) -> list[tuple[ScheduleConfig, Co
 async def _latest_picker_selection(
     session: AsyncSession, primary_id: int
 ) -> dict | None:
-    """Read the most recent Scan's picker_selection for this primary."""
-    row = (
+    """Read the most recent NON-EMPTY picker_selection for this primary.
+
+    Walks the scan history newest-first and returns the first non-null,
+    non-empty selection found. Skips scans where the user typed a name
+    without picking peers (picker_selection=NULL) or where the row was
+    written by a script path that doesn't persist picker_selection.
+
+    Falling back through the history matters because admin-triggered
+    or partially-completed scans can leave NULL picker rows ahead of
+    the most recent real user-picked scan, and we don't want the cron
+    to lose the user's curation just because of a recent NULL row.
+    """
+    rows = (
         await session.execute(
             select(Scan.picker_selection)
             .where(Scan.primary_id == primary_id)
             .order_by(Scan.started_at.desc())
-            .limit(1)
+            .limit(20)
         )
-    ).first()
-    return row[0] if row else None
+    ).all()
+    for (picker,) in rows:
+        if not picker:
+            continue
+        # Treat all-empty buckets as "no selection".
+        if not any(
+            (picker.get(k) or [])
+            for k in ("competitors", "customers", "suppliers", "adjacent")
+        ):
+            continue
+        return picker
+    return None
 
 
 async def _build_scan_request(
