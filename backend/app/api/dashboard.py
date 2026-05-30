@@ -620,9 +620,16 @@ async def get_dashboard(
     if scan_id is not None:
         stmt = stmt.where(DashboardSnapshot.scan_id == scan_id)
     elif parsed_date is not None:
-        stmt = stmt.where(DashboardSnapshot.scan_date == parsed_date)
+        # Multiple scans on the same date are possible (manual + cron, or two
+        # cron fires). Pick the most recently built so the dashboard reflects
+        # the latest data, not whichever row Postgres happens to return first.
+        stmt = stmt.where(DashboardSnapshot.scan_date == parsed_date).order_by(
+            desc(DashboardSnapshot.built_at)
+        )
     else:
-        stmt = stmt.order_by(desc(DashboardSnapshot.scan_date)).limit(1)
+        stmt = stmt.order_by(
+            desc(DashboardSnapshot.scan_date), desc(DashboardSnapshot.built_at)
+        )
 
     snap = (await session.execute(stmt.limit(1))).scalar_one_or_none()
     if snap is not None:
