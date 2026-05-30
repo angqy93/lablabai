@@ -28,7 +28,6 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
 from app.agents.agent import (
-    MODEL,
     analyst_agent,
     coordinator_agent,
     ecosystem_agent,

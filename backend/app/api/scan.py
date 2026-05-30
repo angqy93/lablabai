@@ -136,8 +136,14 @@ async def _enforce_rate_limit(request: Request) -> None:
 
 
 @router.post("/scan")
-async def trigger_scan(req: ScanRequest, request: Request):
+async def trigger_scan(req: ScanRequest, request: Request = None):  # type: ignore[assignment]
     """Full scan pipeline with SSE streaming.
+
+    `request` is optional so the in-process cron worker can call this
+    function directly without manufacturing a FastAPI Request object.
+    The rate-limit check is the only thing that needs request.client,
+    so we skip it when there's no request — cron-fired scans are
+    always trusted.
 
     SSE events:
       ecosystem       — {primary_company, competitors, ...}
@@ -153,8 +159,10 @@ async def trigger_scan(req: ScanRequest, request: Request):
     """
 
     # M3: per-IP sliding-window throttle. Raises 429 before the session
-    # is opened. No-op when settings.rate_limit_scans_per_minute = 0.
-    await _enforce_rate_limit(request)
+    # is opened. No-op when settings.rate_limit_scans_per_minute = 0 or
+    # when called without an HTTP request (cron path).
+    if request is not None:
+        await _enforce_rate_limit(request)
 
     # L5a: lift the session out of stream() so safe_stream's finally
     # block can close it even when the inner generator is cancelled mid
