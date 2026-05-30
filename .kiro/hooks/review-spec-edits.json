@@ -5,7 +5,7 @@
   "when": {
     "type": "preToolUse",
     "toolTypes": ["write", "edit"],
-    "filePatterns": ["SPEC.yaml", "SPEC_DEPLOYMENT.yaml"]
+    "filePatterns": ["spec/SPEC.yaml", "spec/SPEC_DEPLOYMENT.yaml"]
   },
   "then": {
     "type": "askAgent",

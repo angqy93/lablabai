@@ -1,5 +1,5 @@
 # ConstraintAlpha backend — production Dockerfile
-# Built via `az acr build` (see SPEC_DEPLOYMENT.yaml build_strategy).
+# Built via `az acr build` (see spec/SPEC_DEPLOYMENT.yaml build_strategy).
 # Two-stage: builder installs deps into a virtualenv, runtime image
 # carries only Python + the venv + our source.
 

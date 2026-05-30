@@ -1,4 +1,4 @@
-# .dockerignore — enforces the SPEC_DEPLOYMENT.yaml image_payload whitelist.
+# .dockerignore — enforces the spec/SPEC_DEPLOYMENT.yaml image_payload whitelist.
 # Goal: keep the build context under 5 MB so `az acr build` uploads fast.
 #
 # RULE OF THUMB: if a path is not strictly required to run the FastAPI app

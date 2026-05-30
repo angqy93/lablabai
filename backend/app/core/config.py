@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     aiml_model_default: str = "gpt-4o-mini"
     # Per-agent model overrides. Empty string falls through to default.
     # Capability-justified mix (2026-05-30). Each pick has a single
-    # justification — see PR description / SPEC.yaml for rationale.
+    # justification — see PR description / spec/SPEC.yaml for rationale.
     #
     #   ecosystem      sonnet     — corporate taxonomy accuracy on rare call
     #   analyst        gemini-2.5 — JSON reliability + signal nuance, 5x/scan

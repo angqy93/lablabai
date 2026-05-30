@@ -81,7 +81,7 @@ fileMatchPattern: 'frontend/**/*.{ts,tsx}'
 - The `MasterBrief` component is gated by `has_brief` in
   `app/dashboard/page.tsx`. Empty-state handling inside the component
   is already graceful; the gate should be permissive (any non-empty
-  field renders the brief) — see prior discussion in `HANDOFF.md`.
+  field renders the brief) — see prior discussion in `spec/HANDOFF.md`.
 
 ## Build & deploy
 

@@ -72,9 +72,6 @@ _NARRATIVE_MODEL = _build_model(settings.aiml_model_narrative)
 # not in the cron pipeline. Routed through the default model for parity.
 _RECOMMENDATION_MODEL = _build_model(settings.aiml_model_default)
 
-# Legacy single-model alias retained for any external imports of MODEL.
-MODEL = _ANALYST_MODEL
-
 # ---------------------------------------------------------------------------
 # Ecosystem Agent — supply chain identification
 # ---------------------------------------------------------------------------

@@ -9,6 +9,12 @@
 .deploy_secrets_*
 .ca_show.json
 
+# Local debug / scratch files (logs, one-shot SQL scripts, etc).
+# Anything prefixed with underscore at the repo root or under backend/ is
+# treated as scratch and excluded.
+/_*
+backend/_*
+
 # OS
 .DS_Store
 Thumbs.db

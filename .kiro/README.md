@@ -5,8 +5,8 @@ It is read by Kiro at session start and applied across all interactions
 in this workspace.
 
 Claude Code and other assistants do not read this directory directly, but
-the steering content here mirrors what they read from `SPEC.yaml`,
-`GUARDRAIL.md`, and `HANDOFF.md`. Keep them in sync.
+the steering content here mirrors what they read from `spec/SPEC.yaml`,
+`spec/GUARDRAIL.md`, and `spec/HANDOFF.md`. Keep them in sync.
 
 ## Layout
 
@@ -21,7 +21,7 @@ the steering content here mirrors what they read from `SPEC.yaml`,
 │   └── deployment.md               manual (reference with #[[file:...]])
 ├── hooks/                          Event-driven automation
 │   ├── typecheck-frontend-on-save.json    — runs `npm run typecheck` on TS/TSX edit
-│   ├── review-spec-edits.json             — asks for confirmation before SPEC.yaml writes
+│   ├── review-spec-edits.json             — asks for confirmation before spec/SPEC.yaml writes
 │   └── guard-secrets-and-env.json         — blocks committing live secrets
 └── settings/
     └── mcp.json                    Project-level MCP servers (currently none)

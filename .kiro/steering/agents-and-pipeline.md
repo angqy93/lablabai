@@ -18,7 +18,7 @@ fileMatchPattern: 'backend/app/{agents,services}/**/*.py'
 | 7 | `narrative_agent` | Per-company opportunity / risk / news cards | Always |
 | — | `recommendation_agent` | Per-company BUY/HOLD/AVOID verdict | **Not in cron** — only admin endpoint |
 
-If you add an agent: update this table, update `SPEC.yaml`, update the
+If you add an agent: update this table, update `spec/SPEC.yaml`, update the
 pipeline call site, and add a changelog entry.
 
 ## Lens taxonomy (5 lenses since v0.10.2)
@@ -70,7 +70,7 @@ Both layers feed `bright_data.execute_queries()`.
   `MAX_NEWS_AGE_DAYS` filter — this is a known issue. See
   `news_ranker.py:368`.
 - Per-lens age cutoffs are under discussion; see open follow-ups in
-  `SPEC.yaml`.
+  `spec/SPEC.yaml`.
 
 ## Persistence contract
 
@@ -96,4 +96,4 @@ runtime join.
 
 When adding a new event type: emit via `_sse(name, payload)`, update
 the frontend `lib/sse.ts` parser, and document the event in
-`SPEC.yaml`'s scan-event taxonomy.
+`spec/SPEC.yaml`'s scan-event taxonomy.

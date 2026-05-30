@@ -12,15 +12,18 @@ opportunity / risk narratives, bottlenecks, and read-across exposures.
 
 ## Source of truth
 
-- **`SPEC.yaml`** at the repo root — single source of truth for product
-  scope, db schema, agent prompts, shipped versions. **Read this before
-  starting any task.**
-- **`SPEC_DEPLOYMENT.yaml`** — single source of truth for deployment
-  infra (Azure Container Apps + Vercel + Neon). Read before any deploy
-  work.
-- **`GUARDRAIL.md`** — the project's house rules (do / don't).
-- **`HANDOFF.md`** — cross-session memory; what shipped, what's pending.
-- **`DEPLOYMENT_LIVE.md`** — live URLs + ops commands.
+- **`spec/SPEC.yaml`** — single source of truth for product scope, db
+  schema, agent prompts, shipped versions. **Read this before starting
+  any task.**
+- **`spec/SPEC_DEPLOYMENT.yaml`** — single source of truth for
+  deployment infra (Azure Container Apps + Vercel + Neon). Read before
+  any deploy work.
+- **`spec/GUARDRAIL.md`** — the project's house rules (do / don't).
+- **`spec/HANDOFF.md`** — cross-session memory; what shipped, what's
+  pending.
+- **`spec/DEPLOYMENT_LIVE.md`** — live URLs + ops commands.
+- **`spec/README.md`** — index of every doc under `spec/` with the
+  intended read order.
 
 If reality drifts from these files, **update the file in the same commit**
 that changed reality.

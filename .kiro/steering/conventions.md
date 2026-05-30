@@ -46,7 +46,7 @@ These rules apply to every contribution, regardless of language.
 
 Before making non-trivial changes:
 
-1. Read the relevant section of `SPEC.yaml` / `SPEC_DEPLOYMENT.yaml`.
+1. Read the relevant section of `spec/SPEC.yaml` / `spec/SPEC_DEPLOYMENT.yaml`.
 2. If the change shifts shipped behavior, update the spec block in the
    **same commit** that ships the code change.
 3. Add a changelog entry at the top of the spec's `changelog:` block.

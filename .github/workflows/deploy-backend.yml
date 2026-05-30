@@ -1,7 +1,7 @@
 # Deploy backend to Azure Container Apps.
 # Trigger: push to master that touches backend/.
 #
-# Wired up 2026-05-29 — see SPEC_DEPLOYMENT.yaml d11_shipped for full
+# Wired up 2026-05-29 — see spec/SPEC_DEPLOYMENT.yaml d11_shipped for full
 # setup history (SP identity, role assignments, secret rotation date).
 #
 # To re-create the SP from scratch (e.g. after losing it):

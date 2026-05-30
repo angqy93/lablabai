@@ -1,7 +1,7 @@
 """SQLModel tables for ConstraintAlpha.
 
 Hybrid schema: normalized for company + ecosystem; JSONB for scan analytics.
-See SPEC.yaml > db_schema.
+See spec/SPEC.yaml > db_schema.
 """
 
 from __future__ import annotations

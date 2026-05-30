@@ -49,7 +49,7 @@ fileMatchPattern: 'backend/**/*.py'
   carefully-versioned prompt, and `tools=[]`.
 - Model wiring: `MODEL = LiteLlm(...)` is built in module scope from
   `settings.azure_*` config. Don't override per-agent.
-- When adding a new agent, also update `SPEC.yaml`'s agent section and
+- When adding a new agent, also update `spec/SPEC.yaml`'s agent section and
   the pipeline call site (`app/services/pipeline.py` or
   `app/api/scan.py`).
 - LLM output must be parsed via `_parse_json()` — never `json.loads()`
@@ -89,7 +89,7 @@ fileMatchPattern: 'backend/**/*.py'
 
 - Pytest with `pytest-asyncio`. Mark async tests `@pytest.mark.asyncio`.
 - Integration tests hit the real Neon DB; don't mock the database.
-  The project was burned by mock/real divergence — see `GUARDRAIL.md`.
+  The project was burned by mock/real divergence — see `spec/GUARDRAIL.md`.
 
 ## Common gotchas
 

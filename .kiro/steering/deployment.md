@@ -4,8 +4,8 @@ inclusion: manual
 
 # Deployment procedures (reference with #[[file:.kiro/steering/deployment.md]])
 
-For the live deployment spec, see `SPEC_DEPLOYMENT.yaml`.
-For URLs, secrets, and ops commands, see `DEPLOYMENT_LIVE.md`.
+For the live deployment spec, see `spec/SPEC_DEPLOYMENT.yaml`.
+For URLs, secrets, and ops commands, see `spec/DEPLOYMENT_LIVE.md`.
 
 ## At a glance
 
@@ -89,5 +89,5 @@ for the workflows to run:
 
 ## Spec to update on every deploy change
 
-`SPEC_DEPLOYMENT.yaml` — bump `meta.version`, add a `changelog` entry
+`spec/SPEC_DEPLOYMENT.yaml` — bump `meta.version`, add a `changelog` entry
 at the top, populate / update `d<N>_shipped` blocks.
