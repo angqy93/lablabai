@@ -102,6 +102,9 @@ function DashboardContent() {
   // the prefetch fills the cache.
   const peerCacheRef = useRef<Map<string, PeerCacheEntry>>(new Map());
   const [cacheVersion, setCacheVersion] = useState(0);
+  // Bumps on every switchTo() so NewsTable's key changes on repeated
+  // navigation even when activeName ends up the same string.
+  const [navVersion, setNavVersion] = useState(0);
   // True while the background prefetch is in flight. Currently unused
   // for UI but handy if we ever want a "preloading peers…" indicator.
   const prefetchingRef = useRef(false);
@@ -185,11 +188,13 @@ function DashboardContent() {
             contradictions: res.brief.contradictions ?? [],
             corroborations: res.brief.corroborations ?? [],
             scan_completed_at: res.scan?.completed_at ?? null,
-            has_brief:
-              (res.brief.bottlenecks?.length ?? 0) > 0 ||
-              (res.brief.key_risks?.length ?? 0) > 0 ||
-              (res.brief.key_opportunities?.length ?? 0) > 0 ||
-              !!res.brief.headline,
+            // Show the MasterBrief band whenever a brief object exists in
+            // the snapshot, even if its fields are empty. A scan where
+            // the coordinator returned no content should still render the
+            // band (with empty-state columns inside) so the user sees the
+            // scan completed and isn't left wondering whether the page
+            // broke. The component handles empty columns gracefully.
+            has_brief: true,
           });
         }
         if (res.summary_cards) {
@@ -734,6 +739,11 @@ function DashboardContent() {
     if (name !== primaryName) q.set("active", name);
     if (dateParam) q.set("date", dateParam);
     router.replace(`/dashboard?${q.toString()}`);
+    // Force a NewsTable remount even when the same name is selected
+    // twice in a row (e.g. peer A -> peer B -> peer A). router.replace
+    // to an unchanged URL is a no-op, so we need our own version
+    // counter to invalidate the key.
+    setNavVersion((v) => v + 1);
   }
 
   // J5: DatePicker callback — updates ?date= in the URL so a fresh snapshot
@@ -905,12 +915,14 @@ function DashboardContent() {
             )}
             <SummaryCards data={summary} />
             <div className="mt-6">
-              {/* key={activeName} forces a fresh NewsTable on every company
-                  switch. Internal prefetchCache, in-flight fetches, and tab
-                  state can't leak across companies because React unmounts
-                  the previous instance entirely. */}
+              {/* key combines activeName + navVersion so NewsTable
+                  remounts on every navigation event, including A->B->A
+                  bounces where the name happens to repeat. Internal
+                  prefetchCache, in-flight fetches, and tab state can't
+                  leak across companies because React unmounts the
+                  previous instance entirely. */}
               <NewsTable
-                key={activeName}
+                key={`${activeName}-${navVersion}`}
                 companyName={activeName}
                 ticker={news.ticker}
                 initialCounts={snapshotCounts ?? undefined}
