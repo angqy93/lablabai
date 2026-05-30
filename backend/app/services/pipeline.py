@@ -80,7 +80,7 @@ _USER = "default_user"
 
 LLM_TIMEOUT = 120  # seconds per LLM call
 MAX_FOLLOWUP_ROUNDS = 2
-CONFIDENCE_THRESHOLD = 0.55
+CONFIDENCE_THRESHOLD = 0.45  # was 0.55 — mini model scores conservatively
 
 
 # ---------------------------------------------------------------------------
@@ -611,6 +611,11 @@ async def extract_signals_for_company(scrape_data: dict) -> dict:
                 pass
             _dbg_scan(_sig_file, existing + "\n".join(summary_lines))
 
+        total_sigs = sum(len(l.get("signals", [])) for l in filtered.get("lenses", []))
+        logger.info(
+            "Analyst: %d signals for %s (threshold=%.2f)",
+            total_sigs, company_name, CONFIDENCE_THRESHOLD,
+        )
         return filtered
 
     return {

@@ -21,12 +21,25 @@ from urllib.parse import urlparse
 logger = logging.getLogger(__name__)
 
 
-# Phase 22.1: hard age cutoff. Older items are dropped regardless of score
-# because Google's tbs=qdr:* is soft and lens time_ranges of "w"/"m" widen
-# the window further. Items with no parseable date keep their existing
-# mid-tier _recency_weight treatment — dropping them would lose legitimate
-# fresh articles whose SERP date string didn't parse.
-MAX_NEWS_AGE_DAYS = 7
+# Per-lens age cutoffs. Each lens has a different publication rhythm:
+#   news        → wire-service cadence, only care about past 24h
+#   social      → Dataset API returns week-old posts anyway
+#   industry    → analyst pieces publish weekly (SeekingAlpha, SemiAnalysis)
+#   fundamentals→ earnings PRs are quarterly
+#   context     → macro/policy PRs publish monthly
+# Items with NULL published_at are DROPPED (Fix N6) — trafilatura now extracts
+# dates from HTML so legitimate articles have dates; undated items are quote
+# pages, landing pages, or other non-article content.
+MAX_AGE_DAYS_BY_LENS: dict[str, int] = {
+    "social":       7,
+    "news":         1,
+    "industry":     14,
+    "fundamentals": 90,
+    "context":      30,
+}
+DEFAULT_MAX_AGE_DAYS = 7
+# Keep for backward compat with any external callers.
+MAX_NEWS_AGE_DAYS = DEFAULT_MAX_AGE_DAYS
 
 
 # R3: legacy → canonical 5-lens mapping. Inline to avoid a circular import
@@ -76,25 +89,34 @@ _AGE_RE = re.compile(
 def _parse_relative_age(s: str | None) -> datetime | None:
     if not s:
         return None
+    # Relative strings: "3 hours ago", "2 days ago", etc.
     m = _AGE_RE.search(s)
-    if not m:
-        return None
-    n = int(m.group(1))
-    unit = m.group(2).lower()
-    delta = {
-        "minute": timedelta(minutes=n),
-        "hour":   timedelta(hours=n),
-        "day":    timedelta(days=n),
-        "week":   timedelta(weeks=n),
-        "month":  timedelta(days=30 * n),
-        "year":   timedelta(days=365 * n),
-    }[unit]
-    return datetime.now(timezone.utc) - delta
+    if m:
+        n = int(m.group(1))
+        unit = m.group(2).lower()
+        delta = {
+            "minute": timedelta(minutes=n),
+            "hour":   timedelta(hours=n),
+            "day":    timedelta(days=n),
+            "week":   timedelta(weeks=n),
+            "month":  timedelta(days=30 * n),
+            "year":   timedelta(days=365 * n),
+        }[unit]
+        return datetime.now(timezone.utc) - delta
+    # ISO 8601 timestamps from Dataset APIs (e.g. "2026-05-26T14:37:54.545Z")
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        pass
+    return None
 
 
 def _recency_weight(published_at: datetime | None) -> float:
     if not published_at:
         return 0.5
+    # DB rows come back as timezone-naive; treat as UTC.
+    if published_at.tzinfo is None:
+        published_at = published_at.replace(tzinfo=timezone.utc)
     age = datetime.now(timezone.utc) - published_at
     if age <= timedelta(days=1):
         return 1.0
@@ -123,6 +145,8 @@ def _age_label(published_at: datetime | None, raw: str | None = None) -> str:
     if not published_at:
         cleaned = "".join(ch for ch in (raw or "") if ch.isascii() and ch.isprintable()).strip()
         return cleaned or "—"
+    if published_at.tzinfo is None:
+        published_at = published_at.replace(tzinfo=timezone.utc)
     age = datetime.now(timezone.utc) - published_at
     minutes = int(age.total_seconds() // 60)
     if minutes < 60:
@@ -350,6 +374,16 @@ def rank_news(
         if s.get("headline")
     ]
 
+    # URL → direction map built from analyst source_urls. When the AI cites
+    # a specific Reddit/X URL in a signal, that URL's NewsItem inherits the
+    # signal's direction directly — no keyword heuristics needed.
+    _url_signal_dir: dict[str, str] = {}
+    for s in extracted_signals:
+        sig_dir = s.get("direction") or "neutral"
+        for src_url in (s.get("source_urls") or []):
+            if src_url and src_url not in _url_signal_dir:
+                _url_signal_dir[src_url] = sig_dir
+
     all_items: list[dict[str, Any]] = []
     for r in raw_results:
         items = _extract_from_raw_content(
@@ -359,14 +393,33 @@ def rank_news(
         )
         all_items.extend(items)
 
-    # Phase 22.1: hard age cutoff before scoring. Drops items with a known
-    # date older than MAX_NEWS_AGE_DAYS. Items with no parseable date pass
-    # through (recency_weight handles them at 0.5).
-    cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_NEWS_AGE_DAYS)
-    all_items = [
-        it for it in all_items
-        if it.get("published_at") is None or it["published_at"] >= cutoff
-    ]
+    # Per-lens age cutoff + NULL-date gate.
+    # Items with no published_at are dropped (Fix N6) — trafilatura now
+    # extracts dates from article HTML so undated items are non-article
+    # pages (quote pages, homepages) that shouldn't be in Intelligence.
+    now = datetime.now(timezone.utc)
+
+    def _within_window(it: dict) -> bool:
+        pub = it.get("published_at")
+        if pub is None:
+            return False  # drop NULL-dated items
+        # Normalize to timezone-aware UTC. DB rows come back as naive datetimes;
+        # _parse_relative_age() returns aware ones. Treat naive as UTC.
+        if isinstance(pub, str):
+            try:
+                pub = datetime.fromisoformat(pub.replace("Z", "+00:00"))
+            except (ValueError, AttributeError):
+                return False
+        if isinstance(pub, datetime):
+            if pub.tzinfo is None:
+                pub = pub.replace(tzinfo=timezone.utc)
+        else:
+            return False
+        lens = _normalise_lens_id_safe(it.get("lens_id") or "")
+        max_days = MAX_AGE_DAYS_BY_LENS.get(lens, DEFAULT_MAX_AGE_DAYS)
+        return pub >= now - timedelta(days=max_days)
+
+    all_items = [it for it in all_items if _within_window(it)]
 
     # Score + dedupe
     seen: set[str] = set()
@@ -416,6 +469,17 @@ def rank_news(
         # Social items get tighter signal-link gate (overlap=1 is too noisy).
         if source_class == "social" and matched_sig and bonus < 1.15:
             direction = "neutral"
+        # URL-based signal propagation: if this item's URL was cited in an
+        # analyst signal's source_urls, use that signal's direction directly
+        # instead of keyword heuristics. This lets the AI agent's nuanced
+        # judgment (engagement + content) propagate to the NewsItem row.
+        if url in _url_signal_dir:
+            direction = _url_signal_dir[url]
+        # For news/analyst items with no signal match, apply lexicon classification
+        # to the headline. News headlines are factual and classifiable without
+        # engagement data ("Jim Cramer says Nvidia is a clear winner" → positive).
+        elif direction == "neutral" and source_class in ("news", "analyst"):
+            direction = _classify_social_tone(title)
 
         if direction_filter and direction != direction_filter:
             continue
@@ -451,6 +515,10 @@ _BULLISH_WORDS = {
     "outperforms", "$1t", "trillion", "record high", "moon", "moonshot",
     "breakout", "strong", "stronger", "boom", "winning", "win", "wins",
     "skyrocket", "soared", "jump", "jumps", "surged", "rally",
+    # Analyst language that signals bullish view
+    "raised", "raises", "raise", "price target", "top pick",
+    "overweight", "accumulate", "positive catalyst", "upside",
+    "opportunity", "growth", "recovery", "rebound", "bottomed",
 }
 _BEARISH_WORDS = {
     "plunge", "plunges", "plunging", "crash", "crashes", "tank", "tanks",

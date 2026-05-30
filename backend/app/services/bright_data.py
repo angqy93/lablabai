@@ -30,6 +30,13 @@ from app.services.query_gen import SOURCE_WEIGHTS
 
 logger = logging.getLogger(__name__)
 
+# trafilatura's metadata extractor logs WARNING for malformed JSON-LD blocks
+# (e.g. sites that put None where an iterable is expected). These are
+# non-fatal — trafilatura catches the error internally and returns None.
+# Suppress at ERROR level so they don't pollute scan logs.
+logging.getLogger("trafilatura").setLevel(logging.ERROR)
+logging.getLogger("trafilatura.metadata").setLevel(logging.ERROR)
+
 # Debug output directory — set SCRAPE_DEBUG=1 env var to enable.
 # Files land in <project_root>/scrape_debug/
 _DEBUG_ENABLED = os.environ.get("SCRAPE_DEBUG", "0") not in ("0", "", "false", "False")
@@ -121,15 +128,29 @@ def _html_to_text(html: str, url: str = "") -> str:
 def _article_to_raw_content(html: str, url: str) -> str:
     """Wrap trafilatura-extracted text in the SERP JSON envelope format so
     _extract_from_raw_content() in news_ranker.py can parse it like a
-    SERP search result and produce NewsItem rows."""
+    SERP search result and produce NewsItem rows.
+
+    Uses trafilatura.extract_metadata() to extract the publish date from the
+    HTML (JSON-LD, OpenGraph, <time> tags) — no custom regex needed. The date
+    goes into the "date" field and is parsed by _parse_relative_age() which
+    already handles ISO timestamps.
+    """
     text = _html_to_text(html, url=url)
+    # Extract publish date via trafilatura's metadata parser
+    date_str = ""
+    try:
+        meta = trafilatura.extract_metadata(html, default_url=url or None)
+        if meta and meta.date:
+            date_str = meta.date  # ISO format: "2026-05-28" or "2026-05-28T14:32:00+00:00"
+    except Exception:
+        pass
     return json.dumps({
         "organic": [{
             "link": url,
             "title": text[:200],
             "description": text,
             "source": _domain(url),
-            "date": "",
+            "date": date_str,
         }]
     })
 
@@ -471,19 +492,73 @@ async def _dataset_fetch(dataset_id: str, urls: list[str]) -> list[dict]:
 
 
 def _tweet_to_raw_content(tweet: dict) -> str:
-    """Map a Bright Data X Dataset tweet object to a SERP JSON envelope."""
+    """Map a Bright Data X Dataset tweet object to a SERP JSON envelope.
+
+    Confirmed field names from Bright Data X Dataset API response:
+      description, date_posted, url, replies, reposts, likes, views,
+      followers, bookmarks, quotes, is_verified, verification_type,
+      user_posted (handle), name (display name), quoted_post (dict)
+
+    Engagement ratios help the analyst AI distinguish:
+      - Viral + endorsed: high likes/reposts, low replies → community agrees
+      - Viral + controversial: high replies vs low likes → debate/pushback
+      - High bookmarks: people saved for reference → high-value signal
+      - High quotes: heavily discussed/retweeted with commentary
+    """
     url = tweet.get("url", "")
     text = tweet.get("description") or ""
+    handle = tweet.get("user_posted") or ""
+    display_name = tweet.get("name") or handle
+    followers = tweet.get("followers") or 0
+    likes = tweet.get("likes") or 0
+    reposts = tweet.get("reposts") or 0
+    views = tweet.get("views") or 0
+    replies = tweet.get("replies") or 0
+    bookmarks = tweet.get("bookmarks") or 0
+    quotes = tweet.get("quotes") or 0
+    verified = tweet.get("is_verified") or False
+
+    # Engagement interpretation hint for the AI
+    # Likes-to-replies ratio > 10:1 → strongly endorsed
+    # < 2:1 → controversial / pushback
+    if replies > 0 and likes > 0:
+        ratio = likes / replies
+        if ratio >= 10:
+            reception = "strongly endorsed by community"
+        elif ratio >= 3:
+            reception = "generally positive reception"
+        elif ratio >= 1:
+            reception = "mixed reception"
+        else:
+            reception = "high controversy — replies exceed likes"
+    elif likes > 0:
+        reception = "positive, minimal controversy"
+    else:
+        reception = "early signal, low engagement so far"
+
     engagement = (
-        f"Likes: {tweet.get('likes', 0)}, Reposts: {tweet.get('reposts', 0)}, "
-        f"Views: {tweet.get('views', 0)}, Replies: {tweet.get('replies', 0)}"
+        f"[ENGAGEMENT] Likes: {likes:,} | Reposts: {reposts:,} | "
+        f"Replies: {replies:,} | Views: {views:,} | "
+        f"Bookmarks: {bookmarks:,} | Quotes: {quotes:,}\n"
+        f"[AUTHOR] @{handle} · {followers:,} followers"
+        + (" · ✓ verified" if verified else "")
+        + f"\n[RECEPTION] {reception}"
     )
-    full_text = f"{text}\n\n{engagement}".strip()
-    author = tweet.get("name") or tweet.get("user_posted") or ""
+
+    # Include quoted post content if it carries useful context
+    quoted = tweet.get("quoted_post") or {}
+    quoted_text = quoted.get("description") or ""
+    quoted_block = (
+        f"[QUOTED POST by @{quoted.get('profile_id', '')}] {quoted_text[:300]}"
+        if quoted_text and not quoted_text.startswith("https://t.co")
+        else ""
+    )
+
+    full_text = "\n".join(p for p in (text, engagement, quoted_block) if p)
     return json.dumps({
         "organic": [{
             "link": url,
-            "title": f"{author}: {text[:150]}".strip(": "),
+            "title": f"@{handle} ({display_name}): {text[:120]}".strip(": "),
             "description": full_text,
             "source": "x.com",
             "date": tweet.get("date_posted") or "",
@@ -492,15 +567,51 @@ def _tweet_to_raw_content(tweet: dict) -> str:
 
 
 def _reddit_post_to_raw_content(post: dict) -> str:
-    """Map a Bright Data Reddit Dataset post object to a SERP JSON envelope."""
+    """Map a Bright Data Reddit Dataset post object to a SERP JSON envelope.
+
+    Bright Data Reddit dataset fields (confirmed from raw API response):
+      - num_upvotes  (not 'score' or 'ups')
+      - num_comments
+      - community_name  (not 'subreddit')
+      - description  (post body / selftext)
+      - comments[]  (array with .comment, .num_upvotes, .user_commenting)
+
+    Includes post upvotes AND top comments with their upvote counts so the
+    analyst AI can reason about community consensus:
+      - Post title bullish + high upvotes + supportive comments → positive
+      - Post title bullish + comment pile-on with downvotes → more nuanced
+      - Community comments directly surface what investors/users actually think
+    """
     url = post.get("url", "")
     title = post.get("title") or ""
-    body = post.get("selftext") or post.get("description") or ""
+    body = post.get("description") or post.get("selftext") or post.get("content") or ""
+    upvotes = post.get("num_upvotes") or 0
+    num_comments = post.get("num_comments") or 0
+    subreddit = post.get("community_name") or post.get("subreddit") or ""
+
     engagement = (
-        f"Score: {post.get('score', 0)}, Comments: {post.get('num_comments', 0)}, "
-        f"Upvote ratio: {post.get('upvote_ratio', '')}"
+        f"[POST ENGAGEMENT] Upvotes: {upvotes:,} | Comments: {num_comments:,}"
+        + (f" | Subreddit: r/{subreddit}" if subreddit else "")
     )
-    full_text = "\n\n".join(p for p in (title, body, engagement) if p).strip()
+
+    # Include top comments (sorted by upvotes) so the AI sees community reaction
+    raw_comments = post.get("comments") or []
+    if isinstance(raw_comments, list) and raw_comments:
+        sorted_comments = sorted(
+            (c for c in raw_comments if isinstance(c, dict) and c.get("comment")),
+            key=lambda c: int(c.get("num_upvotes") or 0),
+            reverse=True,
+        )[:5]
+        comment_lines = ["[TOP COMMENTS]"]
+        for c in sorted_comments:
+            votes = int(c.get("num_upvotes") or 0)
+            text = (c.get("comment") or "").strip()[:200]
+            comment_lines.append(f"  [{votes:+d}] {text}")
+        community_block = "\n".join(comment_lines)
+    else:
+        community_block = ""
+
+    full_text = "\n".join(p for p in (title, body, engagement, community_block) if p)
     return json.dumps({
         "organic": [{
             "link": url,
@@ -643,8 +754,19 @@ async def _execute_query_inner(query: ScrapeQuery) -> list[ScrapeResult]:
         # Route social platform URLs to Dataset API instead of Web Unlocker.
         # (x.com / twitter.com / reddit.com are in PAYWALL_DOMAINS so they
         # would be skipped by the existing check — handle them first.)
-        x_urls = [u for u in article_urls if _domain(u) in _X_DOMAINS]
-        reddit_urls = [u for u in article_urls if _domain(u) in _REDDIT_DOMAINS]
+        #
+        # Only pass individual content URLs — the Dataset API returns 400 for
+        # profile/listing pages. Filter:
+        #   X:      must contain /status/  (tweet permalink)
+        #   Reddit: must contain /comments/ (post permalink), not /r/sub/new etc.
+        x_urls = [
+            u for u in article_urls
+            if _domain(u) in _X_DOMAINS and "/status/" in u
+        ]
+        reddit_urls = [
+            u for u in article_urls
+            if _domain(u) in _REDDIT_DOMAINS and "/comments/" in u
+        ]
         other_urls = [
             u for u in article_urls
             if _domain(u) not in _X_DOMAINS and _domain(u) not in _REDDIT_DOMAINS

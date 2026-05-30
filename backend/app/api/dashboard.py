@@ -286,7 +286,12 @@ async def get_news(
             "has_data": False,
         }
 
-    class_filter = _parse_classes(classes) or FACT_CLASSES
+    # When the caller asks for the social lens, widen the class_filter to
+    # include social items (reddit, x.com) which are excluded from FACT_CLASSES.
+    if lens in ("social", "sentiment") and classes is None:
+        class_filter = ("news", "analyst", "filing", "social", "jobs", "other")
+    else:
+        class_filter = _parse_classes(classes) or FACT_CLASSES
 
     # P1.2: read persisted news_items when available; P2.1: scope to scan_id
     # when caller asked for a specific historical snapshot.
@@ -330,8 +335,14 @@ async def get_news(
             stmt = stmt.where(NewsItem.scan_id == latest_scan_id)
     if max_age_days > 0:
         cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+        # Show items that are either undated (pass-through, recency score=0.5)
+        # or dated and within the window. Strict NOT NULL would silently hide
+        # items created before trafilatura date extraction was deployed.
         stmt = stmt.where(
-            or_(NewsItem.published_at.is_(None), NewsItem.published_at >= cutoff)
+            or_(
+                NewsItem.published_at.is_(None),
+                NewsItem.published_at >= cutoff,
+            )
         )
     if direction is not None:
         stmt = stmt.where(NewsItem.direction == direction)
@@ -418,9 +429,19 @@ async def get_news_counts(
     if latest is None:
         return {**counts, "total": 0, "by_lens": {"social": 0, "news": 0, "industry": 0, "fundamentals": 0, "context": 0}}
 
-    # Always scope to a specific scan so counts reflect exactly what the user
-    # sees — either the explicitly requested scan_id or the latest one.
-    effective_scan_id = scan_id if scan_id is not None else latest.scan_id
+    # Scope to the same scan that get_news() uses so counts match item lists.
+    # get_news() resolves scan_id via Scan.primary_id (the latest scan where
+    # the company was the PRIMARY), not via CompanyScan.scan_id (which may be
+    # a peer scan with 0 news items for this company).
+    if scan_id is not None:
+        effective_scan_id = scan_id
+    else:
+        effective_scan_id = (await session.execute(
+            select(Scan.id)
+            .where(Scan.primary_id == primary.id)
+            .order_by(desc(Scan.started_at))
+            .limit(1)
+        )).scalar_one_or_none() or latest.scan_id
     base_where = [
         NewsItem.company_id == primary.id,
         NewsItem.scan_id == effective_scan_id,
@@ -456,6 +477,32 @@ async def get_news_counts(
             lens_counts[canonical] += int(n or 0)
 
     counts["by_lens"] = lens_counts
+
+    # When the DB has 0 dated rows (pre-trafilatura scans), get_news() falls back
+    # to rank_news(raw_results). Mirror that fallback here so badge counts match
+    # what the Intelligence tab actually shows.
+    if counts["total"] == 0 and latest is not None:
+        from app.services.news_ranker import rank_news as _rank_news
+        fallback = _rank_news(
+            raw_results=latest.raw_results or [],
+            extracted_signals=latest.extracted_signals or [],
+            limit=500,
+            company_name=primary.name,
+        )
+        fb_cls: dict[str, int] = {k: 0 for k in counts if k != "total" and k != "by_lens"}
+        fb_lens: dict[str, int] = {k: 0 for k in lens_counts}
+        for it in fallback:
+            cls = it.get("source_class", "other")
+            if cls in fb_cls:
+                fb_cls[cls] += 1
+            lens = _LEGACY_LENS_MAP.get((it.get("lens_id") or "").lower())
+            if lens and lens in fb_lens:
+                fb_lens[lens] += 1
+        if sum(fb_cls.values()) > 0:
+            counts.update(fb_cls)
+            counts["total"] = sum(fb_cls.values())
+            counts["by_lens"] = fb_lens
+
     return counts
 
 

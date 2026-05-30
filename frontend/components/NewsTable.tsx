@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { FileDown } from "lucide-react";
+import { FileDown, ExternalLink } from "lucide-react";
 import { api } from "@/lib/api";
-import type { NewsCountsResponse, NewsResponse } from "@/lib/types";
+import type { NewsCountsResponse, NewsItem, NewsResponse } from "@/lib/types";
 import { LENS_OPTIONS, type CanonicalLensId } from "@/lib/lens-config";
 import { DirectionChip } from "./DirectionChip";
 import { getLensDisplay } from "@/lib/lens-config";
@@ -130,6 +130,8 @@ export function NewsTable({ companyName, ticker }: Props) {
         </div>
       ) : items.length === 0 ? (
         <EmptyHint text="No items found for this lens." />
+      ) : tab === "social" ? (
+        <SocialView items={items} />
       ) : (
         <ul className="flex flex-col">
           {items.map((it, idx) => (
@@ -215,6 +217,91 @@ function EmptyHint({ text }: { text: string }) {
   return (
     <div className="py-10 text-center text-sm" style={{ color: "var(--color-ink-muted)" }}>
       {text}
+    </div>
+  );
+}
+
+function SocialView({ items }: { items: NewsItem[] }) {
+  const bullish = items.filter((i) => i.direction === "positive").length;
+  const bearish = items.filter((i) => i.direction === "negative").length;
+  const neutral = items.filter((i) => i.direction === "neutral").length;
+  const total = items.length;
+
+  return (
+    <div>
+      {/* Tone breakdown */}
+      <div className="mb-5">
+        <div
+          className="text-[10px] font-semibold uppercase tracking-widest mb-2"
+          style={{ color: "var(--color-ink-muted)" }}
+        >
+          Tone Breakdown · {total} posts
+        </div>
+        <div className="flex gap-3">
+          {[
+            { label: "Bullish", count: bullish, color: "var(--color-bullish)" },
+            { label: "Bearish", count: bearish, color: "var(--color-bearish)" },
+            { label: "Neutral", count: neutral, color: "var(--color-ink-muted)" },
+          ].map(({ label, count, color }) => (
+            <div
+              key={label}
+              className="flex-1 rounded-lg p-3 text-center"
+              style={{ background: "var(--color-bg-card-alt)" }}
+            >
+              <div className="text-xl font-semibold" style={{ color }}>
+                {count}
+              </div>
+              <div className="text-[10px] uppercase tracking-wider mt-0.5" style={{ color: "var(--color-ink-muted)" }}>
+                {label} · {total > 0 ? Math.round((count / total) * 100) : 0}%
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Top discussions */}
+      <div
+        className="text-[10px] font-semibold uppercase tracking-widest mb-2"
+        style={{ color: "var(--color-ink-muted)" }}
+      >
+        Top Discussions
+      </div>
+      <ul className="flex flex-col divide-y" style={{ borderColor: "var(--color-border-soft)" }}>
+        {items.map((it) => {
+          const isReddit = it.url.includes("reddit.com");
+          const isX = it.url.includes("x.com") || it.url.includes("twitter.com");
+          const platform = isReddit ? "Reddit" : isX ? "X" : it.source;
+          return (
+            <li key={it.id} className="py-2.5 flex items-center gap-3">
+              <div
+                className="shrink-0 text-[9px] font-semibold uppercase tracking-wider w-14 text-right"
+                style={{ color: "var(--color-ink-muted)" }}
+              >
+                {platform}
+                {it.age_label ? (
+                  <div className="font-normal normal-case tracking-normal">{it.age_label}</div>
+                ) : null}
+              </div>
+              <a
+                href={it.url}
+                target="_blank"
+                rel="noreferrer"
+                className="flex-1 text-sm hover:underline min-w-0 truncate"
+                style={{ color: "var(--color-ink)" }}
+                title={it.headline}
+              >
+                {it.headline}
+              </a>
+              <div className="shrink-0 flex items-center gap-2">
+                <DirectionChip direction={it.direction} />
+                <a href={it.url} target="_blank" rel="noreferrer" style={{ color: "var(--color-ink-muted)" }}>
+                  <ExternalLink size={11} />
+                </a>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
     </div>
   );
 }

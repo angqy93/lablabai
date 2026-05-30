@@ -86,9 +86,12 @@ QUERY_TEMPLATES: dict[LensID, list[dict]] = {
         {"q": 'site:cnbc.com "{company}"', "src": SourceType.SERP_NEWS, "time_range": "d"},
     ],
     # ── INDUSTRY: production, pricing, market share, competition.
+    # SeekingAlpha publishes on analyst cadence (~weekly), not wire cadence —
+    # it belongs here under a 14-day window, not in news's 1-day window.
     LensID.INDUSTRY: [
         {"q": 'site:semianalysis.com "{company}"', "src": SourceType.SERP_WEB},
         {"q": 'site:trendforce.com "{company}"', "src": SourceType.SERP_WEB},
+        {"q": 'site:seekingalpha.com "{ticker}"', "src": SourceType.SERP_NEWS, "time_range": "w"},
     ],
     # ── FUNDAMENTALS: earnings, guidance, filings, stock data.
     LensID.FUNDAMENTALS: [
