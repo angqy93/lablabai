@@ -22,14 +22,25 @@ class Settings(BaseSettings):
     # Baseline model used when a per-agent override is not set.
     aiml_model_default: str = "gpt-4o-mini"
     # Per-agent model overrides. Empty string falls through to default.
-    # Defaults pick models verified to work on AI/ML API as of 2026-05-30.
-    aiml_model_ecosystem: str = "gpt-4o"
-    aiml_model_analyst: str = "gpt-4o-mini"
+    # Capability-justified mix (2026-05-30). Each pick has a single
+    # justification — see PR description / SPEC.yaml for rationale.
+    #
+    #   ecosystem      sonnet     — corporate taxonomy accuracy on rare call
+    #   analyst        gemini-2.5 — JSON reliability + signal nuance, 5x/scan
+    #   followup       haiku      — Claude judgment at cheap tier
+    #   coordinator    sonnet     — top-tier cross-source synthesis (the brain)
+    #   verification   ds-reasoner — cross-model adversarial CoT review
+    #   propagation    gpt-4o     — multi-hop reasoning + corporate knowledge
+    #   narrative      haiku      — Claude voice for research notes, cheap tier
+    #
+    # 4 providers active per scan (Anthropic, Google, DeepSeek, OpenAI).
+    aiml_model_ecosystem: str = "claude-sonnet-4-5"
+    aiml_model_analyst: str = "gemini-2.5-flash"
     aiml_model_followup: str = "claude-haiku-4-5"
     aiml_model_coordinator: str = "claude-sonnet-4-5"
-    aiml_model_verification: str = "claude-sonnet-4-5"
+    aiml_model_verification: str = "deepseek-reasoner"
     aiml_model_propagation: str = "gpt-4o"
-    aiml_model_narrative: str = "claude-sonnet-4-5"
+    aiml_model_narrative: str = "claude-haiku-4-5"
     database_url: str = ""
     cors_origins: str = "http://localhost:3000"
     admin_token: str = "dev-admin-token"  # override in .env for non-dev
