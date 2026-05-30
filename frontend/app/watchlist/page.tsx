@@ -19,6 +19,9 @@ import { EmptyState } from "@/components/EmptyState";
 
 const POLL_MS = 15_000;
 const KL_TZ = "Asia/Kuala_Lumpur";
+// Mirror of backend settings.max_watchlist_size. Kept hardcoded here so
+// the UI shows the limit even before the user tries to exceed it.
+const WATCHLIST_LIMIT = 6;
 
 function ago(iso: string | null): string {
   if (!iso) return "—";
@@ -158,6 +161,13 @@ export default function WatchlistPage() {
             them up at the time shown on each card. Click a tile to open the
             dashboard.
           </p>
+          <p
+            className="text-xs mt-2 max-w-2xl"
+            style={{ color: "var(--color-ink-muted)" }}
+          >
+            Capped at {WATCHLIST_LIMIT} companies during the demo to keep
+            our Bright Data and LLM credits inside the demo budget.
+          </p>
         </div>
         <div
           className="text-right text-xs flex flex-col gap-1"
@@ -166,9 +176,15 @@ export default function WatchlistPage() {
           <div>
             <span
               className="font-semibold tabular-nums"
-              style={{ color: "var(--color-ink)" }}
+              title={`Demo capacity: up to ${WATCHLIST_LIMIT} companies`}
+              style={{
+                color:
+                  total >= WATCHLIST_LIMIT
+                    ? "var(--color-bearish)"
+                    : "var(--color-ink)",
+              }}
             >
-              {total}
+              {total}/{WATCHLIST_LIMIT}
             </span>{" "}
             {total === 1 ? "company" : "companies"} ·{" "}
             <span
