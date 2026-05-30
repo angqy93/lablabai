@@ -1,10 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { FileDown, ExternalLink } from "lucide-react";
 import { api } from "@/lib/api";
 import type { NewsCountsResponse, NewsItem, NewsResponse } from "@/lib/types";
-import { LENS_OPTIONS, type CanonicalLensId } from "@/lib/lens-config";
+import { type CanonicalLensId, LENS_OPTIONS } from "@/lib/lens-config";
 import { DirectionChip } from "./DirectionChip";
 import { getLensDisplay } from "@/lib/lens-config";
 
@@ -32,7 +32,7 @@ interface Props {
   initialTone?: Record<string, ToneBreakdown>;
 }
 
-export function NewsTable({ companyName, ticker, initialCounts, initialIntelligence, initialTone }: Props) {
+export function NewsTable({ companyName, ticker, initialCounts, initialTone }: Props) {
   const [tab, setTab] = useState<Tab>("news");
   // Per-lens visible-window target. Social shows everything from the start so
   // the tone breakdown is accurate without requiring a Show more click; other
@@ -42,11 +42,7 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
     fundamentals: PAGE_SIZE, context: PAGE_SIZE,
   });
   const [loadingMore, setLoadingMore] = useState(false);
-  const [data, setData] = useState<NewsResponse | null>(
-    initialIntelligence?.["news"]
-      ? { company_name: companyName, ticker, items: initialIntelligence["news"], has_data: true }
-      : null
-  );
+  const [data, setData] = useState<NewsResponse | null>(null);
   const [counts, setCounts] = useState<NewsCountsResponse | null>(
     initialCounts
       ? ({ by_lens: initialCounts, total: Object.values(initialCounts).reduce((a, b) => a + b, 0),
@@ -54,74 +50,8 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
       : null
   );
   const [loading, setLoading] = useState(false);
-  // Cache of prefetched news per lens — populated in background on mount.
-  const prefetchCache = useRef<Partial<Record<Tab, NewsResponse>>>({});
 
-  // Clear stale items the instant company changes so the user never sees the
-  // previous company's news while the new snapshot is in flight.
-  useEffect(() => {
-    setData(null);
-    setLoadingMore(false);
-  }, [companyName]);
-
-  // Seed prefetch cache from snapshot intelligence data (instant, no API call).
-  // Only seed when the bucket actually has items — empty arrays from stale
-  // snapshots (e.g. built before the lensid. fix) would otherwise short-circuit
-  // the on-demand fetch and the tab would show "No items found" even though
-  // the API has real rows to return.
-  useEffect(() => {
-    prefetchCache.current = {};
-    setVisibleByLens({
-      social: SOCIAL_LIMIT, news: PAGE_SIZE, industry: PAGE_SIZE,
-      fundamentals: PAGE_SIZE, context: PAGE_SIZE,
-    });
-    if (initialIntelligence) {
-      for (const [lens, items] of Object.entries(initialIntelligence)) {
-        if (items.length === 0) continue;
-        prefetchCache.current[lens as Tab] = {
-          company_name: companyName, ticker, items, has_data: true,
-        };
-      }
-    }
-  }, [companyName, initialIntelligence, ticker]);
-
-  // Prefetch remaining lenses not in snapshot, update badge counts from actual items.
-  useEffect(() => {
-    // Capture the company this effect was scheduled for. If company switches
-    // mid-fetch, any late response gets discarded instead of writing the wrong
-    // company's data into the cache. This is what made AMD's tab show
-    // Amazon's items during quick navigation.
-    const scopedCompany = companyName;
-    LENS_OPTIONS.forEach(({ id: lens }) => {
-      // Skip if already seeded from snapshot
-      if (prefetchCache.current[lens]) return;
-      api
-        .news(scopedCompany, { limit: _lensFetchLimit(lens), lens })
-        .then((r) => {
-          if (scopedCompany !== companyName) return;
-          prefetchCache.current[lens] = r;
-          if (r.items.length > 0) {
-            setCounts((prev) => {
-              if (!prev) return prev;
-              const currentCount = prev.by_lens?.[lens] ?? 0;
-              if (currentCount >= r.items.length) return prev;
-              const updatedByLens = {
-                social: 0, news: 0, industry: 0, fundamentals: 0, context: 0,
-                ...(prev.by_lens ?? {}),
-                [lens]: r.items.length,
-              };
-              return { ...prev, by_lens: updatedByLens };
-            });
-          }
-        })
-        .catch(() => {});
-    });
-  }, [companyName]);
-
-  // Fetch lens counts once per company — replaces snapshot-derived initial counts,
-  // but only if the API returns a non-zero total. If the DB has no rows yet (items
-  // are shown from the rank_news fallback) the API returns all-0 and we keep the
-  // snapshot-derived counts so the badges don't flash to 0.
+  // Fetch lens counts once per company.
   useEffect(() => {
     let cancelled = false;
     api
@@ -138,28 +68,24 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
     return () => {
       cancelled = true;
     };
-  }, [companyName]);
+  }, [companyName, initialCounts]);
 
-  // Switch tab: use prefetch/snapshot cache if ready, otherwise fetch on demand.
+  // Switch tab or company: always fetch fresh, never cache. Simpler than
+  // managing prefetch state across navigation and mechanically impossible
+  // to leak the previous company's items. The parent passes key={...} so
+  // this component remounts on company switch — no stale closures either.
   useEffect(() => {
-    const cached = prefetchCache.current[tab];
-    // Guard: only trust a cache hit when it belongs to the current company.
-    // Prevents the previous company's items from flashing in if the seeding
-    // effect hasn't re-run yet.
-    if (cached && cached.company_name === companyName) {
-      setData(cached);
-      setLoading(false);
-      return;
-    }
     let cancelled = false;
+    setData(null);
     setLoading(true);
+    setVisibleByLens((prev) => ({
+      ...prev,
+      [tab]: tab === "social" ? SOCIAL_LIMIT : PAGE_SIZE,
+    }));
     api
       .news(companyName, { limit: _lensFetchLimit(tab), lens: tab })
       .then((r) => {
-        if (!cancelled) {
-          prefetchCache.current[tab] = r;
-          setData(r);
-        }
+        if (!cancelled) setData(r);
       })
       .catch(() => { if (!cancelled) setData(null); })
       .finally(() => { if (!cancelled) setLoading(false); });
@@ -190,7 +116,6 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
         const r = await api.news(scopedCompany, { limit: nextLimit, lens: scopedTab });
         // Discard if company or tab changed during the fetch.
         if (scopedCompany !== companyName || scopedTab !== tab) return;
-        prefetchCache.current[scopedTab] = r;
         setData(r);
       }
       if (scopedCompany === companyName && scopedTab === tab) {

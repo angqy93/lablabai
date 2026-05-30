@@ -917,16 +917,14 @@ function DashboardContent() {
             <div className="mt-6">
               {/* key combines activeName + navVersion so NewsTable
                   remounts on every navigation event, including A->B->A
-                  bounces where the name happens to repeat. Internal
-                  prefetchCache, in-flight fetches, and tab state can't
-                  leak across companies because React unmounts the
-                  previous instance entirely. */}
+                  bounces where the name happens to repeat. The component
+                  no longer maintains its own prefetch cache: every tab
+                  switch and Show more triggers a fresh API call. */}
               <NewsTable
                 key={`${activeName}-${navVersion}`}
                 companyName={activeName}
                 ticker={news.ticker}
                 initialCounts={snapshotCounts ?? undefined}
-                initialIntelligence={snapshotIntelligence ?? undefined}
                 initialTone={snapshotTone ?? undefined}
               />
             </div>
