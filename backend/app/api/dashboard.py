@@ -312,12 +312,13 @@ async def get_news(
             "has_data": False,
         }
 
-    # When the caller asks for the social lens, widen the class_filter to
-    # include social items (reddit, x.com) which are excluded from FACT_CLASSES.
-    if lens in ("social", "sentiment") and classes is None:
-        class_filter = ("news", "analyst", "filing", "social", "jobs", "other")
-    else:
-        class_filter = _parse_classes(classes) or FACT_CLASSES
+    # Trust the lens: if the SERP query landed in this lens at scrape
+    # time, the result belongs to this lens regardless of what
+    # source_class the hardcoded host map assigned. Only filter by
+    # source_class when the caller explicitly asks (?classes=...).
+    class_filter: tuple[str, ...] | None = (
+        _parse_classes(classes) if classes is not None else None
+    )
 
     # P1.2: read persisted news_items when available; P2.1: scope to scan_id
     # when caller asked for a specific historical snapshot.
@@ -328,13 +329,12 @@ async def get_news(
     # Tesla itself has been scanned.
     stmt = (
         select(NewsItem)
-        .where(
-            NewsItem.company_id == primary_co.id,
-            NewsItem.source_class.in_(class_filter),
-        )
+        .where(NewsItem.company_id == primary_co.id)
         .order_by(desc(NewsItem.importance_score))
         .limit(limit)
     )
+    if class_filter:
+        stmt = stmt.where(NewsItem.source_class.in_(class_filter))
     if scan_id is not None:
         stmt = stmt.where(NewsItem.scan_id == scan_id)
     elif primary is not None and primary.strip():
@@ -418,10 +418,14 @@ async def get_news(
             ),
         )
         # Filter in Python (cheap) rather than re-running rank_news per lens.
+        # Lens match uses normalise_lens_id so legacy 'lensid.news' values
+        # match the canonical 'news' the caller asked for.
+        from app.models.schemas import normalise_lens_id
+        target_lens = lens.lower() if lens else None
         items = [
             it for it in all_items
             if (direction is None or it.get("direction") == direction)
-            and (lens is None or it.get("lens_id") == lens)
+            and (target_lens is None or normalise_lens_id(it.get("lens_id")) == target_lens)
             and (class_filter is None or it.get("source_class") in class_filter)
         ][:limit]
 
@@ -430,7 +434,7 @@ async def get_news(
         "ticker": primary_co.ticker,
         "items": items,
         "has_data": True,
-        "applied_class_filter": list(class_filter),
+        "applied_class_filter": list(class_filter) if class_filter else [],
     }
 
 
