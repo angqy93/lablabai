@@ -12,9 +12,9 @@ meta:
     selects related ecosystem companies (competitors / customers / suppliers /
     adjacent), then sees a per-company dashboard with ranked news, summary cards,
     and cross-company navigation.
-  version: 0.10.0-plan
-  last_updated: 2026-05-29
-  shipped_version: 0.9.0
+  version: 0.11.0
+  last_updated: 2026-05-30
+  shipped_version: 0.11.0
   note: |
     Sections through `testing:` describe the v0.2.0 baseline.
     `v03_shipped:` lists everything completed in the v0.3 iteration
@@ -56,6 +56,168 @@ meta:
     `v07_plan:` is pre-materialized dashboard snapshots + multi-day
     history navigation (J1-J7). SHIPPED 2026-05-28; see `v07_shipped:`
     for the per-feature summary and what got tested via Playwright.
+    `v011_shipped:` (2026-05-30) records the AI/ML API migration with
+    per-agent model specialization, the coordinator sparse-data
+    fallback, the lens-id prefix bug fixes across snapshot/items/counts
+    endpoints, the NewsTable cache rewrite (every tab fresh on every
+    company switch), the watchlist 6-company demo cap, and the
+    intelligence Show-more pager. See block below.
+
+# ---------------------------------------------------------------------------
+# v011 shipped — AI/ML API + a tail of bug fixes (2026-05-30)
+# ---------------------------------------------------------------------------
+v011_shipped:
+  date: 2026-05-30
+  headline: |
+    Migrated LLM layer from Azure to AI/ML API with per-agent model
+    specialization. Closed several long-standing dashboard bugs
+    discovered while preparing for hackathon demos. Repo + spec
+    hygiene to follow.
+  changes:
+    - id: V11.1
+      title: AI/ML API as primary LLM provider, Azure as fallback
+      detail: |
+        agent.py refactored to _build_model(per_agent_override) which
+        prefers AI/ML API when AIML_API_KEY is set and falls back to
+        Azure otherwise. Each of the 7 agents binds to its own model
+        per AIML_MODEL_<AGENT> env var. Defaults codified in config.py
+        match what's running on the Container App.
+      shipped_in_commits: [d670562, 5531d70]
+      production_revision: constraintalpha-backend--0000019
+      verified_via: |
+        live AMD scan (id=60) on 2026-05-30 routed through 4 distinct
+        AI/ML API models across the active cron path:
+        gemini-2.5-flash (analyst), claude-sonnet-4-5 (coordinator),
+        deepseek-reasoner (verification), gpt-4o (propagation),
+        claude-haiku-4-5 (narrative). gpt-4o-mini handles dynamic
+        query generation. Coordinator on Sonnet because cross-source
+        synthesis is the genuine bottleneck; everything else picks the
+        cheapest model that meets the capability bar.
+      cost_observed: ~$0.18 per cron scan, ~$1/day at 6 scans
+      pitch_angle: |
+        One API key, one wire protocol, four model providers active
+        per scan. Each agent matched to a model fit for its job
+        rather than paying top-tier rates for every call.
+
+    - id: V11.2
+      title: Dynamic-query helper routed through AI/ML API too
+      detail: |
+        query_gen._llm_complete_for_queries had its own litellm path
+        that bypassed the agent factory and still hit Azure even
+        after V11.1. Caught while watching the AMD scan logs.
+      shipped_in_commits: [8972233]
+
+    - id: V11.3
+      title: Coordinator sparse-data fallback
+      detail: |
+        Tesla scan 56 returned an empty brief because coordinator's
+        ">=2 supporting signals from different companies" rule
+        filtered out everything in a thin ecosystem (11 signals
+        across 5 companies, Samsung contributing zero). Two-layer
+        fix: prompt rewrite (sparse-data relaxation clause; mandatory
+        >=2 risks and >=2 opportunities when any non-neutral signals
+        exist; mandatory non-empty headline) and backend
+        _coordinator_fallback() in pipeline.py that derives
+        headline / risks / opps / exposures from raw analyst signals
+        when the LLM still returns a structurally empty brief.
+        _default_exposures() handles the partial-output case where
+        risks fill but exposures are skipped.
+      shipped_in_commits: [c7daa1d]
+
+    - id: V11.4
+      title: news_items.lens_id prefix bug (lensid.<x> not matching <x>)
+      detail: |
+        Earlier scans wrote the LensID enum repr ("lensid.news") into
+        news_items.lens_id instead of the canonical short id ("news").
+        Three code paths each silently dropped or miscounted items:
+        normalise_lens_id, /api/news/{co}/counts inline lookup, and
+        /api/news/{co}?lens= exact-match WHERE. Result on the
+        dashboard: badge says N, panel renders M (M < N), Show more
+        loops forever. Fixed by stripping the prefix in
+        normalise_lens_id, the counts endpoint, and rewriting the
+        items endpoint filter to OR (lens_id = lens, lens_id =
+        f"lensid.{lens}"). Verified against NVIDIA scan 53 and
+        Accenture scan 54 — every lens now reports its true row count.
+      shipped_in_commits: [3c83f58, 295c65c]
+
+    - id: V11.5
+      title: Trust the lens, drop the source_class gate
+      detail: |
+        /api/news?lens= was double-filtering: first by lens, then by
+        FACT_CLASSES = (news, analyst, filing). Items from domains
+        not in the hardcoded host map ended up source_class="other"
+        and got hidden, even when they came from a legitimate news-
+        lens query (fool.com, 247wallst.com, zacks.com, aol.com,
+        thestreet.com). Now the lens itself encodes intent; the
+        items endpoint only applies a source_class filter when the
+        caller passes ?classes= explicitly. Rank-by-importance still
+        protects against the worst noise.
+      shipped_in_commits: [85bb917]
+
+    - id: V11.6
+      title: NewsTable cache rewrite — every tab fresh on every company
+      detail: |
+        Multi-peer click bug ("works on 2nd click, fails on 3rd+")
+        survived three rounds of guards (data null on companyName
+        change, prefetchCache company_name check, navVersion key
+        bump). Final solution: drop the prefetchCache entirely and
+        fetch fresh from /api/news on every tab and Show more, with
+        the parent passing key=`${activeName}-${navVersion}` so the
+        component fully remounts on every navigation event. Tradeoff
+        is a ~300-500ms loading state on tab switch; mechanically
+        impossible to leak across companies.
+      shipped_in_commits: [cf2705e, c8dd86a, 4cdc219, c3783c0]
+
+    - id: V11.7
+      title: MasterBrief always renders the band
+      detail: |
+        Frontend gate hid the band entirely when all brief fields
+        were empty, leaving Tesla-style sparse scans looking like
+        broken pages. has_brief is now true whenever a brief object
+        exists. The component's per-column empty hints carry the
+        load.
+      shipped_in_commits: [7c360f4]
+
+    - id: V11.8
+      title: Watchlist 6-company demo cap + removal disabled
+      detail: |
+        PUT /watchlist/{co}/schedule checks the cron_enabled count
+        before adding a new company; 7th add returns 409 with a
+        friendly "limited API capacity" message. Editing an
+        already-tracked company's schedule is unaffected.
+        POST /watchlist/{co}/remove returns 403 by default
+        (allow_watchlist_remove env override exists but defaults
+        false). Watchlist UI removes the trash button and shows
+        N/6 capacity badge that turns bearish-red at the limit.
+      shipped_in_commits: [5f63799, 065d368]
+
+    - id: V11.9
+      title: Show-more pager replaces "View All Intelligence" link
+      detail: |
+        Intelligence panel used to navigate users to /news?lens=...
+        which broke the on-dashboard flow. Replaced with an inline
+        pager that reveals PAGE_SIZE more items per click (social
+        lens fetches everything up front so the tone breakdown is
+        accurate from first paint).
+      shipped_in_commits: [ff61490, e80e9e2]
+
+    - id: V11.10
+      title: Repo hygiene — docs into spec/, scratch cleanup, dead code
+      detail: |
+        Root-level docs consolidated into spec/. backend/tj-v1.txt
+        and the local-command transcript dump deleted from git.
+        .gitignore patterns added for /_* and backend/_* so future
+        scratch files stay out. Legacy MODEL alias in agent.py
+        removed (no remaining imports).
+      shipped_in_commits: [5531d70, next commit]
+
+  carried_forward_to_v012:
+    - Cognee chatbot integration (planned; see spec/COGNEE_MEMORY.md
+      and v0.12_plan when written)
+    - TriggerWare webhook on direction_change signals
+    - Featherless inference for one or two agents (optional)
+    - recommendation_agent wiring into the cron pipeline (today it's
+      defined and called only from the admin-trigger script)
 
 # ---------------------------------------------------------------------------
 # Stack

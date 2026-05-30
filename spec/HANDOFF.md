@@ -2,18 +2,42 @@
 
 **Purpose:** Hand the project state from one Claude session to the next. Read this first.
 
-**Project root:** `D:\dev\brightdata\qy\lablabai`
+**Project root:** `c:\Users\User\Desktop\Tech\Hackathon\lablabai`
 **Branch:** `master`
 **Last commit at handoff:** see `git log --oneline -1`
+**Live URLs:**
+- Backend: `https://constraintalpha-backend.wonderfulmushroom-83dcc5bd.southeastasia.azurecontainerapps.io`
+- Frontend: `https://frontend-weld-mu-39.vercel.app`
+
+---
+
+## Current state — last updated 2026-05-30
+
+- **Shipped version:** v0.11.0 (see `spec/SPEC.yaml` `v011_shipped:`).
+- **LLM provider:** AI/ML API as primary. Per-agent model mix codified
+  in `backend/app/core/config.py`. Azure stays wired as fallback when
+  `AIML_API_KEY` is empty.
+- **Live Container App revision:** `constraintalpha-backend--0000019`.
+- **Watchlist cap:** 6 companies (`MAX_WATCHLIST_SIZE`, demo guardrail).
+  Removals disabled (`ALLOW_WATCHLIST_REMOVE=false`).
+- **What was nearly added but deferred:**
+  - Cognee chatbot (spec drafted in `spec/COGNEE_MEMORY.md`; chatbot
+    scope ~4 hrs, intentionally not built today)
+  - TriggerWare webhook on direction_change (concrete plan exists, not
+    implemented)
+  - Featherless inference for one agent (not implemented)
+  - Wiring recommendation_agent into the cron pipeline (defined but
+    only fires via admin script)
 
 ---
 
 ## Read these in order before touching anything
 
-1. **`GUARDRAIL.md`** — rules of engagement. Rapid dev. No extensive tests. Playwright for manual click-through. Backend changes need confirmation. **Always read first.**
-2. **`SPEC.yaml`** — single source of truth. Stack, DB schema, endpoints, screen flow, design tokens, what's out of scope. **Update this whenever a decision is made.**
-3. **`BUGFIXES.md`** — every bug fixed so far, with Problem / Root Cause / Solution / Files. Currently logs B0–B7.
-4. This file — for current state and next-step priority.
+1. **`spec/GUARDRAIL.md`** — rules of engagement. Rapid dev. No extensive tests. Playwright for manual click-through. Backend changes need confirmation. **Always read first.**
+2. **`spec/SPEC.yaml`** — single source of truth. Stack, DB schema, endpoints, screen flow, design tokens, what's out of scope. **Update this whenever a decision is made.**
+3. **`spec/SPEC_DEPLOYMENT.yaml`** — deployment infra source of truth (Azure Container Apps + Vercel + Neon + AI/ML API).
+4. **`spec/BUGFIXES.md`** — every bug fixed so far, with Problem / Root Cause / Solution / Files. Currently logs B0–B7.
+5. This file — for current state and next-step priority.
 
 ---
 

@@ -12,9 +12,9 @@
 
 meta:
   doc: SPEC_DEPLOYMENT
-  version: 0.1.1
-  shipped_version: 0.1.1      # SHIPPED 2026-05-29 — D1 deploy + D1.1 CI/CD wiring
-  last_updated: 2026-05-29
+  version: 0.1.2
+  shipped_version: 0.1.2      # 2026-05-30 — AI/ML API env wiring + docs reorg
+  last_updated: 2026-05-30
   owner: TingJuin.Lim@studentambassadors.com
   note: |
     v0.1 (D1-D7) ships the first end-to-end production deployment:
@@ -668,6 +668,18 @@ d11_shipped:
 # Changelog (append new lines at the top; don't rewrite history)
 # ---------------------------------------------------------------------------
 changelog:
+  - 2026-05-30 0.1.2 SHIPPED — AI/ML API env wiring + docs reorg
+    Added AIML_API_KEY (Container App secret aiml-api-key) and 8
+    AIML_MODEL_<AGENT> env vars to the Container App. Per-agent
+    model mix: claude-sonnet-4-5 (ecosystem, coordinator),
+    gemini-2.5-flash (analyst), claude-haiku-4-5 (followup, narrative),
+    deepseek-reasoner (verification), gpt-4o (propagation),
+    gpt-4o-mini (default + dynamic query helper). Active revision
+    rolled forward from 0000016 to 0000019. Docs migrated from repo
+    root into spec/ — references updated across .kiro/ steering,
+    .github/workflows/, Dockerfile, .dockerignore, and a few in-code
+    comments. See spec/SPEC.yaml v011_shipped for the application-side
+    record.
   - 2026-05-29 0.1.1 SHIPPED — CI/CD wiring
     Created service principal `constraintalpha-gha`. Granted three role
     assignments (Contributor on constraintalpha-rg, AcrPush +
