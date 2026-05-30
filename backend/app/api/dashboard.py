@@ -373,7 +373,14 @@ async def get_news(
     if direction is not None:
         stmt = stmt.where(NewsItem.direction == direction)
     if lens is not None:
-        stmt = stmt.where(NewsItem.lens_id == lens)
+        # Tolerate both canonical ("news") and enum-repr ("lensid.news")
+        # values that earlier scans wrote into the column.
+        stmt = stmt.where(
+            or_(
+                NewsItem.lens_id == lens,
+                NewsItem.lens_id == f"lensid.{lens}",
+            )
+        )
 
     rows = (await session.execute(stmt)).scalars().all()
 
@@ -511,7 +518,8 @@ async def get_news_counts(
         .group_by(NewsItem.lens_id)
     )).all()
     for lens_id, n in lens_rows:
-        canonical = _LEGACY_LENS_MAP.get((lens_id or "").lower())
+        key = (lens_id or "").lower().removeprefix("lensid.")
+        canonical = _LEGACY_LENS_MAP.get(key)
         if canonical and canonical in lens_counts:
             lens_counts[canonical] += int(n or 0)
 

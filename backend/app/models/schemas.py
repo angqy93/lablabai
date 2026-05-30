@@ -58,10 +58,15 @@ LEGACY_LENS_MAP: dict[str, str] = {
 
 
 def normalise_lens_id(lens_id: str | None) -> str:
-    """Return the canonical (5-lens) id for a possibly-legacy lens_id."""
+    """Return the canonical (5-lens) id for a possibly-legacy lens_id.
+
+    Tolerates the `lensid.` enum-repr prefix that snuck into earlier scan
+    rows so callers don't need to strip it themselves before lookup.
+    """
     if not lens_id:
         return ""
-    return LEGACY_LENS_MAP.get(lens_id.lower(), lens_id.lower())
+    key = lens_id.lower().removeprefix("lensid.")
+    return LEGACY_LENS_MAP.get(key, key)
 
 
 class SourceType(str, Enum):
