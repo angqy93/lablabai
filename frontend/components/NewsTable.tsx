@@ -148,19 +148,22 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
   const allItems = data?.items ?? [];
   const visibleLimit = visibleByLens[tab] ?? PAGE_SIZE;
   const items = allItems.slice(0, visibleLimit);
-  // Total available for the current lens — prefer per-lens count when known.
-  const lensTotal = counts?.by_lens?.[tab] ?? allItems.length;
-  // True when there are more items the user can request than we've fetched.
-  const hasMore = allItems.length < lensTotal || items.length < allItems.length;
+  // hasMore trusts the API response over lens counts, which can disagree with
+  // what the items endpoint actually returns (different bucketing / dedupe
+  // paths). If the last fetch gave us fewer rows than we asked for, the API
+  // has nothing more — stop offering Show more even if counts say otherwise.
+  const localHasMore = items.length < allItems.length;
+  const apiHasMore = allItems.length >= visibleLimit;
+  const hasMore = localHasMore || apiHasMore;
 
   async function loadMore() {
     if (loadingMore) return;
     const nextLimit = visibleLimit + PAGE_SIZE;
     setLoadingMore(true);
     try {
-      // Only fetch more from the API when we've shown everything we already have
-      // AND the server has more rows available.
-      if (allItems.length < lensTotal && items.length >= allItems.length) {
+      // Only hit the API when we've revealed everything we already have AND the
+      // last response was "full" (suggests the server has more rows to give).
+      if (items.length >= allItems.length && apiHasMore) {
         const r = await api.news(companyName, { limit: nextLimit, lens: tab });
         prefetchCache.current[tab] = r;
         setData(r);
