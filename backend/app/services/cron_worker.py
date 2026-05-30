@@ -132,18 +132,26 @@ async def _fire_scan(req: ScanRequest, primary_name: str) -> None:
     Events are discarded — the DB writes inside the pipeline are what
     matters.
     """
+    print(f"[CRON-DIAG] _fire_scan entered for {primary_name}", flush=True)
     from app.api.scan import trigger_scan  # avoid circular import at module load
+    print(f"[CRON-DIAG] trigger_scan imported for {primary_name}", flush=True)
 
     logger.info("cron firing scan for %s", primary_name)
     try:
         response = await trigger_scan(req)
+        print(f"[CRON-DIAG] trigger_scan returned for {primary_name}, draining...", flush=True)
+        n_chunks = 0
         async for _chunk in response.body_iterator:
-            pass
+            n_chunks += 1
+        print(f"[CRON-DIAG] {primary_name} drained {n_chunks} chunks", flush=True)
         logger.info("cron scan complete for %s", primary_name)
     except asyncio.CancelledError:
+        print(f"[CRON-DIAG] {primary_name} cancelled", flush=True)
         logger.warning("cron scan for %s cancelled (likely shutdown)", primary_name)
         raise
-    except Exception:
+    except Exception as e:
+        import traceback
+        print(f"[CRON-DIAG] {primary_name} RAISED: {type(e).__name__}: {e}\n{traceback.format_exc()}", flush=True)
         logger.exception("cron scan for %s failed", primary_name)
 
 
@@ -185,12 +193,19 @@ async def _sweep_orphaned_scans() -> None:
 
 async def _tick() -> None:
     """One iteration: watchdog sweep, then advance + spawn due schedules."""
+    print("[CRON-DIAG] _tick entered", flush=True)
     try:
         await _sweep_orphaned_scans()
     except Exception:
         logger.exception("watchdog sweep failed")
+        print("[CRON-DIAG] watchdog sweep raised", flush=True)
     async with SessionLocal() as session:
-        due = await _due_schedules(session)
+        try:
+            due = await _due_schedules(session)
+        except Exception as e:
+            print(f"[CRON-DIAG] _due_schedules raised: {type(e).__name__}: {e}", flush=True)
+            raise
+        print(f"[CRON-DIAG] due count={len(due)}", flush=True)
         if not due:
             return
         now = datetime.now(timezone.utc)
@@ -216,12 +231,23 @@ async def _tick() -> None:
             sched.next_run_at = next_run
             sched.updated_at = now
             session.add(sched)
-            req = await _build_scan_request(session, primary)
+            try:
+                req = await _build_scan_request(session, primary)
+            except Exception as e:
+                print(f"[CRON-DIAG] _build_scan_request raised for {primary.name}: {type(e).__name__}: {e}", flush=True)
+                raise
+            print(f"[CRON-DIAG] built ScanRequest for {primary.name}: use_picker_only={req.use_picker_only} picks={len(req.additional_companies or [])}", flush=True)
             spawned.append((req, primary.name))
-        await session.commit()
+        try:
+            await session.commit()
+        except Exception as e:
+            print(f"[CRON-DIAG] commit raised: {type(e).__name__}: {e}", flush=True)
+            raise
+        print(f"[CRON-DIAG] committed, spawning {len(spawned)} fire tasks", flush=True)
         for req, name in spawned:
             # Fire-and-forget — outer loop keeps ticking.
             asyncio.create_task(_fire_scan(req, name), name=f"cron-scan-{name}")
+            print(f"[CRON-DIAG] create_task done for {name}", flush=True)
             logger.info(
                 "cron scheduled scan for %s (use_picker_only=%s, picks=%d)",
                 name,
@@ -233,36 +259,49 @@ async def _tick() -> None:
 async def _loop(stop: asyncio.Event) -> None:
     """Worker main loop. Sleeps between ticks; exits cleanly on stop."""
     interval = max(1, int(settings.cron_tick_seconds))
+    print(f"[CRON-DIAG] _loop entered, interval={interval}s", flush=True)
     logger.info("cron worker started (interval=%ds)", interval)
     try:
+        tick_n = 0
         while not stop.is_set():
+            tick_n += 1
+            print(f"[CRON-DIAG] _loop tick #{tick_n} about to call _tick()", flush=True)
             try:
                 await _tick()
+                print(f"[CRON-DIAG] _loop tick #{tick_n} returned cleanly", flush=True)
             except asyncio.CancelledError:
+                print(f"[CRON-DIAG] _loop tick #{tick_n} CancelledError", flush=True)
                 raise
-            except Exception:
+            except Exception as e:
+                import traceback
+                print(f"[CRON-DIAG] _loop tick #{tick_n} EXCEPTION: {type(e).__name__}: {e}\n{traceback.format_exc()}", flush=True)
                 logger.exception("cron tick failed")
             try:
                 await asyncio.wait_for(stop.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 continue
     except asyncio.CancelledError:
+        print("[CRON-DIAG] _loop CancelledError at outer", flush=True)
         logger.info("cron worker cancelled")
         raise
     finally:
+        print("[CRON-DIAG] _loop FINALLY (worker stopped)", flush=True)
         logger.info("cron worker stopped")
 
 
 def start_cron_worker() -> None:
     """Start the worker (called from main.py lifespan)."""
     global _worker_task, _stop_event
+    print(f"[CRON-DIAG] start_cron_worker called, cron_enabled={settings.cron_enabled}", flush=True)
     if not settings.cron_enabled:
         logger.info("cron worker disabled (CRON_ENABLED=false)")
         return
     if _worker_task is not None and not _worker_task.done():
+        print("[CRON-DIAG] worker already running, skipping", flush=True)
         return
     _stop_event = asyncio.Event()
     _worker_task = asyncio.create_task(_loop(_stop_event), name="cron-worker")
+    print(f"[CRON-DIAG] worker task created: {_worker_task}", flush=True)
 
 
 async def stop_cron_worker() -> None:
