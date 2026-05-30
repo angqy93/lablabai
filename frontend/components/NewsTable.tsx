@@ -55,6 +55,10 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
   }, [companyName]);
 
   // Seed prefetch cache from snapshot intelligence data (instant, no API call).
+  // Only seed when the bucket actually has items — empty arrays from stale
+  // snapshots (e.g. built before the lensid. fix) would otherwise short-circuit
+  // the on-demand fetch and the tab would show "No items found" even though
+  // the API has real rows to return.
   useEffect(() => {
     prefetchCache.current = {};
     setVisibleByLens({
@@ -63,8 +67,9 @@ export function NewsTable({ companyName, ticker, initialCounts, initialIntellige
     });
     if (initialIntelligence) {
       for (const [lens, items] of Object.entries(initialIntelligence)) {
+        if (items.length === 0) continue;
         prefetchCache.current[lens as Tab] = {
-          company_name: companyName, ticker, items, has_data: items.length > 0,
+          company_name: companyName, ticker, items, has_data: true,
         };
       }
     }
