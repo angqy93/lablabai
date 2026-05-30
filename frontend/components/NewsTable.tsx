@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { FileDown, ExternalLink } from "lucide-react";
 import { api } from "@/lib/api";
@@ -11,48 +11,116 @@ import { getLensDisplay } from "@/lib/lens-config";
 
 type Tab = CanonicalLensId;
 
+interface ToneBreakdown { positive: number; negative: number; neutral: number; }
+
 interface Props {
   companyName: string;
   ticker: string | null;
+  initialCounts?: Record<string, number>;
+  initialIntelligence?: Record<string, NewsItem[]>;
+  initialTone?: Record<string, ToneBreakdown>;
 }
 
-export function NewsTable({ companyName, ticker }: Props) {
+export function NewsTable({ companyName, ticker, initialCounts, initialIntelligence, initialTone }: Props) {
   const router = useRouter();
   const [tab, setTab] = useState<Tab>("news");
-  const [data, setData] = useState<NewsResponse | null>(null);
-  const [counts, setCounts] = useState<NewsCountsResponse | null>(null);
+  const [data, setData] = useState<NewsResponse | null>(
+    initialIntelligence?.["news"]
+      ? { company_name: companyName, ticker, items: initialIntelligence["news"], has_data: true }
+      : null
+  );
+  const [counts, setCounts] = useState<NewsCountsResponse | null>(
+    initialCounts
+      ? ({ by_lens: initialCounts, total: Object.values(initialCounts).reduce((a, b) => a + b, 0),
+           news: 0, analyst: 0, filing: 0, social: 0, jobs: 0, other: 0 } as NewsCountsResponse)
+      : null
+  );
   const [loading, setLoading] = useState(false);
+  // Cache of prefetched news per lens — populated in background on mount.
+  const prefetchCache = useRef<Partial<Record<Tab, NewsResponse>>>({});
 
-  // Fetch lens counts once per company.
+  // Seed prefetch cache from snapshot intelligence data (instant, no API call).
+  useEffect(() => {
+    prefetchCache.current = {};
+    if (initialIntelligence) {
+      for (const [lens, items] of Object.entries(initialIntelligence)) {
+        prefetchCache.current[lens as Tab] = {
+          company_name: companyName, ticker, items, has_data: items.length > 0,
+        };
+      }
+    }
+  }, [companyName, initialIntelligence, ticker]);
+
+  // Prefetch remaining lenses not in snapshot, update badge counts from actual items.
+  useEffect(() => {
+    LENS_OPTIONS.forEach(({ id: lens }) => {
+      // Skip if already seeded from snapshot
+      if (prefetchCache.current[lens]) return;
+      api
+        .news(companyName, { limit: 5, lens })
+        .then((r) => {
+          prefetchCache.current[lens] = r;
+          if (r.items.length > 0) {
+            setCounts((prev) => {
+              if (!prev) return prev;
+              const currentCount = prev.by_lens?.[lens] ?? 0;
+              if (currentCount >= r.items.length) return prev;
+              const updatedByLens = {
+                social: 0, news: 0, industry: 0, fundamentals: 0, context: 0,
+                ...(prev.by_lens ?? {}),
+                [lens]: r.items.length,
+              };
+              return { ...prev, by_lens: updatedByLens };
+            });
+          }
+        })
+        .catch(() => {});
+    });
+  }, [companyName]);
+
+  // Fetch lens counts once per company — replaces snapshot-derived initial counts,
+  // but only if the API returns a non-zero total. If the DB has no rows yet (items
+  // are shown from the rank_news fallback) the API returns all-0 and we keep the
+  // snapshot-derived counts so the badges don't flash to 0.
   useEffect(() => {
     let cancelled = false;
     api
       .newsCounts(companyName)
-      .then((c) => !cancelled && setCounts(c))
+      .then((c) => {
+        if (cancelled) return;
+        const byLensTotal = Object.values(c.by_lens ?? {}).reduce((a: number, b: number) => a + b, 0);
+        if (byLensTotal === 0 && initialCounts && Object.values(initialCounts).some((v) => v > 0)) {
+          return; // keep snapshot-derived counts
+        }
+        setCounts(c);
+      })
       .catch(() => !cancelled && setCounts(null));
     return () => {
       cancelled = true;
     };
   }, [companyName]);
 
-  // Fetch news items for the active lens tab.
+  // Switch tab: use prefetch/snapshot cache if ready, otherwise fetch on demand.
   useEffect(() => {
+    const cached = prefetchCache.current[tab];
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     api
-      .news(companyName, { limit: 15, lens: tab })
+      .news(companyName, { limit: 5, lens: tab })
       .then((r) => {
-        if (!cancelled) setData(r);
+        if (!cancelled) {
+          prefetchCache.current[tab] = r;
+          setData(r);
+        }
       })
-      .catch(() => {
-        if (!cancelled) setData(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+      .catch(() => { if (!cancelled) setData(null); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, [tab, companyName]);
 
   const items = data?.items ?? [];
@@ -131,7 +199,7 @@ export function NewsTable({ companyName, ticker }: Props) {
       ) : items.length === 0 ? (
         <EmptyHint text="No items found for this lens." />
       ) : tab === "social" ? (
-        <SocialView items={items} />
+        <SocialView items={items} tone={initialTone?.["social"]} />
       ) : (
         <ul className="flex flex-col">
           {items.map((it, idx) => (
@@ -203,10 +271,10 @@ export function NewsTable({ companyName, ticker }: Props) {
           className="text-sm font-medium hover:underline"
           style={{ color: "var(--color-primary)" }}
           onClick={() =>
-            router.push(`/news?company=${encodeURIComponent(companyName)}`)
+            router.push(`/news?company=${encodeURIComponent(companyName)}&lens=${tab}`)
           }
         >
-          View All Intelligence Reports
+          View All {tab.charAt(0).toUpperCase() + tab.slice(1)} Intelligence →
         </button>
       </div>
     </div>
@@ -221,11 +289,12 @@ function EmptyHint({ text }: { text: string }) {
   );
 }
 
-function SocialView({ items }: { items: NewsItem[] }) {
-  const bullish = items.filter((i) => i.direction === "positive").length;
-  const bearish = items.filter((i) => i.direction === "negative").length;
-  const neutral = items.filter((i) => i.direction === "neutral").length;
-  const total = items.length;
+function SocialView({ items, tone }: { items: NewsItem[]; tone?: ToneBreakdown }) {
+  // Use snapshot tone totals when available (covers ALL items, not just 5 displayed).
+  const bullish = tone?.positive ?? items.filter((i) => i.direction === "positive").length;
+  const bearish = tone?.negative ?? items.filter((i) => i.direction === "negative").length;
+  const neutral = tone?.neutral ?? items.filter((i) => i.direction === "neutral").length;
+  const total = tone ? (tone.positive + tone.negative + tone.neutral) : items.length;
 
   return (
     <div>

@@ -11,6 +11,7 @@ import logging
 import time
 from typing import Any
 
+import pandas as pd
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
@@ -101,7 +102,9 @@ def _fetch_batch_sync(tickers: list[str]) -> dict[str, dict[str, Any]]:
         return out
 
     if len(tickers) == 1:
-        # Single-ticker download returns flat columns, not multi-index.
+        # yfinance ≥0.2.31 returns MultiIndex even for a single ticker.
+        if isinstance(data.columns, pd.MultiIndex):
+            data = data.droplevel("Ticker", axis=1)
         q = _build_quote_from_history(tickers[0], data)
         if q is not None:
             out[tickers[0]] = q

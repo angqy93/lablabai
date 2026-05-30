@@ -64,6 +64,14 @@ export function EvidenceChip({
     setPos({ top: r.bottom + 8, left, width });
   }
 
+  // Eagerly prefetch evidence on mount so clicking "Sources" is instant.
+  useEffect(() => {
+    if (!resolved && !loading && scanId && signalIds?.length) {
+      ensureLoaded();
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // While open: reposition on scroll/resize and close on outside click.
   useEffect(() => {
     if (!open) return;

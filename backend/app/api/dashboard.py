@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date as date_cls, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -30,6 +33,29 @@ from app.models.schemas import normalise_lens_id
 from app.services.summary_builder import build_summary
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
+
+# Thread pool for running rank_news() off the asyncio event loop so that
+# 5 simultaneous Intelligence tab prefetch calls can process in parallel.
+_news_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="rank_news")
+
+# Short-lived cache for rank_news results keyed by (company_id, scan_id).
+# Prevents re-processing the same raw_results multiple times when the browser
+# fires 5 lens calls simultaneously. TTL = 30s (covers the prefetch window).
+_rank_cache: dict[str, tuple[float, list]] = {}
+_rank_cache_ttl = 30.0
+
+
+def _cached_rank_news(cache_key: str, **kwargs) -> list:
+    now = time.monotonic()
+    entry = _rank_cache.get(cache_key)
+    if entry and now - entry[0] < _rank_cache_ttl:
+        return entry[1]
+    result = rank_news(**kwargs)
+    _rank_cache[cache_key] = (now, result)
+    # Evict entries older than 2× TTL to avoid unbounded growth.
+    for k in [k for k, (ts, _) in list(_rank_cache.items()) if now - ts > _rank_cache_ttl * 2]:
+        _rank_cache.pop(k, None)
+    return result
 
 
 # Comma-separated source_class values the user can request.
@@ -370,14 +396,27 @@ async def get_news(
             for r in rows
         ]
     else:
-        items = rank_news(
-            raw_results=latest.raw_results or [],
-            extracted_signals=latest.extracted_signals or [],
-            limit=limit,
-            direction_filter=direction,
-            lens_filter=lens,
-            class_filter=class_filter,
+        # Run rank_news off the event loop (CPU-bound) and cache by scan so that
+        # 5 simultaneous lens prefetch calls only process raw_results once.
+        cache_key = f"{primary_co.id}:{getattr(latest, 'scan_id', 'x')}"
+        loop = asyncio.get_event_loop()
+        all_items = await loop.run_in_executor(
+            _news_executor,
+            lambda: _cached_rank_news(
+                cache_key,
+                raw_results=latest.raw_results or [],
+                extracted_signals=latest.extracted_signals or [],
+                limit=500,
+                company_name=primary_co.name,
+            ),
         )
+        # Filter in Python (cheap) rather than re-running rank_news per lens.
+        items = [
+            it for it in all_items
+            if (direction is None or it.get("direction") == direction)
+            and (lens is None or it.get("lens_id") == lens)
+            and (class_filter is None or it.get("source_class") in class_filter)
+        ][:limit]
 
     return {
         "company_name": primary_co.name,
@@ -478,10 +517,12 @@ async def get_news_counts(
 
     counts["by_lens"] = lens_counts
 
-    # When the DB has 0 dated rows (pre-trafilatura scans), get_news() falls back
-    # to rank_news(raw_results). Mirror that fallback here so badge counts match
-    # what the Intelligence tab actually shows.
-    if counts["total"] == 0 and latest is not None:
+    # Supplement any per-lens zero counts from rank_news(raw_results). This handles
+    # the common case where e.g. social items were never written to the DB (came via
+    # Dataset API before persistence was fixed) but ARE shown in the Social tab via
+    # the get_news() fallback path. We only run the fallback when at least one lens
+    # is missing, then use it to fill individual zeros rather than replacing all counts.
+    if any(v == 0 for v in lens_counts.values()) and latest is not None:
         from app.services.news_ranker import rank_news as _rank_news
         fallback = _rank_news(
             raw_results=latest.raw_results or [],
@@ -489,19 +530,16 @@ async def get_news_counts(
             limit=500,
             company_name=primary.name,
         )
-        fb_cls: dict[str, int] = {k: 0 for k in counts if k != "total" and k != "by_lens"}
         fb_lens: dict[str, int] = {k: 0 for k in lens_counts}
         for it in fallback:
-            cls = it.get("source_class", "other")
-            if cls in fb_cls:
-                fb_cls[cls] += 1
             lens = _LEGACY_LENS_MAP.get((it.get("lens_id") or "").lower())
             if lens and lens in fb_lens:
                 fb_lens[lens] += 1
-        if sum(fb_cls.values()) > 0:
-            counts.update(fb_cls)
-            counts["total"] = sum(fb_cls.values())
-            counts["by_lens"] = fb_lens
+        # Only fill in lenses that the DB returned 0 for — don't overwrite real DB counts.
+        for lens, fb_count in fb_lens.items():
+            if lens_counts.get(lens, 0) == 0 and fb_count > 0:
+                lens_counts[lens] = fb_count
+        counts["by_lens"] = lens_counts
 
     return counts
 
@@ -606,36 +644,17 @@ async def get_dashboard(
             "message": "No completed scan for this company / date.",
         }
 
-    # Scan exists but snapshot is missing — build it on-demand so the next
-    # request (and this one) can use the fast single-call path.
-    try:
-        from app.services.dashboard_snapshot import build_dashboard_snapshot
-        snap = await build_dashboard_snapshot(
-            session, scan_id=scan_row.id, primary_id=primary.id
-        )
-        await session.commit()
-        return {
-            "snapshot": {
-                "id": snap.id,
-                "scan_id": snap.scan_id,
-                "scan_date": snap.scan_date.isoformat(),
-                "built_at": snap.built_at.isoformat() if snap.built_at else None,
-                "schema_version": (snap.payload or {}).get("schema_version", 1),
-            },
-            "fallback": False,
-            **(snap.payload or {}),
-        }
-    except Exception:
-        import logging as _logging
-        _logging.getLogger(__name__).exception(
-            "on-demand snapshot build failed for %s", company
-        )
-        return {
-            "snapshot": None,
-            "fallback": True,
-            "scan_id": scan_row.id,
-            "message": "Snapshot build failed; falling back to legacy endpoints.",
-        }
+    # Scan exists but snapshot is not ready yet — the scan pipeline builds it
+    # in _tail() after completion. Return fallback immediately so the frontend
+    # renders from individual API calls (~1-2s) while the snapshot is built.
+    # The next page load (or auto-poll) will find the snapshot ready.
+    return {
+        "snapshot": None,
+        "fallback": True,
+        "scan_id": scan_row.id,
+        "primary": {"name": primary.name, "ticker": primary.ticker, "sector": primary.sector},
+        "message": "Snapshot building — dashboard will auto-update when ready.",
+    }
 
 
 @router.get("/scan_calendar/{company}")

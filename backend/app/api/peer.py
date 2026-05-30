@@ -122,6 +122,50 @@ async def get_peer_view(
             for r in rows
         ]
 
+    # --- Intelligence (5-lens buckets + counts + tone) ---
+    # Same shape as the primary snapshot so the peer's Intelligence tab renders
+    # from this single /api/peer call (no separate per-lens api.news fetches).
+    # Scoped to the peer's company_id under the primary's scan, all source classes.
+    intelligence = {"social": [], "news": [], "industry": [], "fundamentals": [], "context": []}
+    intelligence_counts = {"social": 0, "news": 0, "industry": 0, "fundamentals": 0, "context": 0}
+    intelligence_tone = {
+        lens: {"positive": 0, "negative": 0, "neutral": 0} for lens in intelligence_counts
+    }
+    if primary_known and scoped_scan_id:
+        intel_rows = (
+            await session.execute(
+                select(NewsItem)
+                .where(
+                    NewsItem.company_id == peer_co.id,
+                    NewsItem.scan_id == scoped_scan_id,
+                )
+                .order_by(desc(NewsItem.importance_score))
+            )
+        ).scalars().all()
+        for r in intel_rows:
+            canonical = _LEGACY_LENS_MAP.get((normalise_lens_id(r.lens_id) or "").lower())
+            if not canonical or canonical not in intelligence:
+                continue
+            intelligence_counts[canonical] += 1
+            _dir = (r.direction or "neutral").lower()
+            if _dir in intelligence_tone[canonical]:
+                intelligence_tone[canonical][_dir] += 1
+            if len(intelligence[canonical]) < 5:
+                intelligence[canonical].append({
+                    "id": str(r.id),
+                    "source": r.source or "",
+                    "source_class": r.source_class,
+                    "source_credibility": r.source_credibility,
+                    "url": r.url,
+                    "headline": r.headline,
+                    "snippet": r.snippet or "",
+                    "published_at": r.published_at.isoformat() if r.published_at else None,
+                    "age_label": _age_from_published(r.published_at),
+                    "direction": r.direction or "neutral",
+                    "lens_id": normalise_lens_id(r.lens_id) or "unknown",
+                    "importance_score": r.importance_score or 0.0,
+                })
+
     # --- Catalysts (next 120 days) ---
     now = datetime.now(timezone.utc)
     horizon = now + timedelta(days=120)
@@ -178,12 +222,27 @@ async def get_peer_view(
     if primary_co is not None:
         readacross = await _build_readacross(session, primary_co, peer_co)
 
+    # Attach top_news (top 5 news/analyst items) so the News Summary card
+    # in the peer view shows articles instead of "No signals extracted yet."
+    top_news = [
+        {
+            "headline": r["headline"], "url": r["url"], "source": r["source"],
+            "age_label": r["age_label"], "direction": r["direction"],
+        }
+        for r in news_items
+        if r.get("source_class") in ("news", "analyst")
+    ][:5]
+    summary["top_news"] = top_news
+
     return {
         "summary": summary,
         "news_items": news_items,
         "catalysts": catalysts,
         "signal_markers": signal_markers,
         "readacross": readacross,
+        "intelligence": intelligence,
+        "intelligence_counts": intelligence_counts,
+        "intelligence_tone": intelligence_tone,
     }
 
 
@@ -257,6 +316,22 @@ async def _build_readacross(session, primary_co, peer_co):
         return {"name": c.name, "ticker": c.ticker, "sector": c.sector}
 
     if exposure is None:
+        # Fallback: check Scan.peer_exposures JSONB (written by propagation_agent).
+        # The coordinator only writes CompanyExposure for companies it explicitly
+        # mentions; propagation_agent covers all peers including customers like Amazon.
+        if scan.peer_exposures and peer_co.ticker:
+            pe = scan.peer_exposures.get(peer_co.ticker)
+            if pe and pe.get("exposure_type") not in (None, "neutral"):
+                return {
+                    "scan_id": scan.id,
+                    "primary": _co(primary_co),
+                    "peer": {**_co(peer_co), "relation_type": relation_type},
+                    "exposure_type": pe.get("exposure_type"),
+                    "severity": pe.get("severity"),
+                    "reasoning": pe.get("blurb") or pe.get("reasoning"),
+                    "supporting_signals": pe.get("supporting_signals") or supporting_payload,
+                    "has_exposure": True,
+                }
         return {
             "scan_id": scan.id,
             "primary": _co(primary_co),

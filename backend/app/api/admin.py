@@ -225,6 +225,47 @@ async def wipe_company_history(
     }
 
 
+@router.post("/company/{name}/rebuild-snapshot", dependencies=[Depends(_require_admin)])
+async def rebuild_snapshot(
+    name: str,
+    session: AsyncSession = Depends(get_session),
+):
+    """Rebuild the dashboard snapshot for a company from existing scan data.
+
+    No re-scan required — reprocesses the latest completed scan and regenerates
+    the snapshot JSONB (including peer_data, intelligence, evidence, etc.).
+    Returns immediately with the new snapshot's built_at timestamp.
+    """
+    from app.db.repositories import find_company_by_name_or_alias
+    from app.db.models import Scan
+    from app.services.dashboard_snapshot import build_dashboard_snapshot
+    from sqlalchemy import desc
+
+    company = await find_company_by_name_or_alias(session, name)
+    if not company:
+        raise HTTPException(status_code=404, detail=f"Company not found: {name}")
+
+    latest_scan = (await session.execute(
+        select(Scan)
+        .where(Scan.primary_id == company.id, Scan.status == "completed")
+        .order_by(desc(Scan.completed_at))
+        .limit(1)
+    )).scalar_one_or_none()
+
+    if not latest_scan:
+        raise HTTPException(status_code=404, detail=f"No completed scan found for {name}")
+
+    snap = await build_dashboard_snapshot(
+        session, scan_id=latest_scan.id, primary_id=company.id
+    )
+    return {
+        "company": name,
+        "scan_id": latest_scan.id,
+        "built_at": snap.built_at.isoformat() if snap.built_at else None,
+        "ok": True,
+    }
+
+
 @router.get("/scan/{scan_id}/health", dependencies=[Depends(_require_admin)])
 async def get_scan_health(
     scan_id: int,

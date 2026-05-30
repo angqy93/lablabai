@@ -29,8 +29,11 @@ function NewsPageContent() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const lensParam = sp.get("lens") as CanonicalLensId | null;
   const [activeLenses, setActiveLenses] = useState<Set<CanonicalLensId>>(
-    new Set(LENS_OPTIONS.map((l) => l.id))
+    lensParam && LENS_OPTIONS.some((l) => l.id === lensParam)
+      ? new Set([lensParam])
+      : new Set(LENS_OPTIONS.map((l) => l.id))
   );
   const [directionFilter, setDirectionFilter] = useState<Direction | "all">(
     "all"

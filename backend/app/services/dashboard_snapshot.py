@@ -34,6 +34,28 @@ from app.db.repositories import get_ecosystem_with_edges
 from app.services.evidence_resolver import resolve_signal_evidence
 from app.services.news_ranker import FACT_CLASSES
 from app.services.quotes import fetch_quotes
+from app.services.summary_builder import build_summary as _build_summary
+from app.models.schemas import normalise_lens_id
+
+
+def _age_from_published(published_at) -> str:
+    from datetime import datetime, timezone
+    if published_at is None:
+        return "—"
+    now = datetime.now(timezone.utc)
+    if hasattr(published_at, "tzinfo") and published_at.tzinfo is None:
+        published_at = published_at.replace(tzinfo=timezone.utc)
+    delta = now - published_at
+    minutes = int(delta.total_seconds() // 60)
+    if minutes < 60:
+        return f"{max(minutes, 1)}m ago"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{hours}h ago"
+    days = hours // 24
+    if days < 7:
+        return f"{days}d ago"
+    return f"{days // 7}w ago"
 
 logger = logging.getLogger(__name__)
 
@@ -361,13 +383,63 @@ async def build_dashboard_snapshot(
         for r in news_rows
     ]
 
+    # 9b. Intelligence: top-5 items per canonical lens + total counts.
+    # One query (no limit) covers all source classes including social.
+    _LENS_MAP = {
+        "social": "social", "sentiment": "news", "insider": "news", "news": "news",
+        "technical": "industry", "pricing": "industry", "competitive": "industry", "industry": "industry",
+        "financial": "fundamentals", "fundamentals": "fundamentals",
+        "macro": "context", "workforce": "context", "context": "context",
+    }
+    _all_news_rows = list((await session.execute(
+        select(NewsItem)
+        .where(NewsItem.company_id == primary.id, NewsItem.scan_id == scan.id)
+        .order_by(desc(NewsItem.importance_score))
+    )).scalars().all())
+
+    def _to_intelligence_item(r: NewsItem) -> dict:
+        return {
+            "id": str(r.id),
+            "url": r.url,
+            "headline": r.headline,
+            "snippet": r.snippet or "",
+            "source": r.source or "",
+            "source_class": r.source_class,
+            "source_credibility": r.source_credibility,
+            "lens_id": normalise_lens_id(r.lens_id) or "unknown",
+            "direction": r.direction or "neutral",
+            "importance_score": r.importance_score or 0.0,
+            "published_at": r.published_at.isoformat() if r.published_at else None,
+            "age_label": _age_from_published(r.published_at),
+        }
+
+    _intel_buckets: dict[str, list] = {"social": [], "news": [], "industry": [], "fundamentals": [], "context": []}
+    _intel_counts: dict[str, int] = {"social": 0, "news": 0, "industry": 0, "fundamentals": 0, "context": 0}
+    _intel_tone: dict[str, dict] = {
+        lens: {"positive": 0, "negative": 0, "neutral": 0}
+        for lens in _intel_counts
+    }
+    for _r in _all_news_rows:
+        _canonical = _LENS_MAP.get((normalise_lens_id(_r.lens_id) or "").lower())
+        if _canonical and _canonical in _intel_buckets:
+            _intel_counts[_canonical] += 1
+            _dir = (_r.direction or "neutral").lower()
+            if _dir in _intel_tone[_canonical]:
+                _intel_tone[_canonical][_dir] += 1
+            if len(_intel_buckets[_canonical]) < 5:
+                _intel_buckets[_canonical].append(_to_intelligence_item(_r))
+
+    intelligence_payload = _intel_buckets
+    intelligence_counts_payload = _intel_counts
+    intelligence_tone_payload = _intel_tone
+
     # Top 5 news/analyst articles for the News Summary card.
     top_news = [
         {
             "headline": r.headline,
             "url": r.url,
             "source": r.source or "",
-            "age_label": None,  # snapshot age; not computed at build time
+            "age_label": _age_from_published(r.published_at),
             "direction": r.direction or "neutral",
         }
         for r in news_rows
@@ -481,7 +553,15 @@ async def build_dashboard_snapshot(
         if exposure is not None:
             peer_exposures_resolved[ticker] = exposure
 
-    # 14. Final payload.
+    # 14. Enrich peer_exposures supporting_signals with pre-resolved evidence
+    # so EvidenceChip in PeerImpactBrief uses evidence prop (no API call).
+    # Much lighter than the old peer_data section — each peer's full content
+    # now comes from the peer's own primary snapshot.
+    # NOTE: peer signal evidence is resolved lazily by the /api/peer endpoint
+    # (which the peer view calls directly). We no longer batch-resolve it here
+    # because the frontend never reads snapshot peer_exposures for the peer view.
+
+    # 15. Final payload.
     payload: dict[str, Any] = {
         "scan": {
             "id": scan.id,
@@ -504,11 +584,14 @@ async def build_dashboard_snapshot(
         "catalysts": catalysts_payload,
         "derived_plays": derived_plays,
         "peer_exposures": peer_exposures_resolved,
+        "intelligence": intelligence_payload,
+        "intelligence_counts": intelligence_counts_payload,
+        "intelligence_tone": intelligence_tone_payload,
         "built_at": datetime.now(timezone.utc).isoformat(),
         "schema_version": SCHEMA_VERSION,
     }
 
-    # 15. UPSERT into dashboard_snapshots.
+    # 16. UPSERT into dashboard_snapshots.
     now_utc = datetime.now(timezone.utc)
     stmt = pg_insert(DashboardSnapshot.__table__).values(
         scan_id=scan.id,

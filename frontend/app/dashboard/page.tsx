@@ -17,6 +17,7 @@ import type {
   CustomCompany,
   DiffResponse,
   EcosystemResponse,
+  NewsItem,
   NewsResponse,
   Quote,
   ReadacrossResponse,
@@ -28,6 +29,7 @@ import type {
 import { Sidebar, SIDEBAR_ICONS } from "@/components/Sidebar";
 import { SummaryCards } from "@/components/SummaryCards";
 import { NewsTable } from "@/components/NewsTable";
+import { PeerImpactBrief } from "@/components/PeerImpactBrief";
 import { ReadacrossPanel } from "@/components/ReadacrossPanel";
 import { MasterBrief } from "@/components/MasterBrief";
 import { MasterBriefSkeleton } from "@/components/MasterBriefSkeleton";
@@ -48,6 +50,9 @@ interface PeerCacheEntry {
   catalysts: CatalystsResponse | null;
   signalMarkers: SignalFirstSeenItem[];
   readacross: ReadacrossResponse | null;
+  intelligence: Record<string, NewsItem[]> | null;
+  counts: Record<string, number> | null;
+  tone: Record<string, { positive: number; negative: number; neutral: number }> | null;
 }
 
 function DashboardContent() {
@@ -62,6 +67,10 @@ function DashboardContent() {
   const [news, setNews] = useState<NewsResponse | null>(null);
   const [readacross, setReadacross] = useState<ReadacrossResponse | null>(null);
   const [brief, setBrief] = useState<BriefResponse | null>(null);
+  // Snapshot-derived lens counts + intelligence items + tone for instant Intelligence tab render
+  const [snapshotCounts, setSnapshotCounts] = useState<Record<string, number> | null>(null);
+  const [snapshotIntelligence, setSnapshotIntelligence] = useState<Record<string, import("@/lib/types").NewsItem[]> | null>(null);
+  const [snapshotTone, setSnapshotTone] = useState<Record<string, { positive: number; negative: number; neutral: number }> | null>(null);
   const [quotes, setQuotes] = useState<Record<string, Quote>>({});
   const [diff, setDiff] = useState<DiffResponse | null>(null);
   const [showDiff, setShowDiff] = useState(false);
@@ -106,6 +115,13 @@ function DashboardContent() {
   // that had no data (which would have overwritten summary/news with empty state).
   const primarySummaryRef = useRef<SummaryResponse | null>(null);
   const primaryNewsRef = useRef<NewsResponse | null>(null);
+  // Holds the primary's bundled intelligence so we can restore it when the
+  // user navigates back from a peer (peer clicks overwrite the shared state).
+  const primaryIntelRef = useRef<{
+    intelligence: Record<string, import("@/lib/types").NewsItem[]> | null;
+    counts: Record<string, number> | null;
+    tone: Record<string, { positive: number; negative: number; neutral: number }> | null;
+  }>({ intelligence: null, counts: null, tone: null });
 
   const isPeerView = !!primaryName && activeName !== primaryName;
 
@@ -124,6 +140,11 @@ function DashboardContent() {
       .then((res) => {
         if (cancelled) return;
         if (!res.snapshot || res.fallback) {
+          // NOTE: no auto-poll. Previously a 5s timer reset snapshotResolved/
+          // snapshotLoaded to false WITHOUT re-fetching — which cancelled the
+          // in-flight api.ecosystem call and permanently wedged the page on
+          // "Loading dashboard…". The legacy fallback path below renders fine;
+          // a manual refresh picks up the snapshot once the pipeline finishes.
           // Legacy path will load below. Fire quotes for the primary ticker
           // immediately so the chart doesn't wait for the ecosystem load.
           if (res.primary?.ticker) {
@@ -199,6 +220,30 @@ function DashboardContent() {
           };
           setNews(primaryNews);
           primaryNewsRef.current = primaryNews;
+          // Intelligence items + counts + tone from snapshot — instant tab display.
+          // Also stash in primaryIntelRef so returning from a peer restores them.
+          primaryIntelRef.current = {
+            intelligence: res.intelligence ?? null,
+            counts: res.intelligence_counts ?? null,
+            tone: res.intelligence_tone ?? null,
+          };
+          if (res.intelligence) {
+            setSnapshotIntelligence(res.intelligence);
+          }
+          if (res.intelligence_tone) {
+            setSnapshotTone(res.intelligence_tone);
+          }
+          if (res.intelligence_counts) {
+            setSnapshotCounts(res.intelligence_counts);
+          } else {
+            // Fallback: derive from news_top_50 if intelligence_counts not in snapshot
+            const lensMap: Record<string, number> = { social: 0, news: 0, industry: 0, fundamentals: 0, context: 0 };
+            for (const item of res.news_top_50 ?? []) {
+              const l = (item.lens_id || "").toLowerCase().replace("lensid.", "");
+              if (l in lensMap) lensMap[l]++;
+            }
+            setSnapshotCounts(lensMap);
+          }
         }
         if (res.stock_chart) {
           setQuotes(res.stock_chart.quotes ?? {});
@@ -305,6 +350,9 @@ function DashboardContent() {
                 : null,
               signalMarkers: pv.signal_markers,
               readacross: pv.readacross,
+              intelligence: pv.intelligence ?? null,
+              counts: pv.intelligence_counts ?? null,
+              tone: pv.intelligence_tone ?? null,
             });
           } catch {
             /* fall back to on-click fetch */
@@ -459,7 +507,9 @@ function DashboardContent() {
     };
   }, [activeName, primaryName, snapshotLoaded, snapshotResolved, cacheVersion]);
 
-  // Load read-across whenever the user pivots to a peer.
+  // Read-across: on non-peer clear it; on peer restore from cache if present.
+  // The fresh value otherwise arrives bundled in the api.peer() response
+  // (set by the summary/news effect) — no separate api.readacross call needed.
   useEffect(() => {
     if (!isPeerView) {
       setReadacross(null);
@@ -468,16 +518,7 @@ function DashboardContent() {
     const cached = peerCacheRef.current.get(activeName);
     if (cached) {
       setReadacross(cached.readacross);
-      return;
     }
-    let cancelled = false;
-    api
-      .readacross(primaryName, activeName)
-      .then((r) => !cancelled && setReadacross(r))
-      .catch(() => !cancelled && setReadacross(null));
-    return () => {
-      cancelled = true;
-    };
   }, [primaryName, activeName, isPeerView, cacheVersion]);
 
   // Reload summary + news whenever active company changes.
@@ -487,15 +528,20 @@ function DashboardContent() {
     // Snapshot populated summary/news for the primary view — skip refetch.
     // Only skip if the snapshot actually contained non-empty summary cards;
     // otherwise fall through so /api/summary's richer fallback runs.
-    if (snapshotLoaded && snapshotHasSummaryRef.current && activeName === primaryName) {
-      // Restore primary data from refs — it may have been overwritten when the user
-      // visited a peer with no data (which calls setSummary/setNews with empty state).
-      if (primarySummaryRef.current) setSummary(primarySummaryRef.current);
+    if (snapshotLoaded && activeName === primaryName) {
+      if (snapshotHasSummaryRef.current && primarySummaryRef.current) {
+        // Full restore — snapshot had summary cards. Prevents inheriting peer's empty state.
+        setSummary(primarySummaryRef.current);
+        if (primaryNewsRef.current) setNews(primaryNewsRef.current);
+        setLoadingActive(false);
+        return;
+      }
+      // Snapshot loaded but no summary cards yet — re-fetch summary from API.
+      // Restore news now so we don't inherit the peer's empty news during loading.
       if (primaryNewsRef.current) setNews(primaryNewsRef.current);
-      setLoadingActive(false);
-      return;
     }
-    // Peer cache hit — render instantly.
+    // Peer cache hit — render instantly from background prefetch.
+    // The prefetch runs api.peer() fresh, so the cache is current data.
     if (activeName !== primaryName) {
       const cached = peerCacheRef.current.get(activeName);
       if (cached) {
@@ -513,36 +559,43 @@ function DashboardContent() {
     // with a snapshot, news was already set from news_top_50 and must
     // not be cleared or the render gate (!news) blocks content forever.
 
-    // Peer view cache miss: use the single /api/peer endpoint and populate
-    // the cache so catalysts/markers/readacross effects hit on next run.
+    // Peer view: single /api/peer round-trip. Peers never have their own
+    // snapshot (only the primary does), so calling api.dashboard(peer) would
+    // always return a fallback then need api.peer anyway. Go straight to
+    // api.peer. Brief/bottlenecks are never shown in peer view — only
+    // PeerImpactBrief (from readacross) + summary + intelligence.
     if (activeName !== primaryName) {
       setNews(null);
       api.peer(primaryName, activeName)
         .then((pv) => {
           if (cancelled) return;
-          const newsState: NewsResponse = {
+          const pvNews: NewsResponse = {
             company_name: activeName,
             ticker: pv.summary.ticker ?? null,
             items: pv.news_items,
             has_data: pv.news_items.length > 0,
           };
           setSummary(pv.summary);
-          setNews(newsState);
+          setNews(pvNews);
+          setReadacross(pv.readacross);
+          // Peer intelligence comes bundled in the same /api/peer call — feed it
+          // to the shared snapshot* state so the peer's Intelligence tab renders
+          // immediately with no separate per-lens fetches.
+          setSnapshotIntelligence(pv.intelligence ?? null);
+          setSnapshotCounts(pv.intelligence_counts ?? null);
+          setSnapshotTone(pv.intelligence_tone ?? null);
           peerCacheRef.current.set(activeName, {
             summary: pv.summary,
-            news: newsState,
-            catalysts:
-              pv.catalysts.length > 0
-                ? {
-                    company_name: activeName,
-                    ticker: pv.summary.ticker ?? null,
-                    window_days: 120,
-                    catalysts: pv.catalysts,
-                    count: pv.catalysts.length,
-                  }
-                : null,
+            news: pvNews,
+            catalysts: pv.catalysts.length > 0
+              ? { company_name: activeName, ticker: pv.summary.ticker ?? null,
+                  window_days: 120, catalysts: pv.catalysts, count: pv.catalysts.length }
+              : null,
             signalMarkers: pv.signal_markers,
             readacross: pv.readacross,
+            intelligence: pv.intelligence ?? null,
+            counts: pv.intelligence_counts ?? null,
+            tone: pv.intelligence_tone ?? null,
           });
         })
         .catch((e) => !cancelled && setError(String(e)))
@@ -586,7 +639,12 @@ function DashboardContent() {
     return () => {
       cancelled = true;
     };
-  }, [activeName, primaryName, snapshotLoaded, snapshotResolved, cacheVersion]);
+  // cacheVersion intentionally excluded: cache refreshes (background prefetch)
+  // should not re-trigger summary/news fetches — that causes double API calls,
+  // skeleton flicker, and NewsTable remount. Only genuine navigation
+  // (activeName/primaryName change) should trigger this effect.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeName, primaryName, snapshotLoaded, snapshotResolved]);
 
   // J7: filtered peer set used by BOTH the Sidebar and the EcosystemMap.
   // Source of truth:
@@ -777,15 +835,22 @@ function DashboardContent() {
           />
         ) : (
           <>
-            {/* L4a: show skeleton while brief is in flight so the band's
-                position is reserved and the page doesn't visibly reflow. */}
-            {brief === null ? (
+            {/* Peer view: show PeerImpactBrief (how this peer affects the primary).
+                Primary view: show MasterBrief (primary's ecosystem analysis). */}
+            {isPeerView ? (
+              readacross?.has_exposure ? (
+                <PeerImpactBrief
+                  data={readacross}
+                  relation={readacross.peer.relation_type ?? null}
+                />
+              ) : null
+            ) : brief === null ? (
               <MasterBriefSkeleton />
             ) : brief.has_brief ? (
               <MasterBrief
                 data={brief}
                 onSelectCompany={switchTo}
-                initiallyExpanded={!isPeerView}
+                initiallyExpanded={true}
               />
             ) : null}
             {(() => {
@@ -834,16 +899,19 @@ function DashboardContent() {
                 Show what changed since the previous scan
               </button>
             ) : null}
-            {isPeerView && readacross ? (
+            {isPeerView && readacross && (
               <div className="mb-6">
                 <ReadacrossPanel data={readacross} />
               </div>
-            ) : null}
+            )}
             <SummaryCards data={summary} />
             <div className="mt-6">
               <NewsTable
                 companyName={activeName}
                 ticker={news.ticker}
+                initialCounts={snapshotCounts ?? undefined}
+                initialIntelligence={snapshotIntelligence ?? undefined}
+                initialTone={snapshotTone ?? undefined}
               />
             </div>
           </>

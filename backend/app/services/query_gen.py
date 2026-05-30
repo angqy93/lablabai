@@ -256,30 +256,73 @@ async def generate_dynamic_queries(
     recent_signals_summary: str = "",
     lenses: set[LensID] | None = None,
 ) -> dict[LensID, list[str]]:
-    """One LLM call per non-SOCIAL lens → list of query strings.
+    """Single LLM call returns all 4 non-SOCIAL lenses as JSON.
 
-    Returns empty dict if disabled (no model) or all calls fail.
+    Was: 4 sequential LLM calls (one per lens) ≈ 3-4s per company.
+    Now: 1 combined JSON call ≈ 0.8s per company + parallelised across companies.
+    Returns empty dict if disabled or call fails.
     """
+    import json as _json
+    import re as _re
+
     n = DYNAMIC_QUERIES_PER_LENS.get(intensity, 1)
     target_lenses = lenses or set(LensID)
     target_lenses = {l for l in target_lenses if l != LensID.SOCIAL}
-    out: dict[LensID, list[str]] = {}
-    sname = resolve_search_name(company_name)
-    peers = [resolve_search_name(p) for p in (ecosystem_peers or [])[:5]]
+    if not target_lenses:
+        return {}
 
+    sname = resolve_search_name(company_name)
+    peers_str = ", ".join(resolve_search_name(p) for p in (ecosystem_peers or [])[:5]) or "none"
+    ticker_str = company_ticker or "no ticker"
+
+    prompt = (
+        "You are a financial research query generator.\n\n"
+        f"Company: {sname} ({ticker_str})\n"
+        f"Ecosystem peers: {peers_str}\n"
+        f"{f'Recent signals: {recent_signals_summary[:300]}' if recent_signals_summary else ''}\n\n"
+        f"Generate exactly {n} Google search queries per lens. "
+        "Use company name/ticker in queries. Add quarter/year context when helpful.\n"
+        "Rules: specific to this company's current situation, use quotes around names, "
+        "no numbering or bullets in the query strings.\n\n"
+        "Return ONLY a valid JSON object:\n"
+        '{"news": ["q1", ...], "industry": ["q1", ...], '
+        '"fundamentals": ["q1", ...], "context": ["q1", ...]}\n\n'
+        "news = analyst ratings, earnings, wire service coverage\n"
+        "industry = supply chain, market share, competitive dynamics\n"
+        "fundamentals = guidance, filings, financial results\n"
+        "context = macro policy, workforce, executive moves"
+    )
+
+    text = await _llm_complete_for_queries(prompt)
+    if not text:
+        return {}
+
+    # Parse JSON; fallback to regex extraction if fenced in markdown.
+    parsed: dict = {}
+    try:
+        parsed = _json.loads(text.strip())
+    except (_json.JSONDecodeError, ValueError):
+        m = _re.search(r"\{[\s\S]*\}", text)
+        if m:
+            try:
+                parsed = _json.loads(m.group())
+            except Exception:
+                pass
+
+    _LENS_KEY = {
+        LensID.NEWS: "news",
+        LensID.INDUSTRY: "industry",
+        LensID.FUNDAMENTALS: "fundamentals",
+        LensID.CONTEXT: "context",
+    }
+    out: dict[LensID, list[str]] = {}
     for lens in target_lenses:
-        prompt = _dynamic_prompt(
-            sname, company_ticker, lens, peers, recent_signals_summary, n
-        )
-        text = await _llm_complete_for_queries(prompt)
-        if not text:
-            continue
-        queries = _parse_query_lines(text, n)
+        key = _LENS_KEY.get(lens, lens.value)
+        raw_list = parsed.get(key, [])
+        queries = _parse_query_lines("\n".join(raw_list), n) if isinstance(raw_list, list) else []
         if queries:
             out[lens] = queries
-            logger.info(
-                "dynamic queries (%s): %d generated", lens.value, len(queries)
-            )
+            logger.info("dynamic queries (%s): %d generated", lens.value, len(queries))
     return out
 
 

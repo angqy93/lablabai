@@ -275,27 +275,36 @@ async def trigger_scan(req: ScanRequest, request: Request):
             "message": f"Scraping {len(all_companies)} companies...",
         })
 
-        # R3: generate dynamic LLM queries once per company (for non-SOCIAL
-        # lenses only). Empty dict if the LLM is unreachable — static
-        # templates still fire so the scan never blocks on this.
+        # R3: generate dynamic LLM queries for all companies in parallel.
+        # Each company now makes 1 combined JSON LLM call (was 4 per company).
+        # Semaphore(5) caps concurrency to avoid rate limits.
         from app.services.query_gen import generate_dynamic_queries, _normalise_requested_lenses
         try:
             enabled_lenses = _normalise_requested_lenses(req.lenses)
             peer_pool = [c.name for c in all_companies]
-            dynamic_queries_by_company: dict[str, dict] = {}
-            for c in all_companies:
+            _dyn_sem = asyncio.Semaphore(5)
+
+            async def _dyn_for(c) -> tuple[str, dict]:
                 peers = [n for n in peer_pool if n != c.name][:5]
-                dyn = await generate_dynamic_queries(
-                    company_name=c.name,
-                    company_ticker=c.ticker,
-                    intensity=req.intensity,
-                    ecosystem_peers=peers,
-                    lenses=enabled_lenses,
-                )
-                if dyn:
-                    dynamic_queries_by_company[c.name] = dyn
+                async with _dyn_sem:
+                    try:
+                        dyn = await generate_dynamic_queries(
+                            company_name=c.name,
+                            company_ticker=c.ticker,
+                            intensity=req.intensity,
+                            ecosystem_peers=peers,
+                            lenses=enabled_lenses,
+                        )
+                        return c.name, dyn or {}
+                    except Exception:
+                        return c.name, {}
+
+            _dyn_results = await asyncio.gather(*[_dyn_for(c) for c in all_companies])
+            dynamic_queries_by_company: dict[str, dict] = {
+                name: dyn for name, dyn in _dyn_results if dyn
+            }
             logger.info(
-                "R3 dynamic queries generated for %d/%d companies",
+                "R3 dynamic queries generated for %d/%d companies (parallel)",
                 len(dynamic_queries_by_company), len(all_companies),
             )
         except Exception as exc:  # pragma: no cover - never block on LLM

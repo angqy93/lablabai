@@ -394,6 +394,9 @@ export interface ReadacrossSignal {
   direction: Direction | null;
   confidence: number | null;
   cited_by_bottleneck: boolean;
+  // Pre-resolved evidence records (when the backend embeds them). PeerImpactBrief
+  // uses these to render the Sources chip without a lazy /api/evidence fetch.
+  evidence?: EvidenceRecord[];
 }
 
 export interface ReadacrossResponse {
@@ -597,6 +600,10 @@ export interface DashboardSnapshotResponse {
     source_signal: ResolvedSignal | null;
   }>;
   peer_exposures?: Record<string, PeerExposure>;
+  peer_data?: Record<string, PeerViewResponse>;
+  intelligence?: Record<string, NewsItem[]>;
+  intelligence_counts?: Record<string, number>;
+  intelligence_tone?: Record<string, { positive: number; negative: number; neutral: number }>;
   built_at?: string;
   schema_version?: number;
 }
@@ -619,4 +626,9 @@ export interface PeerViewResponse {
   catalysts: CatalystItem[];
   signal_markers: SignalFirstSeenItem[];
   readacross: ReadacrossResponse | null;
+  // Bundled so the peer Intelligence tab renders from this one call
+  // (same shape as the primary snapshot) — no separate per-lens fetches.
+  intelligence?: Record<string, NewsItem[]>;
+  intelligence_counts?: Record<string, number>;
+  intelligence_tone?: Record<string, { positive: number; negative: number; neutral: number }>;
 }

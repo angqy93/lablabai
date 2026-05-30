@@ -1,6 +1,6 @@
 import { Sparkle, ArrowUpRight, ArrowDownRight, Minus } from "lucide-react";
 import type { ReadacrossResponse, ExposureType } from "@/lib/types";
-import { CalibrationChip } from "./CalibrationChip";
+import { EvidenceChip } from "./EvidenceChip";
 import { getLensDisplay } from "@/lib/lens-config";
 
 interface Props {
@@ -109,7 +109,7 @@ export function ReadacrossPanel({ data }: Props) {
         />
       </div>
 
-      {data.supporting_signals.length > 0 && (
+      {data.supporting_signals.filter((s) => s.headline || s.signal_id).length > 0 && (
         <div>
           <div
             className="text-xs uppercase tracking-wider font-semibold mb-2"
@@ -118,7 +118,7 @@ export function ReadacrossPanel({ data }: Props) {
             Supporting signals
           </div>
           <ul className="flex flex-col gap-2">
-            {data.supporting_signals.map((s, i) => (
+            {data.supporting_signals.filter((s) => s.headline || s.signal_id).map((s, i) => (
               <li
                 key={s.signal_id ?? i}
                 className="flex items-start gap-3 px-3 py-2 rounded-lg"
@@ -153,7 +153,12 @@ export function ReadacrossPanel({ data }: Props) {
                   >
                     {s.headline}
                   </span>
-                  <CalibrationChip signalId={s.signal_id} />
+                  {(s as any).evidence?.length > 0
+                    ? <EvidenceChip evidence={(s as any).evidence} />
+                    : s.signal_id && data.scan_id
+                      ? <EvidenceChip scanId={data.scan_id} signalIds={[s.signal_id]} />
+                      : null
+                  }
                 </span>
                 {s.confidence != null && (
                   <span
